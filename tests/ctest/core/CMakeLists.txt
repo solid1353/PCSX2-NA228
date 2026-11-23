@@ -1,5 +1,6 @@
 add_pcsx2_test(na228_resource_monitor_test
 	na228_resource_monitor_tests.cpp
+	../../../pcsx2/NA228Detection.cpp
 	../../../pcsx2/NA228ResourceMonitor.cpp
 )
 target_compile_features(na228_resource_monitor_test PRIVATE cxx_std_20)
@@ -8,8 +9,8 @@ target_link_libraries(na228_resource_monitor_test PRIVATE fmt::fmt)
 
 add_pcsx2_test(na228_uj_frame_test
 	na228_uj_frame_tests.cpp
+	../../../pcsx2/NA228Detection.cpp
 	../../../pcsx2/NA228UJFrame.cpp
-	../../../pcsx2/NA228ResourceMonitor.cpp
 )
 target_compile_features(na228_uj_frame_test PRIVATE cxx_std_20)
 target_include_directories(na228_uj_frame_test PRIVATE ../../../pcsx2)

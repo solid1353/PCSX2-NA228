@@ -260,6 +260,7 @@
     <ClCompile Include="ImGui\ImGuiOverlays.cpp" />
     <ClCompile Include="NA228ResourceMonitor.cpp" />
     <ClCompile Include="NA228UJFrame.cpp" />
+    <ClCompile Include="NA228Detection.cpp" />
     <ClCompile Include="NA228Widescreen.cpp" />
     <ClCompile Include="INISettingsInterface.cpp" />
     <ClCompile Include="GameDatabase.cpp" />
@@ -713,6 +714,7 @@
     <ClInclude Include="ImGui\ImGuiOverlays.h" />
     <ClInclude Include="NA228ResourceMonitor.h" />
     <ClInclude Include="NA228UJFrame.h" />
+    <ClInclude Include="NA228Detection.h" />
     <ClInclude Include="NA228Widescreen.h" />
     <ClInclude Include="INISettingsInterface.h" />
     <ClInclude Include="GameDatabase.h" />

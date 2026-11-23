@@ -1361,6 +1361,9 @@
     <ClCompile Include="NA228UJFrame.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
+    <ClCompile Include="NA228Detection.cpp">
+      <Filter>Misc</Filter>
+    </ClCompile>
     <ClCompile Include="NA228Widescreen.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
@@ -2332,6 +2335,9 @@
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="NA228UJFrame.h">
+      <Filter>Misc</Filter>
+    </ClInclude>
+    <ClInclude Include="NA228Detection.h">
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="NA228Widescreen.h">

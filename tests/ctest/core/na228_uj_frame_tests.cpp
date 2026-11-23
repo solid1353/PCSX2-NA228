@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-#include "NA228ResourceMonitor.h"
+#include "NA228Detection.h"
 #include "NA228UJFrame.h"
 
 #include <gtest/gtest.h>
@@ -17,7 +17,7 @@ namespace
 		static constexpr uint32_t CONTAINER = 0x00710000;
 		static constexpr uint32_t REQUESTS = 0x00720000;
 		static constexpr uint32_t SKILL = 3;
-		std::vector<uint8_t> ram = std::vector<uint8_t>(NA228ResourceMonitor::EE_RAM_SIZE);
+		std::vector<uint8_t> ram = std::vector<uint8_t>(NA228Detection::EE_RAM_SIZE);
 
 		void Write(uint32_t address, uint32_t value, uint32_t size = 4)
 		{
@@ -158,7 +158,7 @@ namespace
 	protected:
 		static constexpr uint32_t OWNER = 0x00700000;
 		static constexpr uint32_t CONTAINER = 0x00710000;
-		std::vector<uint8_t> ram = std::vector<uint8_t>(NA228ResourceMonitor::EE_RAM_SIZE);
+		std::vector<uint8_t> ram = std::vector<uint8_t>(NA228Detection::EE_RAM_SIZE);
 
 		void Write(uint32_t address, uint32_t value, uint32_t size = 4)
 		{

@@ -24,6 +24,7 @@
 #include "Input/InputManager.h"
 #include "MTGS.h"
 #include "MemoryTypes.h"
+#include "NA228Detection.h"
 #include "NA228ResourceMonitor.h"
 #include "NA228UJFrame.h"
 #include "Patch.h"
@@ -1870,8 +1871,8 @@ static std::span<const uint8_t> GetNA228Memory()
 	if ((state != VMState::Running && state != VMState::Paused) || !eeMem)
 		return {};
 
-	static_assert(NA228ResourceMonitor::EE_RAM_SIZE == Ps2MemSize::MainRam);
-	return {eeMem->Main, NA228ResourceMonitor::EE_RAM_SIZE};
+	static_assert(NA228Detection::EE_RAM_SIZE == Ps2MemSize::MainRam);
+	return {eeMem->Main, NA228Detection::EE_RAM_SIZE};
 }
 
 void ImGuiManager::SetNA228ResourceMonitor(bool enabled)
@@ -1880,7 +1881,7 @@ void ImGuiManager::SetNA228ResourceMonitor(bool enabled)
 	if (enabled)
 		s_na228_monitor_history = {};
 
-	if (NA228ResourceMonitor::Detect(GetNA228Memory()))
+	if (NA228Detection::Detect(GetNA228Memory()))
 		return;
 
 	const char* message = enabled ? "NA228 Resource Monitor on: not an NA228 build" : "NA228 Resource Monitor off";
@@ -1891,7 +1892,7 @@ void ImGuiManager::SetNA228UJFrame(bool enabled)
 {
 	GSConfig.OsdShowNA228UJFrame = enabled;
 	const u32 disc_crc = VMManager::GetDiscCRC();
-	if (NA228ResourceMonitor::Detect(GetNA228Memory()) || disc_crc == NA228UJFrame::UN3_DISC_CRC ||
+	if (NA228Detection::Detect(GetNA228Memory()) || disc_crc == NA228UJFrame::UN3_DISC_CRC ||
 		disc_crc == NA228UJFrame::UN4_DISC_CRC)
 	{
 		return;

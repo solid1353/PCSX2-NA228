@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "NA228UJFrame.h"
-#include "NA228ResourceMonitor.h"
+#include "NA228Detection.h"
 
 #include "fmt/format.h"
 
@@ -77,12 +77,12 @@ namespace NA228UJFrame
 
 	std::optional<Film> Read(std::span<const uint8_t> ram, uint32_t disc_crc)
 	{
-		ram = ram.first(std::min<size_t>(ram.size(), NA228ResourceMonitor::EE_RAM_SIZE));
+		ram = ram.first(std::min<size_t>(ram.size(), NA228Detection::EE_RAM_SIZE));
 		if (disc_crc == UN3_DISC_CRC)
 			return ReadSourceGame(ram, UN3_FILM);
 		if (disc_crc == UN4_DISC_CRC)
 			return ReadSourceGame(ram, UN4_FILM);
-		if (!NA228ResourceMonitor::Detect(ram))
+		if (!NA228Detection::Detect(ram))
 			return std::nullopt;
 
 		uint32_t owner, part, container, frame, skill, attacker, opponent, requests;

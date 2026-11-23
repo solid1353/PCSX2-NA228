@@ -12,8 +12,6 @@
 
 namespace NA228ResourceMonitor
 {
-	inline constexpr uint32_t EE_RAM_SIZE = 32 * 1024 * 1024;
-
 	enum class Pressure
 	{
 		Normal,
@@ -65,7 +63,6 @@ namespace NA228ResourceMonitor
 
 	// The span must refer directly to EE RAM and remain valid throughout the call.
 	// Callers must check VM lifetime before supplying live memory. No guest accessors are used.
-	bool Detect(std::span<const uint8_t> ram);
 	Snapshot Sample(std::span<const uint8_t> ram, History& history);
 	std::vector<Line> Format(const Snapshot& snapshot);
 	Pressure GapPressure(uint32_t bytes);

@@ -2363,7 +2363,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -version: Displays version information and exits.\n");
 	std::fprintf(stderr, "  -batch: Enables batch mode (exits after shutting down).\n");
 	std::fprintf(stderr, "  -nogui: Hides main window while running (implies batch mode).\n");
-	std::fprintf(stderr, "  -surfaceless: Runs emulation without creating or activating a window (implies batch mode).\n");
+	std::fprintf(stderr, "  -surfaceless: Runs emulation without creating or activating a window and opens no controllers (implies batch mode).\n");
 	std::fprintf(stderr, "  -agent-replay: Starts a read-only input recording paused and surfaceless for PINE analysis.\n");
 	std::fprintf(stderr, "  -mute: Mutes audio output for this process without changing persistent settings.\n");
 	std::fprintf(stderr, "  -read-only-settings: Prevents settings INI writes for this process.\n");

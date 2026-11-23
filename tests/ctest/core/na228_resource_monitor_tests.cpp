@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "NA228Detection.h"
 #include "NA228ResourceMonitor.h"
 
 #include <gtest/gtest.h>
@@ -9,6 +10,7 @@
 
 namespace
 {
+	using namespace NA228Detection;
 	using namespace NA228ResourceMonitor;
 
 	class NA228MonitorTest : public testing::Test

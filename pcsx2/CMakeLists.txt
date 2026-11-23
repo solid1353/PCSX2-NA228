@@ -89,6 +89,7 @@ set(pcsx2Sources
 	PINE.cpp
 	NA228ResourceMonitor.cpp
 	NA228UJFrame.cpp
+	NA228Detection.cpp
 	NA228Widescreen.cpp
 	Mdec.cpp
 	Memory.cpp
@@ -173,6 +174,7 @@ set(pcsx2Headers
 	PINE.h
 	NA228ResourceMonitor.h
 	NA228UJFrame.h
+	NA228Detection.h
 	NA228Widescreen.h
 	Mdec.h
 	MTGS.h
