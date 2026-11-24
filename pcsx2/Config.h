@@ -1464,6 +1464,8 @@ namespace EmuFolders
 	void LoadConfig(SettingsInterface& si);
 	// Replaces the configured Savestates folder for this process without changing settings; empty restores it.
 	void SetSavestatesOverride(std::string path);
+	// Replaces the configured Textures folder for this process without changing settings; empty restores it.
+	void SetTexturesOverride(std::string path);
 	// Replaces the InputRecordings folder for this process without changing settings or creating it.
 	void SetInputRecordingsOverride(std::string path);
 	void LoadContentAliases(SettingsInterface& si);

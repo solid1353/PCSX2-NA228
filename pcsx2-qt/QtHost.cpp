@@ -2373,6 +2373,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -memory-card <path|none>: Uses an existing card file as a file card or folder card as a folder card in port 1, or disconnects all slots with none for this process.\n");
 	std::fprintf(stderr, "                            Does not change persistent settings; none is case-insensitive.\n");
 	std::fprintf(stderr, "  -savestate-folder <path>: Saves and loads every savestate in this folder, created if missing, for this process.\n");
+	std::fprintf(stderr, "  -textures-folder <path>: Dumps and loads replacement textures in this folder, created if missing, for this process.\n");
 	std::fprintf(stderr, "  -input-recording-folder <path>: Uses this InputRecordings folder for this process; creates it only when writing a recording.\n");
 	std::fprintf(stderr, "  -pnach <path>: Uses supplied PNACH files in order instead of automatic CRC-PNACH loading. May be repeated.\n");
 	std::fprintf(stderr, "  -pnach-line <line>: Appends an executable PNACH line after file-based PNACHs. May be repeated.\n");
@@ -2612,6 +2613,22 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				}
 
 				EmuFolders::SetSavestatesOverride(path);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-textures-folder")))
+			{
+				const std::string path = QDir::toNativeSeparators(QFileInfo(*(++it)).absoluteFilePath()).toStdString();
+				Error error;
+				if (!FileSystem::CreateDirectoryPath(path.c_str(), true, &error))
+				{
+					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+						QStringLiteral("Failed to create textures folder %1: %2")
+							.arg(QString::fromStdString(path))
+							.arg(QString::fromStdString(error.GetDescription())));
+					return false;
+				}
+
+				EmuFolders::SetTexturesOverride(path);
 				continue;
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-folder")))

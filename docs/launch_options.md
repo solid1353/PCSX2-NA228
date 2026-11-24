@@ -31,6 +31,7 @@ capture. See [scripted takes](capture_script.md).
 | `-setting <Section>/<Key>=<Value>` | Overrides a setting before VM boot for this process, ahead of the settings file and game settings. May be repeated; the last value for the same section and key wins. The override is kept in memory and is never saved. |
 | `-pine-port <port>` | Uses PINE slot `1024` through `65535` when PINE is enabled. |
 | `-savestate-folder <path>` | Saves and loads every savestate in this folder instead of the Savestates folder, creating it if missing: slots, hotkeys, PINE, and input recording capture savestates. |
+| `-textures-folder <path>` | Uses this folder instead of the Textures folder, creating it if missing: texture dumps go to `<path>/<serial>/dumps/` and replacements load from `<path>/<serial>/replacements/`. |
 | `-input-recording-folder <path>` | Uses this InputRecordings folder for the process: hotkey saves, menu dialogs, and relative `-input-recording`/`-input-recording-create` paths. Relative folder paths resolve from the launch working directory. Missing folders and parents are created only when writing a recording. |
 | `-centered-window` | Sizes the game window to the presented image without borders, with its frame 768 pixels tall independent of display scaling, centers it on its screen, and suppresses starting fullscreen. The window follows later aspect-ratio changes. |
 | `-no-recenter` | Turns off the **Recenter Window On Aspect Change** setting for the run, so the window keeps the position it is given. `-centered-window` still applies. |

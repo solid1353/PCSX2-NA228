@@ -50,6 +50,41 @@ namespace
 		EXPECT_EQ(EmuFolders::Savestates, Path::Combine("data", "configured"));
 	}
 
+	class TexturesOverrideTest : public testing::Test
+	{
+	protected:
+		std::string old_data_root = EmuFolders::DataRoot;
+		std::string old_textures = EmuFolders::Textures;
+		MemorySettingsInterface si;
+
+		void SetUp() override
+		{
+			EmuFolders::DataRoot = "data";
+			si.SetStringValue("Folders", "Textures", "configured");
+		}
+
+		void TearDown() override
+		{
+			EmuFolders::SetTexturesOverride({});
+			EmuFolders::DataRoot = old_data_root;
+			EmuFolders::Textures = old_textures;
+		}
+	};
+
+	TEST_F(TexturesOverrideTest, ReplacesConfiguredFolderOnEveryLoad)
+	{
+		EmuFolders::SetTexturesOverride("override");
+		EmuFolders::LoadConfig(si);
+		EXPECT_EQ(EmuFolders::Textures, "override");
+		EmuFolders::LoadConfig(si);
+		EXPECT_EQ(EmuFolders::Textures, "override");
+		EXPECT_EQ(si.GetStringValue("Folders", "Textures"), "configured");
+
+		EmuFolders::SetTexturesOverride({});
+		EmuFolders::LoadConfig(si);
+		EXPECT_EQ(EmuFolders::Textures, Path::Combine("data", "configured"));
+	}
+
 	class InputRecordingsFolderTest : public testing::Test
 	{
 	protected:

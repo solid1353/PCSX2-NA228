@@ -178,6 +178,7 @@ namespace EmuFolders
 	static bool ShouldUsePortableMode();
 	static std::string GetPortableModePath();
 	static std::string s_savestates_override;
+	static std::string s_textures_override;
 	static std::string s_input_recordings_override;
 } // namespace EmuFolders
 
@@ -2421,6 +2422,11 @@ void EmuFolders::SetSavestatesOverride(std::string path)
 	s_savestates_override = std::move(path);
 }
 
+void EmuFolders::SetTexturesOverride(std::string path)
+{
+	s_textures_override = std::move(path);
+}
+
 void EmuFolders::SetInputRecordingsOverride(std::string path)
 {
 	s_input_recordings_override = std::move(path);
@@ -2442,7 +2448,8 @@ void EmuFolders::LoadConfig(SettingsInterface& si)
 	GameSettings = LoadPathFromSettings(si, DataRoot, "GameSettings", "gamesettings");
 	UserResources = LoadPathFromSettings(si, DataRoot, "UserResources", "resources");
 	Cache = LoadPathFromSettings(si, DataRoot, "Cache", "cache");
-	Textures = LoadPathFromSettings(si, DataRoot, "Textures", "textures");
+	Textures = s_textures_override.empty() ? LoadPathFromSettings(si, DataRoot, "Textures", "textures") :
+	                                         s_textures_override;
 	InputProfiles = LoadPathFromSettings(si, DataRoot, "InputProfiles", "inputprofiles");
 	InputRecordings = s_input_recordings_override.empty() ? LoadPathFromSettings(si, DataRoot, "InputRecordings", "inputrecordings") :
 	                                                        s_input_recordings_override;
