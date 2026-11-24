@@ -11,6 +11,7 @@
 #include "MainWindow.h"
 #include "QtHost.h"
 #include "QtUtils.h"
+#include "RecenterSize.h"
 #include "SettingWidgetBinder.h"
 #include "Debugger/Docking/DockManager.h"
 #include "Settings/AchievementLoginDialog.h"
@@ -63,6 +64,7 @@
 #include <QtGui/QDropEvent>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
+#include <QtGui/QScreen>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QInputDialog>
 #include <QtWidgets/QLineEdit>
@@ -111,7 +113,6 @@ MainWindow* g_main_window = nullptr;
 // UI thread VM validity.
 static bool s_vm_valid = false;
 static bool s_vm_paused = false;
-static constexpr int RECENTER_FRAME_HEIGHT = 768;
 static QString s_current_title;
 static QString s_current_elf_override;
 static QString s_current_disc_path;
@@ -124,11 +125,15 @@ static QString s_path_to_recording_for_record_on_start;
 
 static constexpr const char* TOOLBAR_ACTION_MIME_TYPE = "application/x-pcsx2-toolbar-action";
 
-static QSize getCenteredContentSize(float aspect_ratio, const QSize& frame_size,
+// The size of the picture, or of the game list without a game, in a window that Recenter sizes: the window, frame
+// included, takes the height RecenterSize.h sets on screen, and is as wide as the picture's shape needs.
+static QSize getCenteredContentSize(float aspect_ratio, const QScreen* screen, const QSize& frame_size,
 	const QSize& window_size, const QSize& chrome_size)
 {
-	// Every aspect ratio gets the frame's full height, so wider images make wider windows.
-	const int height = std::max(RECENTER_FRAME_HEIGHT - (frame_size.height() - window_size.height()) - chrome_size.height(), 1);
+	const int frame_height = (RecenterSize::SCREEN_HEIGHT_SHARE > 0.0f && screen) ?
+								 static_cast<int>(std::lround(screen->availableGeometry().height() * RecenterSize::SCREEN_HEIGHT_SHARE)) :
+								 RecenterSize::FIXED_HEIGHT;
+	const int height = std::max(frame_height - (frame_size.height() - window_size.height()) - chrome_size.height(), 1);
 	const int width = std::max(static_cast<int>(std::lroundf(static_cast<float>(height) * aspect_ratio)), 1);
 	return QSize(width, height);
 }
@@ -3596,11 +3601,9 @@ void MainWindow::centerDisplayWindow()
 		{
 			const QRect available = screen->availableGeometry();
 			const QRect frame = m_display_container->frameGeometry();
-			const QPoint frame_offset = m_display_container->geometry().topLeft() - frame.topLeft();
-			m_display_container->move(
-				QPoint(available.x() + (available.width() - frame.width()) / 2,
-					available.y() + (available.height() - frame.height()) / 2) +
-				frame_offset);
+			// move() places a window by its frame.
+			m_display_container->move(available.x() + (available.width() - frame.width()) / 2,
+				available.y() + (available.height() - frame.height()) / 2);
 		}
 		return;
 	}
@@ -3616,10 +3619,9 @@ void MainWindow::centerMainWindow()
 	{
 		const QRect available = screen->availableGeometry();
 		const QRect frame = frameGeometry();
-		const QPoint frame_offset = geometry().topLeft() - frame.topLeft();
-		move(QPoint(available.x() + (available.width() - frame.width()) / 2,
-				 available.y() + (available.height() - frame.height()) / 2) +
-			 frame_offset);
+		// move() places a window by its frame.
+		move(available.x() + (available.width() - frame.width()) / 2,
+			available.y() + (available.height() - frame.height()) / 2);
 	}
 }
 
@@ -3636,24 +3638,27 @@ void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_
 	QSize requested_display_size;
 	if (!center_window)
 	{
+		// unapply the pixel scaling factor for hidpi
 		const float dpr = devicePixelRatioF();
 		requested_display_size = QSize(
 			std::max(static_cast<int>(std::lroundf(static_cast<float>(width) / dpr)), 1),
 			std::max(static_cast<int>(std::lroundf(static_cast<float>(height) / dpr)), 1));
 	}
 
-	auto get_display_size = [center_window, width, height, requested_display_size](const QSize& frame_size,
-								const QSize& window_size, const QSize& chrome_size) {
+	auto get_display_size = [center_window, width, height, requested_display_size](const QScreen* screen,
+								const QSize& frame_size, const QSize& window_size, const QSize& chrome_size) {
 		if (!center_window)
 			return requested_display_size;
 
-		return getCenteredContentSize(static_cast<float>(width) / static_cast<float>(height), frame_size, window_size, chrome_size);
+		return getCenteredContentSize(static_cast<float>(width) / static_cast<float>(height), screen, frame_size,
+			window_size, chrome_size);
 	};
 
 #ifdef DISPLAY_SURFACE_WINDOW
 	if (!game_list && !m_display_container)
 	{
-		const QSize display_size = get_display_size(
+		// no parent - rendering to separate window. easy.
+		const QSize display_size = get_display_size(m_display_surface->screen(),
 			m_display_surface->frameGeometry().size(), m_display_surface->geometry().size(), QSize());
 		QtUtils::ResizePotentiallyFixedSizeWindow(m_display_surface, display_size.width(), display_size.height());
 		if (center_window)
@@ -3663,7 +3668,8 @@ void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_
 #else
 	if (!game_list && !m_display_container->parent())
 	{
-		const QSize display_size = get_display_size(
+		// no parent - rendering to separate window. easy.
+		const QSize display_size = get_display_size(m_display_container->screen(),
 			m_display_container->frameGeometry().size(), m_display_container->geometry().size(), QSize());
 		QtUtils::ResizePotentiallyFixedSizeWindow(m_display_container, display_size.width(), display_size.height());
 		if (center_window)
@@ -3672,8 +3678,9 @@ void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_
 	}
 #endif
 
+	// we are rendering to the main window. we have to add in the extra size from the toolbar/status bar.
 	const QSize chrome_size = size() - m_ui.mainContainer->size();
-	const QSize display_size = get_display_size(frameGeometry().size(), geometry().size(), chrome_size);
+	const QSize display_size = get_display_size(screen(), frameGeometry().size(), geometry().size(), chrome_size);
 	QtUtils::ResizePotentiallyFixedSizeWindow(
 		this, display_size.width() + chrome_size.width(), display_size.height() + chrome_size.height());
 	if (center_window)

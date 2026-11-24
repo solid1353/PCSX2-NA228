@@ -1063,6 +1063,11 @@ void GSRenderer::PresentCurrentFrame()
 	}
 }
 
+float GSGetPresentAspectRatio()
+{
+	return s_present_aspect_ratio.load(std::memory_order_relaxed);
+}
+
 void GSTranslateWindowToDisplayCoordinates(float window_x, float window_y, float* display_x, float* display_y)
 {
 	const float draw_width = s_last_draw_rect.z - s_last_draw_rect.x;
@@ -1078,11 +1083,6 @@ void GSTranslateWindowToDisplayCoordinates(float window_x, float window_y, float
 
 	*display_x = rel_x / draw_width;
 	*display_y = rel_y / draw_height;
-}
-
-float GSGetPresentAspectRatio()
-{
-	return s_present_aspect_ratio.load(std::memory_order_relaxed);
 }
 
 void GSSetDisplayAlignment(GSDisplayAlignment alignment)
