@@ -114,6 +114,15 @@ static bool s_agent_replay_mode = false;
 static bool s_input_recording_video_requested = false;
 static bool s_capture_script_requested = false;
 static bool s_pine_port_overridden = false;
+
+// An error while PCSX2 starts: in the log, and in a dialog unless PCSX2 runs hidden, as -surfaceless asks wherever it
+// stands among the arguments.
+static void ReportStartupError(const QString& title, const QString& message)
+{
+	Console.ErrorFmt("{}: {}", title.toStdString(), message.toStdString());
+	if (!s_surfaceless_mode && !QCoreApplication::arguments().contains(QStringLiteral("-surfaceless")))
+		QMessageBox::critical(nullptr, title, message);
+}
 static bool s_start_big_picture_mode = false;
 static bool s_start_fullscreen = false;
 static bool s_center_display_window = false;
@@ -1529,7 +1538,7 @@ bool QtHost::InitializeConfig()
 
 	if (!EmuFolders::SetResourcesDirectory())
 	{
-		QMessageBox::critical(nullptr, QStringLiteral("PCSX2"),
+		ReportStartupError(QStringLiteral("PCSX2"),
 			QStringLiteral("Resources directory is missing, your installation is incomplete."));
 		return false;
 	}
@@ -1697,6 +1706,11 @@ bool Host::InBatchMode()
 bool Host::InNoGUIMode()
 {
 	return s_nogui_mode;
+}
+
+bool Host::InSurfacelessMode()
+{
+	return s_surfaceless_mode;
 }
 
 bool QtHost::IsOnUIThread()
@@ -1893,6 +1907,10 @@ void Host::ReportInfoAsync(const std::string_view title, const std::string_view 
 	else if (!message.empty())
 		INFO_LOG("ReportInfoAsync: {}", message);
 
+	// Hidden, PCSX2 shows no dialog: the log has it.
+	if (s_surfaceless_mode)
+		return;
+
 	QMetaObject::invokeMethod(g_main_window, "reportInfo", Qt::QueuedConnection,
 		Q_ARG(const QString&, title.empty() ? QString() : QString::fromUtf8(title.data(), title.size())),
 		Q_ARG(const QString&, message.empty() ? QString() : QString::fromUtf8(message.data(), message.size())));
@@ -1904,6 +1922,10 @@ void Host::ReportErrorAsync(const std::string_view title, const std::string_view
 		ERROR_LOG("ReportErrorAsync: {}: {}", title, message);
 	else if (!message.empty())
 		ERROR_LOG("ReportErrorAsync: {}", message);
+
+	// Hidden, PCSX2 shows no dialog: the log has it.
+	if (s_surfaceless_mode)
+		return;
 
 	QMetaObject::invokeMethod(g_main_window, "reportError", Qt::QueuedConnection,
 		Q_ARG(const QString&, title.empty() ? QString() : QString::fromUtf8(title.data(), title.size())),
@@ -2537,7 +2559,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const QFileInfo path(value);
 				if (!path.isFile() && !path.isDir())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Memory card does not exist: %1").arg(path.absoluteFilePath()));
 					return false;
 				}
@@ -2550,14 +2572,14 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				if (++it == args.end())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("-pnach requires a file path."));
 					return false;
 				}
 				const QFileInfo path(*it);
 				if (!path.isFile())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("PNACH file does not exist: %1").arg(path.absoluteFilePath()));
 					return false;
 				}
@@ -2565,7 +2587,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const std::string absolute_path = QDir::toNativeSeparators(path.absoluteFilePath()).toStdString();
 				if (!Patch::AddPnachOverridePath(absolute_path))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Could not use PNACH file: %1").arg(path.absoluteFilePath()));
 					return false;
 				}
@@ -2575,14 +2597,14 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				if (++it == args.end())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("-pnach-line requires an executable PNACH line."));
 					return false;
 				}
 
 				if (!Patch::AddPnachLine(it->toStdString()))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Invalid PNACH line: %1").arg(*it));
 					return false;
 				}
@@ -2605,7 +2627,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				Error error;
 				if (!FileSystem::CreateDirectoryPath(path.c_str(), true, &error))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Failed to create savestate folder %1: %2")
 							.arg(QString::fromStdString(path))
 							.arg(QString::fromStdString(error.GetDescription())));
@@ -2621,7 +2643,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				Error error;
 				if (!FileSystem::CreateDirectoryPath(path.c_str(), true, &error))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Failed to create textures folder %1: %2")
 							.arg(QString::fromStdString(path))
 							.arg(QString::fromStdString(error.GetDescription())));
@@ -2649,7 +2671,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const int port = (++it)->toInt(&ok);
 				if (!ok || port < 1024 || port > 65535)
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("PINE port must be an integer between 1024 and 65535."));
 					return false;
 				}
@@ -2683,7 +2705,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const std::string filename = (++it)->toStdString();
 				if (!EmuFolders::IsInputRecordingPathValid(filename))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Input recording path must be absolute or a valid relative path inside the primary InputRecordings folder."));
 					return false;
 				}
@@ -2702,7 +2724,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					ParseInputRecordingCaptureMode((++it)->toStdString());
 				if (!mode.has_value())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Input recording capture mode must be 'full', 'screenshots', or 'savestates'."));
 					return false;
 				}
@@ -2715,7 +2737,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					ParseInputRecordingCaptureMarkers((++it)->toStdString());
 				if (!markers.has_value())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Input recording capture markers must be a comma-separated list of positive marker numbers or ascending ranges (for example, '1,3-5')."));
 					return false;
 				}
@@ -2765,7 +2787,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const std::string filename = (++it)->toStdString();
 				if (!EmuFolders::IsInputRecordingPathValid(filename))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Input recording creation path must be absolute or a valid relative path inside the primary InputRecordings folder."));
 					return false;
 				}
@@ -2859,7 +2881,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				if (s_timed_limiter_mode.has_value())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
 					return false;
 				}
@@ -2872,7 +2894,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
 					return false;
 				}
@@ -2884,7 +2906,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const QString option = *it;
 				if (++it == args.end())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("%1 requires a duration in seconds.").arg(option));
 					return false;
 				}
@@ -2894,7 +2916,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				constexpr qint64 max_duration_seconds = std::numeric_limits<int>::max() / 1000;
 				if (!ok || duration_seconds <= 0 || duration_seconds > max_duration_seconds)
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("%1 duration must be a positive integer no greater than %2 seconds.")
 							.arg(option)
 							.arg(max_duration_seconds));
@@ -2903,7 +2925,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() ||
 					(autoboot && (autoboot->start_turbo.value_or(false) || autoboot->start_unlimited.value_or(false))))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
 					return false;
 				}
@@ -2917,7 +2939,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const QString option = *it;
 				if (++it == args.end())
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("%1 requires a frame count.").arg(option));
 					return false;
 				}
@@ -2926,14 +2948,14 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const qulonglong frame_count = it->toULongLong(&ok);
 				if (!ok || frame_count == 0)
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("%1 frame count must be a positive integer.").arg(option));
 					return false;
 				}
 				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() ||
 					(autoboot && autoboot->start_unlimited.value_or(false)))
 				{
-					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+					ReportStartupError(QStringLiteral("Error"),
 						QStringLiteral("Only one timed or permanent unlimited option may be used."));
 					return false;
 				}
@@ -2957,7 +2979,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			}
 			else if ((*it)[0] == '-')
 			{
-				QMessageBox::critical(nullptr, QStringLiteral("Error"), QStringLiteral("Unknown parameter: '%1'").arg(*it));
+				ReportStartupError(QStringLiteral("Error"), QStringLiteral("Unknown parameter: '%1'").arg(*it));
 				return false;
 			}
 
@@ -2974,7 +2996,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		(autoboot->input_recording_capture_mode.has_value() || !autoboot->input_recording_capture_markers.empty()) &&
 		(autoboot->input_recording.empty() || autoboot->create_input_recording))
 	{
-		QMessageBox::critical(nullptr, QStringLiteral("Error"),
+		ReportStartupError(QStringLiteral("Error"),
 			QStringLiteral("Input recording capture options require -input-recording playback."));
 		return false;
 	}
@@ -3002,7 +3024,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 	}
 	if (FileMcd_IsVolatileMode() && explicit_discard_memory_card_writes)
 	{
-		QMessageBox::critical(nullptr, QStringLiteral("Error"),
+		ReportStartupError(QStringLiteral("Error"),
 			QStringLiteral("-volatile-memory-card cannot be combined with -discard-memory-card-writes."));
 		return false;
 	}
@@ -3013,27 +3035,27 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 	{
 		if (!autoboot || autoboot->input_recording.empty() || autoboot->create_input_recording)
 		{
-			QMessageBox::critical(nullptr, QStringLiteral("Error"),
+			ReportStartupError(QStringLiteral("Error"),
 				QStringLiteral("Agent replay mode requires -input-recording playback."));
 			return false;
 		}
 		if (!s_pine_port_overridden)
 		{
-			QMessageBox::critical(nullptr, QStringLiteral("Error"),
+			ReportStartupError(QStringLiteral("Error"),
 				QStringLiteral("Agent replay mode requires -pine-port."));
 			return false;
 		}
 		if (!autoboot->input_recording_capture_directory.empty() || autoboot->input_recording_capture_mode.has_value() ||
 			!autoboot->input_recording_capture_markers.empty())
 		{
-			QMessageBox::critical(nullptr, QStringLiteral("Error"),
+			ReportStartupError(QStringLiteral("Error"),
 				QStringLiteral("Agent replay mode cannot be combined with marker capture options."));
 			return false;
 		}
 		if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() || autoboot->start_turbo.value_or(false) ||
 			autoboot->start_unlimited.value_or(false))
 		{
-			QMessageBox::critical(nullptr, QStringLiteral("Error"),
+			ReportStartupError(QStringLiteral("Error"),
 				QStringLiteral("Agent replay mode cannot be combined with fast-forward options."));
 			return false;
 		}
@@ -3060,7 +3082,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 	// scanning the game list).
 	if (s_batch_mode && !s_start_big_picture_mode && !autoboot)
 	{
-		QMessageBox::critical(nullptr, QStringLiteral("Error"),
+		ReportStartupError(QStringLiteral("Error"),
 			s_nogui_mode ? QStringLiteral("Cannot use no-gui mode, because no boot filename was specified.") :
 						   QStringLiteral("Cannot use batch mode, because no boot filename was specified."));
 		return false;
