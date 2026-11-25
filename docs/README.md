@@ -54,6 +54,17 @@ line ends. Each mark is one above the file's highest; `time` is local
 file is read afresh and appended in one write on every press and never held
 open, so a script can replace it between presses (`pcsx2/GS/GS.cpp`).
 
+Pause On Misaligned Access, under Advanced settings beside Pause On TLB Miss
+(`PauseOnMisalignedAccess` in `[EmuCore/CPU/Recompiler]`, off by default),
+pauses the VM when an EE load or store's address is not a multiple of its size,
+which raises an address error on a real PS2: LH, LHU and SH (2 bytes), LW,
+LWU, SW, LWC1 and SWC1 (4), LD and SD (8). LWL, LWR, SWL, SWR, LDL, LDR, SDL,
+SDR, LQ and SQ never fault. The log and the error show the instruction's PC
+and the address; the access still runs, and the VM pauses at the end of the
+block, as with Pause On TLB Miss. The recompiler checks only while the setting
+is on; the interpreter always logs such accesses (`pcsx2/vtlb.cpp`,
+`pcsx2/x86/ix86-32/iR5900LoadStore.cpp`).
+
 The toolbar's Settings button always opens Settings, without a menu while a
 game runs (`pcsx2-qt/MainWindow.cpp`).
 

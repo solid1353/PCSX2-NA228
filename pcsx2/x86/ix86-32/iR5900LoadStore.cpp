@@ -59,6 +59,57 @@ REC_FUNC(SQC2);
 
 using namespace Interpreter::OpcodeImpl;
 
+// Calls vtlb_MisalignedAccess for the instruction being recompiled, saving and restoring every register around the
+// call, so the block's register allocation holds whether or not the call runs.
+static void recCallMisalignedAccess(u32 bits, bool store, int addr_reg, u32 addr_const)
+{
+	xSUB(rsp, 16 * 16);
+	for (u32 i = 0; i < 16; i++)
+		xMOVAPS(ptr[rsp + i * 16], xRegisterSSE::GetInstance(i));
+	for (const auto& reg : {rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15})
+		xPUSH(reg);
+
+	if (addr_reg >= 0)
+		xMOV(arg2regd, xRegister32(addr_reg));
+	else
+		xMOV(arg2regd, addr_const);
+	// A delay slot is recompiled with pc at its own address, every other instruction with pc past it.
+	xMOV(arg1regd, g_recompilingDelaySlot ? pc : pc - 4);
+	xMOV(xRegister32(arg3reg), bits / 8);
+	xMOV(xRegister32(arg4reg), store ? 1 : 0);
+	xSUB(rsp, 32);
+	xFastCall((void*)vtlb_MisalignedAccess);
+	xADD(rsp, 32);
+
+	for (const auto& reg : {r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rbx, rax})
+		xPOP(reg);
+	for (u32 i = 0; i < 16; i++)
+		xMOVAPS(xRegisterSSE::GetInstance(i), ptr[rsp + i * 16]);
+	xADD(rsp, 16 * 16);
+}
+
+// With Pause On Misaligned Access, a 16-, 32- or 64-bit load or store whose address isn't a multiple of its size
+// reports itself; the access then goes ahead as before. `addr_reg` holds the address, or is -1 for the constant
+// `addr_const`, which is checked while recompiling.
+static void recCheckAlignment(u32 bits, bool store, int addr_reg, u32 addr_const = 0)
+{
+	if (!EmuConfig.Cpu.Recompiler.PauseOnMisalignedAccess || bits <= 8 || bits >= 128)
+		return;
+
+	const u32 mask = bits / 8 - 1;
+	if (addr_reg < 0)
+	{
+		if (addr_const & mask)
+			recCallMisalignedAccess(bits, store, -1, addr_const);
+		return;
+	}
+
+	xTEST(xRegister32(addr_reg), mask);
+	xForwardJZ32 aligned;
+	recCallMisalignedAccess(bits, store, addr_reg, 0);
+	aligned.SetTarget();
+}
+
 //////////////////////////////////////////////////////////////////////////////////////////
 //
 static void recLoadQuad(u32 bits, bool sign)
@@ -118,6 +169,7 @@ static void recLoad(u32 bits, bool sign)
 		if (bits <= 32 && (srcadr & 0xFFFFE000) == 0x10000000)
 			needs_flush = true;
 
+		recCheckAlignment(bits, false, -1, srcadr);
 		x86reg = vtlb_DynGenReadNonQuad_Const(bits, sign, false, srcadr, alloc_cb);
 	}
 	else
@@ -128,6 +180,7 @@ static void recLoad(u32 bits, bool sign)
 		if (_Imm_ != 0)
 			xADD(arg1regd, _Imm_);
 
+		recCheckAlignment(bits, false, arg1regd.GetId());
 		x86reg = vtlb_DynGenReadNonQuad(bits, sign, false, arg1regd.GetId(), alloc_cb);
 	}
 
@@ -174,6 +227,7 @@ static void recStore(u32 bits)
 		if (bits == 128)
 			dstadr &= ~0x0f;
 
+		recCheckAlignment(bits, true, -1, dstadr);
 		vtlb_DynGenWrite_Const(bits, xmm, dstadr, regt);
 	}
 	else
@@ -193,6 +247,7 @@ static void recStore(u32 bits)
 		if (bits == 128)
 			xAND(arg1regd, ~0x0F);
 
+		recCheckAlignment(bits, true, arg1regd.GetId());
 		// TODO(Stenzek): Use Rs directly if imm=0. But beware of upper bits.
 		vtlb_DynGenWrite(bits, xmm, arg1regd.GetId(), regt);
 	}
@@ -976,6 +1031,7 @@ void recLWC1()
 	if (GPR_IS_CONST1(_Rs_))
 	{
 		const u32 addr = g_cpuConstRegs[_Rs_].UL[0] + _Imm_;
+		recCheckAlignment(32, false, -1, addr);
 		vtlb_DynGenReadNonQuad_Const(32, false, true, addr, alloc_cb);
 	}
 	else
@@ -985,6 +1041,7 @@ void recLWC1()
 		if (_Imm_ != 0)
 			xADD(arg1regd, _Imm_);
 
+		recCheckAlignment(32, false, arg1regd.GetId());
 		vtlb_DynGenReadNonQuad(32, false, true, arg1regd.GetId(), alloc_cb);
 	}
 
@@ -1003,6 +1060,7 @@ void recSWC1()
 	if (GPR_IS_CONST1(_Rs_))
 	{
 		const u32 addr = g_cpuConstRegs[_Rs_].UL[0] + _Imm_;
+		recCheckAlignment(32, true, -1, addr);
 		vtlb_DynGenWrite_Const(32, true, addr, regt);
 	}
 	else
@@ -1012,6 +1070,7 @@ void recSWC1()
 		if (_Imm_ != 0)
 			xADD(arg1regd, _Imm_);
 
+		recCheckAlignment(32, true, arg1regd.GetId());
 		vtlb_DynGenWrite(32, true, arg1regd.GetId(), regt);
 	}
 
