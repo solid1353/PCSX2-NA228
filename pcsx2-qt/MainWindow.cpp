@@ -113,6 +113,70 @@ MainWindow* g_main_window = nullptr;
 
 namespace
 {
+	// A status bar button with a menu, the speed, renderer or resolution, as wide as its icon and text need with the
+	// padding even on both sides: Qt would leave room for the menu arrow, which these buttons don't draw. Once given
+	// its widest texts, it asks for the width the widest would take, whatever its text, so nothing beside it moves.
+	class StatusBarButton final : public QToolButton
+	{
+	public:
+		using QToolButton::QToolButton;
+
+		void setWidestTexts(const QStringList& texts)
+		{
+			m_widest_text.clear();
+			for (const QString& text : texts)
+			{
+				if (fontMetrics().horizontalAdvance(text) > fontMetrics().horizontalAdvance(m_widest_text))
+					m_widest_text = text;
+			}
+			updateGeometry();
+		}
+
+		QSize sizeHint() const override
+		{
+			// What the button draws, the icon, the 4 pixels Qt leaves after it and the widest text, in the style's frame
+			// without its menu. QToolButton would add a space on each side of the text in place of that gap, which,
+			// with the text drawn right after the icon, leaves the right side wider.
+			QStyleOptionToolButton option;
+			initStyleOption(&option);
+			option.features &= ~(QStyleOptionToolButton::HasMenu | QStyleOptionToolButton::MenuButtonPopup |
+								 QStyleOptionToolButton::PopupDelay);
+			const QFontMetrics metrics = fontMetrics();
+			const QString& widest = (metrics.horizontalAdvance(m_widest_text) > metrics.horizontalAdvance(text())) ? m_widest_text : text();
+			const QSize text_size = metrics.size(Qt::TextShowMnemonic, widest);
+			const QSize content(option.iconSize.width() + 4 + text_size.width(), std::max(option.iconSize.height(), text_size.height()));
+			option.rect.setSize(content);
+			// The style puts 4 pixels more of the room it adds after the text than before the icon; without them the
+			// two sides match.
+			QSize size = style()->sizeFromContents(QStyle::CT_ToolButton, &option, content, this);
+			size.rwidth() -= 4;
+			return size;
+		}
+
+		// Short of room, it shrinks down to its icon and shortens its text with an ellipsis.
+		QSize minimumSizeHint() const override
+		{
+			QSize size = sizeHint();
+			const QFontMetrics metrics = fontMetrics();
+			size.setWidth(std::max(0, size.width() - std::max(metrics.horizontalAdvance(m_widest_text), metrics.horizontalAdvance(text()))));
+			return size;
+		}
+
+	protected:
+		void paintEvent(QPaintEvent*) override
+		{
+			QStyleOptionToolButton option;
+			initStyleOption(&option);
+			const int decoration_width = minimumSizeHint().width();
+			option.text = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, width() - decoration_width));
+			QStylePainter painter(this);
+			painter.drawComplexControl(QStyle::CC_ToolButton, option);
+		}
+
+	private:
+		QString m_widest_text;
+	};
+
 	// Where a status bar button's menu opens: under the button's outline, its left edge on the outline's, or above it
 	// when the screen has no room below.
 	QPoint StatusBarMenuPosition(const QToolButton* button, QMenu* menu)
@@ -126,7 +190,7 @@ namespace
 	}
 
 	// Moves a status bar button's menu where StatusBarMenuPosition says as it shows, in place of where Qt puts it, and on
-	// Windows 11 rounds its corners as Windows rounds a window's; earlier Windows ignore it.
+	// Windows 11 rounds its corners slightly, as Windows 11 rounds its own menus; earlier Windows ignore it.
 	class StatusBarMenuPlacer final : public QObject
 	{
 	public:
@@ -144,7 +208,7 @@ namespace
 				QMenu* menu = static_cast<QMenu*>(object);
 				menu->move(StatusBarMenuPosition(m_button, menu));
 #ifdef _WIN32
-				const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+				const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUNDSMALL;
 				DwmSetWindowAttribute(reinterpret_cast<HWND>(menu->winId()), DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
 #endif
 			}
@@ -155,36 +219,11 @@ namespace
 		QToolButton* m_button;
 	};
 
-	// A status bar button that, short of room, shrinks down to its icon and shortens its text with an ellipsis.
-	class StatusBarButton final : public QToolButton
-	{
-	public:
-		using QToolButton::QToolButton;
-
-		QSize minimumSizeHint() const override
-		{
-			QSize size = sizeHint();
-			size.setWidth(std::max(0, size.width() - fontMetrics().horizontalAdvance(text())));
-			return size;
-		}
-
-	protected:
-		void paintEvent(QPaintEvent*) override
-		{
-			QStyleOptionToolButton option;
-			initStyleOption(&option);
-			const int decoration_width = minimumSizeHint().width();
-			option.text = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, width() - decoration_width));
-			QStylePainter painter(this);
-			painter.drawComplexControl(QStyle::CC_ToolButton, option);
-		}
-	};
-
 	// Makes a status bar field a flat button like the speed's: its icon beside its text, an outline on hover and its
 	// menu on a click, without the menu arrow, since the field says what it holds.
-	QToolButton* CreateStatusBarButton(QWidget* parent, const QString& icon)
+	StatusBarButton* CreateStatusBarButton(QWidget* parent, const QString& icon)
 	{
-		QToolButton* button = new StatusBarButton(parent);
+		StatusBarButton* button = new StatusBarButton(parent);
 		button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 		button->setContentsMargins(10, 0, 10, 0);
 		button->setAutoRaise(true);
@@ -860,11 +899,12 @@ void MainWindow::setupStatusBarWidgets()
 
 	m_status_volume_widget = new QWidget(m_ui.statusBar);
 	m_status_volume_widget->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
-	m_status_volume_widget->setContentsMargins(10, 0, 10, 0);
+	// No margin before the volume, so the gap before it is the bar's own, as between its other fields.
+	m_status_volume_widget->setContentsMargins(0, 0, 10, 0);
 	m_status_volume_widget->setFixedHeight(20);
 	QHBoxLayout* volume_layout = new QHBoxLayout(m_status_volume_widget);
 	volume_layout->setContentsMargins(0, 0, 0, 0);
-	volume_layout->setSpacing(4);
+	volume_layout->setSpacing(0);
 
 	m_status_volume_mute_button = new QToolButton(m_status_volume_widget);
 	m_status_volume_mute_button->setAutoRaise(true);
@@ -873,6 +913,8 @@ void MainWindow::setupStatusBarWidgets()
 	m_status_volume_mute_button->setFixedHeight(20);
 	connect(m_status_volume_mute_button, &QToolButton::clicked, this, [this]() { applyStatusBarVolumeChanges(std::nullopt, true); });
 	volume_layout->addWidget(m_status_volume_mute_button);
+	// The mute icon, the slider and the number sit as far apart as the bar's fields do.
+	volume_layout->addSpacing(10);
 
 	m_status_volume_slider = new QSlider(Qt::Horizontal, m_status_volume_widget);
 	m_status_volume_slider->setRange(0, 100);
@@ -901,11 +943,13 @@ void MainWindow::setupStatusBarWidgets()
 	connect(m_status_volume_slider, &QSlider::sliderReleased, this,
 		[this]() { applyStatusBarVolumeChanges(m_status_volume_slider->value(), false); });
 	volume_layout->addWidget(m_status_volume_slider);
+	volume_layout->addSpacing(14);
 
 	m_status_volume_label = new QLabel(m_status_volume_widget);
 	m_status_volume_label->setFixedHeight(20);
-	// As wide as the widest of its texts in this language and font, so the fields beside it stay where they are.
-	m_status_volume_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+	// As wide as the widest of its texts in this language and font, so the fields beside it stay where they are, and
+	// left-aligned, so its gap from the slider never changes.
+	m_status_volume_label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 	m_status_volume_label->setFixedWidth(std::max(m_status_volume_label->fontMetrics().horizontalAdvance(tr("Muted")),
 		m_status_volume_label->fontMetrics().horizontalAdvance(tr("%1%").arg(100))));
 	volume_layout->addWidget(m_status_volume_label);
