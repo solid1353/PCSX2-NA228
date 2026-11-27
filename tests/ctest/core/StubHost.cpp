@@ -299,6 +299,8 @@ std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::stri
 		return 13;
 	if (str == "E")
 		return 69;
+	if (str == "Alt")
+		return 18;
 	if (str == "W")
 		return 87;
 	return std::nullopt;

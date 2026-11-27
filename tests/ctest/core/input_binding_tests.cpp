@@ -121,6 +121,18 @@ namespace
 		}
 	};
 
+	// A keyboard hotkey chord over a pad key, as Alt+Enter is over Start.
+	class KeyboardHotkeyChordTest : public KeyboardPadChordTest
+	{
+	protected:
+		void ConfigureBindings() override
+		{
+			m_settings.SetStringList("Pad1", "Up", {"Keyboard/W"});
+			m_settings.SetStringList(InputManager::GetHotkeyConfigSection(*InputManager::GetHotkeyInfo("HoldTurbo")).c_str(),
+				"HoldTurbo", {"Keyboard/Alt & Keyboard/W"});
+		}
+	};
+
 	class SelectStartR1Test : public KeyboardPadChordTest
 	{
 	protected:
@@ -232,6 +244,50 @@ TEST_F(ControllerHotkeyChordTest, CompletedHotkeyChordReleasesAnAlreadyHeldPadIn
 	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
 	Press("Pointer-0/Button0", 0.0f);
 	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+}
+
+TEST_F(KeyboardHotkeyChordTest, HotkeyKeyPressesNoPadInputUntilReleasedWhenTheModifierLiftsFirst)
+{
+	Key(18, 1.0f);
+	Key(87, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+	Key(18, 0.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+	Key(87, 0.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+
+	Key(87, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 255.0f);
+	Key(87, 0.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+}
+
+TEST_F(KeyboardHotkeyChordTest, HotkeyKeyPressesNoPadInputWhenItLiftsFirst)
+{
+	Key(18, 1.0f);
+	Key(87, 1.0f);
+	Key(87, 0.0f);
+	Key(18, 0.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+
+	Key(87, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 255.0f);
+	Key(87, 0.0f);
+}
+
+TEST_F(KeyboardHotkeyChordTest, HotkeyTakesAnAlreadyHeldPadKeyUntilItIsReleased)
+{
+	Key(87, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 255.0f);
+	Key(18, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+	Key(18, 0.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
+	Key(87, 0.0f);
+
+	Key(87, 1.0f);
+	EXPECT_FLOAT_EQ(PadUp(0), 255.0f);
+	Key(87, 0.0f);
 }
 
 // A stick deflection inside the analog deadzone centers the stick in every direction,

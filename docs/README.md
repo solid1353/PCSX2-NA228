@@ -19,7 +19,9 @@ implementation is in `pcsx2/VMManager.cpp` and
 
 While a hotkey chord such as `SDL-0/Guide & SDL-0/DPadUp` is fully held,
 controller and keyboard pad bindings made only of its keys stay released, so
-the game does not see the chord's inputs (`pcsx2/Input/InputManager.cpp`).
+the game does not see the chord's inputs. A keyboard key a chord took presses
+no pad input until it is released, whichever key lifts first, so Enter does not
+reach the game after Alt+Enter (`pcsx2/Input/InputManager.cpp`).
 
 Starting a game with a non-default PAL frame rate shows no warning.
 
