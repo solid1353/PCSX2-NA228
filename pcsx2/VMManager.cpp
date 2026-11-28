@@ -2010,6 +2010,10 @@ bool VMManager::RequestReset()
 
 	VMManager::Reset();
 
+	// A reset asked for while paused starts the game running again, so it shows.
+	if (s_state.load(std::memory_order_acquire) == VMState::Paused)
+		SetPaused(false);
+
 	return true;
 }
 

@@ -2328,6 +2328,8 @@ void MainWindow::requestReset()
 	if (!s_vm_valid)
 		return;
 
+	// A reset asked for while paused starts the game running again, so it shows.
+	const bool resume = s_vm_paused;
 	const auto lock = pauseAndLockVM();
 
 	// Check if memcard is busy, deny request if so
@@ -2337,6 +2339,8 @@ void MainWindow::requestReset()
 	}
 
 	g_emu_thread->resetVM();
+	if (resume)
+		g_emu_thread->setVMPaused(false);
 }
 
 bool MainWindow::requestShutdown(bool allow_confirm, bool allow_save_to_state, bool default_save_to_state)
