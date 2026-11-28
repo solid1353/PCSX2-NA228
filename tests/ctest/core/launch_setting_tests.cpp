@@ -81,6 +81,16 @@ namespace
 		const std::filesystem::path directory = std::filesystem::current_path() /
 		                                        ("launch-setting-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 		ASSERT_TRUE(std::filesystem::create_directory(directory));
+		// The folder goes when the test ends, however it ends.
+		struct Cleanup
+		{
+			std::filesystem::path directory;
+			~Cleanup()
+			{
+				std::error_code error;
+				std::filesystem::remove_all(directory, error);
+			}
+		} cleanup{directory};
 		INISettingsInterface base((directory / "PCSX2.ini").string());
 		INISettingsInterface game((directory / "game.ini").string());
 		base.SetIntValue("EmuCore/Speedhacks", "EECycleRate", -1);
