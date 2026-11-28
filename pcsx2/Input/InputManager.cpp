@@ -205,7 +205,6 @@ static constexpr NA228AppHotkey s_na228_app_hotkeys[] = {
 	{"FrameAdvance", TRANSLATE_NOOP("Hotkeys", "Frame advance"), {}},
 	{"IncreaseSpeed", TRANSLATE_NOOP("Hotkeys", "Target speed up"), {}},
 	{"DecreaseSpeed", TRANSLATE_NOOP("Hotkeys", "Target speed down"), {}},
-	{"ToggleSoftwareRendering", TRANSLATE_NOOP("Hotkeys", "Software renderer"), {}},
 };
 
 // ------------------------------------------------------------------------

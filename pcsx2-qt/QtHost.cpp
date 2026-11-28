@@ -1950,7 +1950,9 @@ QString QtHost::GetAppConfigSuffix()
 #elif defined(PCSX2_DEVBUILD)
 	return QStringLiteral(" [Devel]");
 #else
-	return QString();
+	// One Release build serves players and research: any run the NA2.28 app didn't start is the research PCSX2, marked as
+	// the dev fork's Devel build was.
+	return Host::RunByNA228App() ? QString() : QStringLiteral(" [Devel]");
 #endif
 }
 

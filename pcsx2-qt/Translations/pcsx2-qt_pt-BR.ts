@@ -17751,10 +17751,6 @@ Swap chain: see Microsoft&apos;s Terminology Portal.</extracomment>
       <translation>Diminuir velocidade-alvo</translation>
     </message>
     <message>
-      <source>Software renderer</source>
-      <translation>Renderizador por software</translation>
-    </message>
-    <message>
       <location filename="../../pcsx2/Input/InputManager.cpp"/>
       <source>Dump state</source>
       <translation>Despejar state</translation>
