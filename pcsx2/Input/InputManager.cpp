@@ -5,6 +5,7 @@
 #include "ImGui/ImGuiManager.h"
 #include "Input/InputManager.h"
 #include "Input/InputSource.h"
+#include "Netplay.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "USB/USB.h"
@@ -205,7 +206,6 @@ static constexpr NA228AppHotkey s_na228_app_hotkeys[] = {
 	{"IncreaseSpeed", TRANSLATE_NOOP("Hotkeys", "Target speed up"), {}},
 	{"DecreaseSpeed", TRANSLATE_NOOP("Hotkeys", "Target speed down"), {}},
 	{"ToggleSoftwareRendering", TRANSLATE_NOOP("Hotkeys", "Software renderer"), {}},
-	{"GSDumpSingleFrame", TRANSLATE_NOOP("Hotkeys", "Drawing dump, single frame"), {}},
 };
 
 // ------------------------------------------------------------------------
@@ -901,29 +901,70 @@ float InputManager::ApplySingleBindingScale(float scale, float deadzone, float v
 	return (deadzone > 0.0f && svalue < deadzone) ? 0.0f : svalue;
 }
 
+// Run by the NA2.28 app, whether a hotkey works in the game as it plays now. A live match keeps to what doesn't touch
+// the match: closing it, the window, screenshots and the volume, and in development dumping its state. A replay offers
+// everything but loading a state, which wouldn't keep to the recording.
+static bool NA228AppHotkeyWorks(const char* name)
+{
+	if (Netplay::IsLiveMatch())
+	{
+		static constexpr const char* LIVE_MATCH_HOTKEYS[] = {"ShutdownVM", "ToggleFullscreen", "RecenterDisplay",
+			"Screenshot", "Mute", "IncreaseVolume", "DecreaseVolume"};
+		for (const char* live : LIVE_MATCH_HOTKEYS)
+		{
+			if (std::strcmp(name, live) == 0)
+				return true;
+		}
+		return std::strcmp(name, "SaveStateToSlot") == 0 && Host::GetBoolSettingValue("NA228", "Development", false);
+	}
+	return !Netplay::IsReplaySession() || std::strcmp(name, "LoadStateFromSlot") != 0;
+}
+
+// Where a state can be saved but not loaded, in a replay or a live match in development, saving is called dumping.
+static bool NA228AppDumpsStates()
+{
+	return Netplay::IsReplaySession() || (Netplay::IsLiveMatch() && Host::GetBoolSettingValue("NA228", "Development", false));
+}
+
+// Run by the NA2.28 app, each hotkey PCSX2 defines that the app offers, under the app's name for it, with saving a
+// state called dumping where dumps.
+static const std::vector<HotkeyInfo>& NA228AppHotkeyInfos(bool dumps)
+{
+	static const auto make = [](bool dumping) {
+		std::vector<HotkeyInfo> infos;
+		for (const NA228AppHotkey& app_hotkey : s_na228_app_hotkeys)
+		{
+			for (const HotkeyInfo* hotkey_list : s_hotkey_list)
+			{
+				for (const HotkeyInfo* hotkey = hotkey_list; hotkey->name != nullptr; hotkey++)
+				{
+					if (std::strcmp(hotkey->name, app_hotkey.name) != 0)
+						continue;
+					const char* display_name = (dumping && std::strcmp(hotkey->name, "SaveStateToSlot") == 0) ?
+												   TRANSLATE_NOOP("Hotkeys", "Dump state") :
+												   app_hotkey.display_name;
+					infos.push_back({hotkey->name, hotkey->category, display_name, hotkey->handler});
+				}
+			}
+		}
+		return infos;
+	};
+	static const std::vector<HotkeyInfo> s_saving = make(false);
+	static const std::vector<HotkeyInfo> s_dumping = make(true);
+	return dumps ? s_dumping : s_saving;
+}
+
 std::vector<const HotkeyInfo*> InputManager::GetHotkeyList()
 {
 	std::vector<const HotkeyInfo*> ret;
 	if (Host::RunByNA228App())
 	{
-		// Each the hotkey PCSX2 defines, under the app's name for it.
-		static const std::vector<HotkeyInfo> s_na228_app_hotkey_infos = []() {
-			std::vector<HotkeyInfo> infos;
-			for (const NA228AppHotkey& app_hotkey : s_na228_app_hotkeys)
-			{
-				for (const HotkeyInfo* hotkey_list : s_hotkey_list)
-				{
-					for (const HotkeyInfo* hotkey = hotkey_list; hotkey->name != nullptr; hotkey++)
-					{
-						if (std::strcmp(hotkey->name, app_hotkey.name) == 0)
-							infos.push_back({hotkey->name, hotkey->category, app_hotkey.display_name, hotkey->handler});
-					}
-				}
-			}
-			return infos;
-		}();
-		for (const HotkeyInfo& hotkey : s_na228_app_hotkey_infos)
-			ret.push_back(&hotkey);
+		// The Hotkeys window lists the hotkeys that work in the game as it plays now.
+		for (const HotkeyInfo& hotkey : NA228AppHotkeyInfos(NA228AppDumpsStates()))
+		{
+			if (NA228AppHotkeyWorks(hotkey.name))
+				ret.push_back(&hotkey);
+		}
 		return ret;
 	}
 
@@ -937,7 +978,24 @@ std::vector<const HotkeyInfo*> InputManager::GetHotkeyList()
 
 void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 {
-	// Only the hotkeys the list gives: run by the NA2.28 app, no other fires, whatever a settings file binds it to.
+	// Run by the NA2.28 app, only the hotkeys it offers, whatever a settings file binds another to, each doing nothing
+	// and showing nothing where it doesn't work as the game plays then.
+	if (Host::RunByNA228App())
+	{
+		for (const HotkeyInfo& hotkey : NA228AppHotkeyInfos(false))
+		{
+			const std::vector<std::string> bindings(si.GetStringList("Hotkeys", hotkey.name));
+			if (bindings.empty())
+				continue;
+
+			AddBindings(bindings, InputButtonEventHandler{[name = hotkey.name, handler = hotkey.handler](s32 pressed) {
+				if (NA228AppHotkeyWorks(name))
+					handler(pressed);
+			}}, InputBindingInfo::Type::Button, si, "Hotkeys", hotkey.name, is_profile);
+		}
+		return;
+	}
+
 	for (const HotkeyInfo* hotkey : GetHotkeyList())
 	{
 		const std::vector<std::string> bindings(si.GetStringList("Hotkeys", hotkey->name));

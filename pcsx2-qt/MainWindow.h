@@ -153,6 +153,10 @@ public Q_SLOTS:
 	void setStatusSpeedText(const QString& text, bool live_match);
 	void setStatusConnectionRoute(bool relayed);
 
+	/// Clicks the status bar's connection, or the speed in a live match, or the toolbar's Restart, as a player would,
+	/// for an agent's check. False for another name or one that doesn't show.
+	bool clickStatusBarField(const QString& field);
+
 	/// The window as it draws with the status bar button "speed", "renderer" or "resolution" as the mouse over it
 	/// draws it and its menu open where it opens, on a picture grown to hold the menu, for an agent's check. Nothing
 	/// shows on screen. Empty for another name.
@@ -271,6 +275,7 @@ private:
 	void cancelNetplay();
 	void onNetplayTick();
 	void setupStatusBarWidgets();
+	void updateStatusBarTooltips();
 	void applyStatusBarVolumeChanges(std::optional<int> volume, bool toggle_mute, bool show_osd = false);
 	void connectSignals();
 	void createRendererSwitchMenu();
@@ -371,8 +376,9 @@ private:
 	// alone, and the connection item shows.
 	bool m_status_speed_live = false;
 	QMenu* m_status_speed_menu = nullptr;
-	// In a live match, first on the left: how the two PCs connect, Direct or Relay, which toggles the connection
-	// details on screen.
+	// Whether PCSX2 shows its on-screen FPS and speed, as the speed's toggle last set them in a live match.
+	bool m_status_speed_shows_fps = false;
+	// In a live match: how the two PCs connect, Direct or Relay, which toggles the connection details on screen.
 	QToolButton* m_status_connection_widget = nullptr;
 	QToolButton* m_status_resolution_widget = nullptr;
 

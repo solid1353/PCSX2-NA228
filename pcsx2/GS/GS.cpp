@@ -244,6 +244,10 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 {
 	Console.WriteLn("Reopening GS with %s device", recreate_device ? "new" : "existing");
 
+	// Automatic opens the renderer it picks, as a first open does, so the renderer in use is that one, never Automatic.
+	if (new_renderer == GSRendererType::Auto)
+		new_renderer = GSUtil::GetPreferredRenderer();
+
 	g_gs_renderer->Flush(GSState::GSFlushReason::GSREOPEN);
 
 	if (recreate_device && !recreate_renderer)
@@ -494,6 +498,14 @@ void GSStopGSDump()
 {
 	if (g_gs_renderer)
 		g_gs_renderer->StopGSDump();
+}
+
+void GSWriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback)
+{
+	if (g_gs_renderer)
+		g_gs_renderer->WriteSavestateGSDump(std::move(data_callback));
+	else
+		data_callback({});
 }
 
 bool GSBeginCapture(std::string filename)

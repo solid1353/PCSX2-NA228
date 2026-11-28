@@ -17755,8 +17755,9 @@ Swap chain: see Microsoft&apos;s Terminology Portal.</extracomment>
       <translation>Renderizador por software</translation>
     </message>
     <message>
-      <source>Drawing dump, single frame</source>
-      <translation>Dump de desenho, quadro único</translation>
+      <location filename="../../pcsx2/Input/InputManager.cpp"/>
+      <source>Dump state</source>
+      <translation>Despejar state</translation>
     </message>
   </context>
   <context>
@@ -19666,6 +19667,46 @@ Clique com o botão direito pra remover a associação</translation>
       <location filename="../MainWindow.cpp"/>
       <source>Dump State</source>
       <translation>Despejar State</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Close</source>
+      <translation>Fechar</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Restart</source>
+      <translation>Reiniciar</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to change</source>
+      <translation>Clique para mudar</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to change speed or show FPS</source>
+      <translation>Clique para mudar a velocidade ou mostrar o FPS</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to show FPS and speed</source>
+      <translation>Clique para mostrar o FPS e a velocidade</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to hide FPS and speed</source>
+      <translation>Clique para esconder o FPS e a velocidade</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to show connection details</source>
+      <translation>Clique para mostrar os detalhes da conexão</translation>
+    </message>
+    <message>
+      <location filename="../MainWindow.cpp"/>
+      <source>Click to hide connection details</source>
+      <translation>Clique para esconder os detalhes da conexão</translation>
     </message>
     <message>
       <location filename="../MainWindow.cpp"/>

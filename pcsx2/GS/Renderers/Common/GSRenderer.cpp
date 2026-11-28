@@ -722,6 +722,8 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		PerformanceMetrics::Update(registers_written, fb_sprite_frame, false);
 	}
 
+	RecordRecentGSDumpFrame(field);
+
 	// snapshot
 	if (!m_snapshot.empty())
 	{
@@ -922,9 +924,51 @@ void GSRenderer::SaveOSDSnapshot()
 	CompressAndWriteScreenshot(fmt::format("{}.{}", path, GetScreenshotSuffix()), width, height, std::move(pixels), false);
 }
 
+void GSRenderer::WriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback)
+{
+	// The oldest kept frame's state starts the dump, and the completed frames' packets follow it,
+	// so the dump ends on the last presented frame. Nothing is written before a frame completes.
+	if (m_recent_gs_dump_frames.size() < 2)
+	{
+		data_callback({});
+		return;
+	}
+
+	u32 screenshot_width = 0, screenshot_height = 0;
+	std::vector<u32> screenshot_pixels;
+	SaveSnapshotToMemory(640, 480, true, false, &screenshot_width, &screenshot_height, &screenshot_pixels);
+	const RecentGSDumpFrame& first = *m_recent_gs_dump_frames.front();
+	const freezeData fd = {static_cast<int>(first.state.size()), const_cast<u8*>(first.state.data())};
+	std::unique_ptr<GSDumpBase> dump = GSDumpBase::CreateZstDump("GS", VMManager::GetDiscSerial(),
+		VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
+		screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, &first.regs, std::move(data_callback));
+	for (size_t i = 0; i + 1 < m_recent_gs_dump_frames.size(); i++)
+		dump->AppendPackets(m_recent_gs_dump_frames[i]->packets.GetPackets());
+	dump->Complete();
+}
+
 static std::string GSGetBaseFilename()
 {
 	std::string filename;
+
+	// Run by the NA2.28 app, files are named after the mod and when they were made, as the app's own are, whatever
+	// PCSX2's game database calls the ISO's serial.
+	if (Host::RunByNA228App())
+	{
+		const time_t now = time(nullptr);
+		char local_time[32];
+		filename = "NA2.28";
+		if (strftime(local_time, sizeof(local_time), "%Y-%m-%d %H.%M.%S", localtime(&now)))
+			filename += fmt::format("_{}", local_time);
+		static time_t prev_app_snap;
+		static int app_n = 2;
+		if (now == prev_app_snap)
+			filename += fmt::format(" ({})", app_n++);
+		else
+			app_n = 2;
+		prev_app_snap = now;
+		return filename;
+	}
 
 	// append the game serial and title
 	if (std::string name(VMManager::GetTitle(true)); !name.empty())
@@ -970,8 +1014,9 @@ static std::string GSGetBaseFilename()
 
 std::string GSGetBaseSnapshotFilename()
 {
-	// If organize by game is enabled, use or create a game-specific folder.
-	if (GSConfig.OrganizeSnapshotsByGame)
+	// If organize by game is enabled, use or create a game-specific folder. Run by the NA2.28 app, the folder is the
+	// app's own.
+	if (GSConfig.OrganizeSnapshotsByGame && !Host::RunByNA228App())
 	{
 		const bool prefer_english = Host::GetBaseBoolSettingValue("UI", "PreferEnglishGameList", false);
 		std::string game_name = VMManager::GetTitle(prefer_english);

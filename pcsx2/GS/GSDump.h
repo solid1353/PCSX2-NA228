@@ -7,6 +7,9 @@
 #include "GS/GSRegs.h"
 #include "GS/Renderers/SW/GSVertexSW.h"
 
+#include <functional>
+#include <vector>
+
 /*
 
 Dump file format:
@@ -43,29 +46,40 @@ struct GSDumpHeader
 
 class GSDumpBase
 {
+	using DataCallback = std::function<void(std::vector<u8>)>;
+
 	FILE* m_gs;
 	std::string m_filename;
 	int m_frames;
 	int m_extra_frames;
+	DataCallback m_data_callback;
+	std::vector<u8> m_data;
+	bool m_completed = false;
+	bool m_failed = false;
 
 protected:
 	void AddHeader(const std::string& serial, u32 crc,
 		u32 screenshot_width, u32 screenshot_height, const u32* screenshot_pixels,
 		const freezeData& fd, const GSPrivRegSet* regs);
 	void Write(const void* data, size_t size);
+	void SetError() { m_failed = true; }
+	bool HasError() const { return m_failed; }
 
 	virtual void AppendRawData(const void* data, size_t size) = 0;
 	virtual void AppendRawData(u8 c) = 0;
 
 public:
-	GSDumpBase(std::string fn);
+	GSDumpBase(std::string fn, DataCallback data_callback = {});
 	virtual ~GSDumpBase();
+	void Complete() { m_completed = true; }
 
 	__fi const std::string& GetPath() const { return m_filename; }
 
 	void ReadFIFO(u32 size);
 	void Transfer(int index, const u8* mem, size_t size);
 	bool VSync(int field, bool last, const GSPrivRegSet* regs);
+	// Appends packets that a GSDumpPacketRecorder recorded.
+	void AppendPackets(const std::vector<u8>& packets);
 
 	static std::unique_ptr<GSDumpBase> CreateUncompressedDump(
 		const std::string& fn, const std::string& serial, u32 crc,
@@ -78,5 +92,20 @@ public:
 	static std::unique_ptr<GSDumpBase> CreateZstDump(
 		const std::string& fn, const std::string& serial, u32 crc,
 		u32 screenshot_width, u32 screenshot_height, const u32* screenshot_pixels,
-		const freezeData& fd, const GSPrivRegSet* regs);
+		const freezeData& fd, const GSPrivRegSet* regs, DataCallback data_callback = {});
+};
+
+// Records dump packets in memory, without a header, to append to a dump later.
+class GSDumpPacketRecorder final : public GSDumpBase
+{
+	std::vector<u8> m_packets;
+
+	void AppendRawData(const void* data, size_t size) override;
+	void AppendRawData(u8 c) override;
+
+public:
+	GSDumpPacketRecorder();
+
+	const std::vector<u8>& GetPackets() const { return m_packets; }
+	void Clear() { m_packets.clear(); }
 };

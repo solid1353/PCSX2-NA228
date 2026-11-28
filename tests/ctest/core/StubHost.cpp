@@ -75,6 +75,11 @@ bool Host::SaveWindowScreenshot(std::string window, std::string path)
 	return false;
 }
 
+bool Host::ClickStatusBarField(std::string field)
+{
+	return false;
+}
+
 bool Host::CopyTextToClipboard(const std::string_view text)
 {
 	return false;

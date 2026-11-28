@@ -84,6 +84,11 @@ namespace Host
 	/// has drawn.
 	bool SaveWindowScreenshot(std::string window, std::string path);
 
+	/// Clicks a field of the main window's status bar or its Restart as a player would, for an agent's check:
+	/// "connection", "speed" in a live match, which have no menu, or "restart". False for another name or a field that
+	/// doesn't show.
+	bool ClickStatusBarField(std::string field);
+
 	/// Opens a URL, using the default application.
 	void OpenURL(const std::string_view url);
 

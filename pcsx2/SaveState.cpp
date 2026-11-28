@@ -1018,7 +1018,11 @@ static bool SaveState_AddToZip(zip_t* zf, ArchiveEntryList* srclist, SaveStateSc
 			return false;
 		}
 
-		zip_set_file_compression(zf, fi, compression, compression_level);
+		// A file Zstandard has compressed already, the GS dump, goes in as it is.
+		if (entry.GetFilename().ends_with(".zst"))
+			zip_set_file_compression(zf, fi, ZIP_CM_STORE, 0);
+		else
+			zip_set_file_compression(zf, fi, compression, compression_level);
 	}
 
 	if (screenshot)
@@ -1039,6 +1043,18 @@ static bool SaveState_AddToZip(zip_t* zf, ArchiveEntryList* srclist, SaveStateSc
 	}
 
 	return true;
+}
+
+void SaveState_AddEntry(ArchiveEntryList& list, std::string filename, const std::vector<u8>& data)
+{
+	uptr end = 0;
+	for (uint i = 0; i < list.GetLength(); i++)
+		end = std::max<uptr>(end, list[i].GetDataIndex() + list[i].GetDataSize());
+	ArchiveEntryList::VmStateBuffer& buffer = list.GetBuffer();
+	if (buffer.size() < end + data.size())
+		buffer.resize(end + data.size());
+	std::memcpy(buffer.data() + end, data.data(), data.size());
+	list.Add(ArchiveEntry(std::move(filename)).SetDataIndex(end).SetDataSize(data.size()));
 }
 
 bool SaveState_ZipToDisk(

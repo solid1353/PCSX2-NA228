@@ -183,6 +183,7 @@ namespace PINEServer
 		MsgClose = 0x84, /**< PCSX2-NA228's own: closes PCSX2, as its Close does, for an agent done with it. */
 		MsgWindowScreenshotToFile = 0x85, /**< PCSX2-NA228's own: writes a PCSX2 window, by name, as PNG. */
 		MsgPressHotkey = 0x86, /**< PCSX2-NA228's own: presses and releases a hotkey by name, as a key bound to it. */
+		MsgClickStatusBar = 0x87, /**< PCSX2-NA228's own: clicks a status bar field by name, as a player would. */
 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
 	};
 
@@ -904,6 +905,22 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				if (path.find('\0') != std::string::npos || !Host::SaveWindowScreenshot(std::move(window), std::move(path)))
 					goto error;
 				buf_cnt += 9 + name_length + length;
+				ret_buffer[ret_cnt] = 1;
+				ret_cnt += 1;
+				break;
+			}
+			case MsgClickStatusBar:
+			{
+				// u8 version 1, u32 length then the field's name, "connection", "speed" in a live match, or the
+				// toolbar's "restart"; replies u8 1 once clicked. A field that doesn't show, or another name, is refused.
+				if (!SafetyChecks(buf_cnt, 5, ret_cnt, 1, buf_size) || buf[buf_cnt] != 1) [[unlikely]]
+					goto error;
+				const u32 length = FromSpan<u32>(buf, buf_cnt + 1);
+				if (length == 0 || length > 64 || !SafetyChecks(buf_cnt + 5, static_cast<int>(length), ret_cnt, 1, buf_size))
+					goto error;
+				if (!Host::ClickStatusBarField(std::string(reinterpret_cast<const char*>(&buf[buf_cnt + 5]), length)))
+					goto error;
+				buf_cnt += 5 + length;
 				ret_buffer[ret_cnt] = 1;
 				ret_cnt += 1;
 				break;

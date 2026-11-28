@@ -12,6 +12,7 @@
 #include <vector>
 
 struct Pcsx2Config;
+class SettingsInterface;
 
 // Delay-based lockstep netplay between two PCs. The host opens a room on the matchmaking server and waits, without
 // running the game, until a guest joins with the room's code; the server passes each PC's connection details to the
@@ -174,11 +175,15 @@ namespace Netplay
 	/// Whether a configured session has not ended. The PS2 clock is fixed while one is, and savestates are refused.
 	bool IsActive();
 
+	/// After the console of a replay, ended or not, is back where the replay started, from its state or power-on: the
+	/// replay plays again from its first frame.
+	void RestartReplay();
+
 	/// While a session is set up, puts every setting that changes how the game runs back to PCSX2's defaults, so
 	/// two PCs with different settings run the same game: CPU, speed hacks and game fixes (the game database's own
 	/// still apply), cheats and patches, GS readbacks, the network adapter and USB devices, fast boot, both pads
 	/// connected without multitaps, and no memory cards. Runs each time the core settings load.
-	void LockSettings(Pcsx2Config& config);
+	void LockSettings(Pcsx2Config& config, const SettingsInterface& si);
 
 	/// Puts this PC's own player's input back into pad 1, which holds a player's input from the last VSync, so this
 	/// VSync's input changes apply to what the player holds. Runs on the CPU thread once per VSync, before input is read.

@@ -83,6 +83,7 @@ public Q_SLOTS:
 	void stopFullscreenUI();
 	void startVM(std::shared_ptr<VMBootParameters> boot_params);
 	void resetVM();
+	void restartVM();
 	void setVMPaused(bool paused);
 	void shutdownVM(bool save_state = true);
 	void loadState(const QString& filename);
@@ -311,4 +312,8 @@ namespace QtHost
 
 	/// Whether the command line plays back a recorded match (-netplay-replay), which the window shows to a viewer.
 	bool PlaysNetplayReplay();
+
+	/// Whether the command line plays a live netplay match (-netplay-host or -netplay-join), which nothing may pause,
+	/// reset or load a state into.
+	bool PlaysLiveMatch();
 } // namespace QtHost

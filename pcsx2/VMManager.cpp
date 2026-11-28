@@ -188,6 +188,10 @@ static u32 s_frame_advance_count = 0;
 static bool s_fast_boot_requested = false;
 // The state loading now stands in for booting from power-on.
 static bool s_loading_state_as_boot = false;
+// The state the game started from in place of booting, which Restart goes back to.
+static std::string s_boot_state;
+// A replay's reset under way, after which the replay starts again.
+static bool s_restarting_replay = false;
 static bool s_gs_open_on_initialize = false;
 static bool s_thread_affinities_set = false;
 
@@ -671,7 +675,7 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	EnforceAchievementsChallengeModeSettings();
 
 	// Both netplay PCs run with the same settings, whatever each player configured.
-	Netplay::LockSettings(EmuConfig);
+	Netplay::LockSettings(EmuConfig, si);
 
 	// Hidden, PCSX2 plays no sound and opens no sound device.
 	if (Host::InSurfacelessMode())
@@ -1668,6 +1672,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		}
 		// Standing in for a boot, the state keeps the clock it was made with no longer than a boot would: the console
 		// takes it from the PC, as booting does, so what the game saves is dated today.
+		s_boot_state = boot_params.state_as_boot ? state_to_load : std::string();
 		if (boot_params.state_as_boot)
 		{
 			// Instant boot's state has 228.BIN loaded already, so the NA2.28 app's language goes in before the game runs.
@@ -1804,8 +1809,8 @@ void VMManager::Reset()
 {
 	pxAssert(HasValidVM());
 
-	// A netplay match is never reset: the other PC's game would run on without this one.
-	if (Netplay::IsActive())
+	// A netplay match is never reset: the other PC's game would run on without this one. A replay restarting is.
+	if (Netplay::IsActive() && !s_restarting_replay)
 		return;
 
 	// If we're running, we're probably going to be executing this at event test time,
@@ -1853,9 +1858,65 @@ void VMManager::Reset()
 
 	ResetFrameLimiter();
 
+	if (s_restarting_replay)
+	{
+		s_restarting_replay = false;
+		Netplay::RestartReplay();
+	}
+	else if (!Netplay::IsActive())
+	{
+		// Outside netplay, agents' input counts frames from the console's start again.
+		Netplay::OnVMStarted();
+	}
+
 	// If we were paused, state won't be resetting, so don't flip back to running.
 	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
 		s_state.store(VMState::Running, std::memory_order_release);
+}
+
+void VMManager::Restart()
+{
+	if (!HasValidVM())
+		return;
+
+	// A replay starts again from its state or from power-on.
+	if (Netplay::IsReplaySession())
+	{
+		const std::string& start = Netplay::GetStartState();
+		if (start.empty())
+		{
+			s_restarting_replay = true;
+			Reset();
+			return;
+		}
+		Error error;
+		if (DoLoadState(start.c_str(), &error, true))
+			Netplay::RestartReplay();
+		else
+			Console.ErrorFmt("The replay could not start again: {}", error.GetDescription());
+		return;
+	}
+
+	if (s_boot_state.empty())
+	{
+		Reset();
+		return;
+	}
+
+	// Back to the state the game started from, as it started: the clock from the PC and the app's language.
+	Error error;
+	s_loading_state_as_boot = true;
+	const bool loaded = DoLoadState(s_boot_state.c_str(), &error, false);
+	s_loading_state_as_boot = false;
+	if (!loaded)
+	{
+		Console.ErrorFmt("The game could not start again from {}: {}", s_boot_state, error.GetDescription());
+		return;
+	}
+	if (!Netplay::IsActive())
+		NA228Detection::ApplyLaunchLanguage(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+	cdvdResetRTC();
+	Netplay::OnVMStarted();
 }
 
 bool SaveStateBase::vmFreeze()
@@ -1996,6 +2057,16 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	std::unique_ptr<SaveStateScreenshotData> screenshot;
 	if (!Netplay::IsMakingState())
 		screenshot = SaveState_SaveScreenshot();
+
+	// The state carries a GS dump of its last frames, ending on the saved one, to replay what the GS drew.
+	if (EmuConfig.SaveStateGSDump)
+	{
+		std::vector<u8> gs_dump;
+		MTGS::RunOnGSThread([&gs_dump]() { GSWriteSavestateGSDump([&gs_dump](std::vector<u8> data) { gs_dump = std::move(data); }); });
+		MTGS::WaitGS(false, false, false);
+		if (!gs_dump.empty())
+			SaveState_AddEntry(*elist, "GS.gs.zst", gs_dump);
+	}
 
 	if (FileSystem::FileExists(filename) && backup_old_state)
 	{

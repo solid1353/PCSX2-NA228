@@ -350,6 +350,17 @@ void EmuThread::resetVM()
 	VMManager::Reset();
 }
 
+void EmuThread::restartVM()
+{
+	if (!isOnEmuThread())
+	{
+		QMetaObject::invokeMethod(this, &EmuThread::restartVM, Qt::QueuedConnection);
+		return;
+	}
+
+	VMManager::Restart();
+}
+
 void EmuThread::setVMPaused(bool paused)
 {
 	if (!isOnEmuThread())
@@ -1707,6 +1718,20 @@ bool Host::SaveWindowScreenshot(std::string window, std::string path)
 			Console.ErrorFmt("Could not save the window's picture to {}.", path.toStdString());
 	});
 	return true;
+}
+
+bool Host::ClickStatusBarField(std::string field)
+{
+	if (!g_main_window)
+		return false;
+	bool clicked = false;
+	QtHost::RunOnUIThread([field = QString::fromStdString(field), &clicked]() { clicked = g_main_window->clickStatusBarField(field); }, true);
+	return clicked;
+}
+
+bool QtHost::PlaysLiveMatch()
+{
+	return s_netplay.has_value() && !s_netplay_replay && s_netplay->make_state_path.empty();
 }
 
 bool QtHost::PlaysNetplayReplay()

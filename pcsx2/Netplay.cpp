@@ -25,6 +25,7 @@
 #include "common/FileSystem.h"
 #include "common/HTTPDownloader.h"
 #include "common/ScopedGuard.h"
+#include "common/SettingsInterface.h"
 #include "common/StringUtil.h"
 #include "common/Timer.h"
 
@@ -2292,10 +2293,37 @@ namespace Netplay
 		return s_configured.load(std::memory_order_acquire) && !s_ended.load(std::memory_order_acquire);
 	}
 
-	void LockSettings(Pcsx2Config& config)
+	void RestartReplay()
+	{
+		if (!IsReplaySession() || !s_replay)
+			return;
+		s_frame = 0;
+		s_playing_frame.store(0, std::memory_order_release);
+		{
+			std::lock_guard lock(s_room_mutex);
+			s_room.stage = Stage::Playing;
+			s_room.end_code.clear();
+			s_room.end_reason.clear();
+		}
+		{
+			std::lock_guard lock(s_stats_mutex);
+			s_stats = {};
+			s_stats_live = true;
+		}
+		s_ended.store(false, std::memory_order_release);
+		Host::RemoveKeyedOSDMessage("Netplay");
+		Console.WriteLn("Netplay: the replay starts again.");
+	}
+
+	void LockSettings(Pcsx2Config& config, const SettingsInterface& si)
 	{
 		if (!IsActive())
 			return;
+
+		// A savestate's GS dump costs time at every VSync, which a live match can't spare, and a match's starting state
+		// must be the same file on both PCs; a replay keeps it, and a live match in development, which can dump states.
+		if (s_config.replay_path.empty() && (!s_config.make_state_path.empty() || !si.GetBoolValue("NA228", "Development", false)))
+			config.SaveStateGSDump = false;
 
 		const Pcsx2Config defaults;
 		config.Cpu = defaults.Cpu;
@@ -2339,7 +2367,9 @@ namespace Netplay
 
 		s_ended.store(true, std::memory_order_release);
 		StopRecording();
-		s_replay.reset();
+		// A replay keeps its recording, so it can start again.
+		if (!s_replay_session.load(std::memory_order_acquire))
+			s_replay.reset();
 		{
 			std::lock_guard lock(s_room_mutex);
 			s_room.stage = Stage::Ended;

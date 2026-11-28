@@ -176,6 +176,13 @@ namespace
 		QString m_widest_text;
 	};
 
+	// Whether PCSX2 shows its on-screen FPS and speed, which the status bar's speed toggles together.
+	bool StatusBarShowsFPS()
+	{
+		return Host::GetBoolSettingValue("EmuCore/GS", "OsdShowFPS", false) &&
+			   Host::GetBoolSettingValue("EmuCore/GS", "OsdShowSpeed", false);
+	}
+
 	// Where a status bar button's menu opens: under the button's outline, its left edge on the outline's, or above it
 	// when the screen has no room below.
 	QPoint StatusBarMenuPosition(const QToolButton* button, QMenu* menu)
@@ -434,14 +441,31 @@ void MainWindow::setupAdditionalUi()
 				 m_ui.actionVideoCapture})
 			m_ui.toolBar->removeAction(action);
 
-		// A replay's toolbar keeps to what a viewer uses: pausing, dumping its state, full screen and closing it. The
-		// state is saved to load in a game; loading one back into the replay wouldn't keep to the recording.
+		// Close ends the game, and Restart takes it back to wherever it started: the state it stood in for a boot with,
+		// power-on, or the replay's start.
+		m_ui.actionToolbarPowerOff->setText(tr("Close"));
+		m_ui.actionToolbarReset->setText(tr("Restart"));
+
+		// A replay's toolbar keeps to what a viewer uses: closing, restarting and pausing it, dumping its state, which
+		// saves it to load in a game, since a state loaded back into the replay wouldn't keep to the recording, and
+		// the window. A live match's keeps to what doesn't touch the match: closing it, screenshots, the window and the
+		// controls, and in development dumping its state.
+		const bool development = Host::GetBaseBoolSettingValue("NA228", "Development", false);
 		if (QtHost::PlaysNetplayReplay())
 		{
-			for (QAction* action : {m_ui.actionToolbarReset, m_ui.actionToolbarLoadState,
-					 m_ui.actionToolbarControllerSettings, m_ui.actionToolbarHotkeySettings})
+			for (QAction* action : {m_ui.actionToolbarLoadState, m_ui.actionToolbarControllerSettings,
+					 m_ui.actionToolbarHotkeySettings})
 				m_ui.toolBar->removeAction(action);
 			m_ui.actionToolbarSaveState->setText(tr("Dump State"));
+		}
+		else if (QtHost::PlaysLiveMatch())
+		{
+			for (QAction* action : {m_ui.actionToolbarReset, m_ui.actionToolbarPause, m_ui.actionToolbarLoadState})
+				m_ui.toolBar->removeAction(action);
+			if (development)
+				m_ui.actionToolbarSaveState->setText(tr("Dump State"));
+			else
+				m_ui.toolBar->removeAction(m_ui.actionToolbarSaveState);
 		}
 
 		// The separators that followed the buttons that went would now lead the toolbar, follow another or end it.
@@ -632,6 +656,18 @@ void MainWindow::setupStatusBarWidgets()
 	m_status_volume_widget->hide();
 
 	m_status_speed_widget = CreateStatusBarButton(m_ui.statusBar, QString());
+	// In a live match, which has no menu for it, a click shows or hides the FPS and speed.
+	connect(m_status_speed_widget, &QToolButton::clicked, this, [this]() {
+		if (!m_status_speed_live)
+			return;
+		const bool shown = !StatusBarShowsFPS();
+		ApplyStatusBarSetting("EmuCore/GS", {"OsdShowFPS", "OsdShowSpeed"}, [shown](SettingsInterface* si) {
+			si->SetBoolValue("EmuCore/GS", "OsdShowFPS", shown);
+			si->SetBoolValue("EmuCore/GS", "OsdShowSpeed", shown);
+		});
+		m_status_speed_shows_fps = shown;
+		updateStatusBarTooltips();
+	});
 
 	// The speeds from slowest to fastest, each with the speed it runs at and a check on the one in use, after the
 	// toggle for PCSX2's on-screen FPS and speed, which the app's own FPS setting also sets. In a live match the toggle
@@ -668,8 +704,7 @@ void MainWindow::setupStatusBarWidgets()
 		});
 	}
 	connect(m_status_speed_menu, &QMenu::aboutToShow, this, [this, fps_action]() {
-		fps_action->setChecked(Host::GetBoolSettingValue("EmuCore/GS", "OsdShowFPS", false) &&
-							   Host::GetBoolSettingValue("EmuCore/GS", "OsdShowSpeed", false));
+		fps_action->setChecked(StatusBarShowsFPS());
 		const LimiterModeType current = VMManager::GetLimiterMode();
 		// The FPS toggle and the separator come first.
 		const QList<QAction*> actions = m_status_speed_menu->actions().mid(2);
@@ -684,14 +719,16 @@ void MainWindow::setupStatusBarWidgets()
 		}
 	});
 
+	// The connection reads as plain text, which an outline on hover shows can be clicked; a click shows or hides the
+	// connection details.
 	m_status_connection_widget = CreateStatusBarButton(m_ui.statusBar, QStringLiteral("global-line"));
 	m_status_connection_widget->setPopupMode(QToolButton::DelayedPopup);
-	m_status_connection_widget->setCheckable(true);
-	m_status_connection_widget->setChecked(Host::GetBaseBoolSettingValue("Netplay", "ShowOverlay", true));
-	connect(m_status_connection_widget, &QToolButton::toggled, this, [](bool checked) {
-		Host::SetBaseBoolSettingValue("Netplay", "ShowOverlay", checked);
+	connect(m_status_connection_widget, &QToolButton::clicked, this, [this]() {
+		const bool shown = !Netplay::IsOverlayShown();
+		Host::SetBaseBoolSettingValue("Netplay", "ShowOverlay", shown);
 		Host::CommitBaseSettingChanges();
-		Netplay::SetOverlayShown(checked);
+		Netplay::SetOverlayShown(shown);
+		updateStatusBarTooltips();
 	});
 
 	m_status_gpu_widget = new StatusBarLabel(m_ui.statusBar);
@@ -763,6 +800,8 @@ void MainWindow::setupStatusBarWidgets()
 			});
 		}
 	});
+
+	updateStatusBarTooltips();
 
 	// Run by the NA2.28 app, the bar keeps to what a player judges a game by: the renderer, the resolution as its
 	// scale and the speed button. The speed is as wide as its widest text in this language and font, so its number
@@ -1643,7 +1682,8 @@ void MainWindow::updateEmulationActions(bool starting, bool running, bool stoppi
 	m_ui.actionSaveGSDump->setEnabled(running);
 
 	m_ui.actionToolbarPowerOff->setEnabled(running);
-	m_ui.actionToolbarReset->setEnabled(running && !netplay);
+	// Run by the NA2.28 app, Restart restarts a replay too.
+	m_ui.actionToolbarReset->setEnabled(running && (!netplay || (Host::RunByNA228App() && Netplay::IsReplaySession())));
 	m_ui.actionToolbarPause->setEnabled(can_pause);
 	m_ui.actionToolbarScreenshot->setEnabled(running);
 	m_ui.actionToolbarChangeDisc->setEnabled(running);
@@ -1733,24 +1773,18 @@ void MainWindow::updateStatusBarWidgetVisibility()
 	// Run by the NA2.28 app, the bar leaves out the graphics card's load and the FPS and VPS.
 	const bool app = Host::RunByNA228App();
 	Update(m_status_verbose_widget, s_vm_valid, 1);
-	// The connection shows first in a live match: as the bar adds a widget that shows again at its end, the fields
-	// after it go and come back in order whenever it comes or goes.
-	const bool connection = s_vm_valid && m_status_speed_live;
-	if (m_status_connection_widget->isVisible() != connection)
-	{
-		for (QWidget* widget : {static_cast<QWidget*>(m_status_renderer_widget), static_cast<QWidget*>(m_status_resolution_widget),
-				 static_cast<QWidget*>(m_status_gpu_widget), static_cast<QWidget*>(m_status_fps_widget),
-				 static_cast<QWidget*>(m_status_vps_widget), static_cast<QWidget*>(m_status_speed_widget),
-				 static_cast<QWidget*>(m_status_volume_widget)})
-			Update(widget, false, 0);
-	}
-	Update(m_status_connection_widget, connection, 0);
 	Update(m_status_renderer_widget, s_vm_valid, 0);
 	Update(m_status_resolution_widget, s_vm_valid, 0);
 	Update(m_status_gpu_widget, s_vm_valid && !app, 0);
 	Update(m_status_fps_widget, s_vm_valid && !app, 0);
 	Update(m_status_vps_widget, s_vm_valid && !app, 0);
 	Update(m_status_speed_widget, s_vm_valid, 0);
+	// In a live match the connection shows to the left of the volume's sound icon. As the bar adds a widget that shows
+	// again at its end, the volume goes and comes back after it whenever it comes or goes.
+	const bool connection = s_vm_valid && m_status_speed_live;
+	if (m_status_connection_widget->isVisible() != connection)
+		Update(m_status_volume_widget, false, 0);
+	Update(m_status_connection_widget, connection, 0);
 	Update(m_status_volume_widget, s_vm_valid, 0);
 }
 
@@ -1808,12 +1842,13 @@ void MainWindow::setStatusSpeedText(const QString& text, bool live_match)
 	m_status_speed_widget->setText(text);
 	if (live_match != m_status_speed_live)
 	{
-		// In a live match the speed's menu holds its FPS toggle alone, since nothing may change the match's speed.
+		// In a live match, where nothing may change the speed, a click on it shows or hides the FPS and speed alone,
+		// without the menu.
 		m_status_speed_live = live_match;
 		m_status_speed_menu->close();
-		const QList<QAction*> speed_actions = m_status_speed_menu->actions();
-		for (qsizetype i = 1; i < speed_actions.size(); i++)
-			speed_actions[i]->setVisible(!live_match);
+		m_status_speed_widget->setMenu(live_match ? nullptr : m_status_speed_menu);
+		m_status_speed_shows_fps = StatusBarShowsFPS();
+		updateStatusBarTooltips();
 
 		// The renderer and the resolution are plain labels during a live match: changing either stalls the game while
 		// the renderer rebuilds, and the other PC would wait it out.
@@ -1831,6 +1866,40 @@ void MainWindow::setStatusSpeedText(const QString& text, bool live_match)
 void MainWindow::setStatusConnectionRoute(bool relayed)
 {
 	m_status_connection_widget->setText(relayed ? tr("Relay") : tr("Direct"));
+	updateStatusBarTooltips();
+}
+
+void MainWindow::updateStatusBarTooltips()
+{
+	// What a click does, which a field's look alone doesn't say.
+	m_status_connection_widget->setToolTip(Netplay::IsOverlayShown() ? tr("Click to hide connection details") :
+																	   tr("Click to show connection details"));
+	if (m_status_speed_live)
+		m_status_speed_widget->setToolTip(m_status_speed_shows_fps ? tr("Click to hide FPS and speed") : tr("Click to show FPS and speed"));
+	else
+		m_status_speed_widget->setToolTip(tr("Click to change speed or show FPS"));
+	m_status_renderer_widget->setToolTip(tr("Click to change"));
+	m_status_resolution_widget->setToolTip(tr("Click to change"));
+}
+
+bool MainWindow::clickStatusBarField(const QString& field)
+{
+	if (field == QStringLiteral("restart"))
+	{
+		if (!m_ui.toolBar->actions().contains(m_ui.actionToolbarReset) || !m_ui.actionToolbarReset->isEnabled())
+			return false;
+		m_ui.actionToolbarReset->trigger();
+		return true;
+	}
+
+	QToolButton* const button = (field == QStringLiteral("connection")) ? m_status_connection_widget :
+								(field == QStringLiteral("speed") && m_status_speed_live) ? m_status_speed_widget :
+																						   nullptr;
+	// Shown on the bar, whether or not the window shows, as in a hidden run.
+	if (!button || button->isHidden())
+		return false;
+	button->click();
+	return true;
 }
 
 QPixmap MainWindow::grabWithStatusBarMenu(const QString& field)
@@ -2254,7 +2323,11 @@ void MainWindow::requestReset()
 		return;
 	}
 
-	g_emu_thread->resetVM();
+	// Run by the NA2.28 app, Restart goes back to wherever the game started.
+	if (Host::RunByNA228App())
+		g_emu_thread->restartVM();
+	else
+		g_emu_thread->resetVM();
 }
 
 bool MainWindow::requestShutdown(bool allow_confirm, bool allow_save_to_state, bool default_save_to_state)

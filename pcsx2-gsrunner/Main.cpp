@@ -458,6 +458,11 @@ bool Host::SaveWindowScreenshot(std::string window, std::string path)
 	return false;
 }
 
+bool Host::ClickStatusBarField(std::string field)
+{
+	return false;
+}
+
 bool Host::ShouldPreferHostFileSelector()
 {
 	return false;

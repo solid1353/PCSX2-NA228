@@ -67,6 +67,7 @@ public:
 	/// PNG, a few frames from now. False where the device can't present without a window.
 	bool QueueOSDSnapshot(const std::string& path, u32 width, u32 height);
 	void StopGSDump();
+	void WriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback);
 	void PresentCurrentFrame();
 	bool BeginCapture(std::string filename, const GSVector2i& size = GSVector2i(0, 0));
 	void EndCapture();

@@ -134,6 +134,10 @@ namespace VMManager
 	/// Resets all subsystems to a cold boot.
 	void Reset();
 
+	/// Run by the NA2.28 app: goes back to wherever the game started, its replay's start, the state it stood in for a
+	/// boot with, or power-on.
+	void Restart();
+
 	/// Runs the VM until the CPU execution is canceled.
 	void Execute();
 
