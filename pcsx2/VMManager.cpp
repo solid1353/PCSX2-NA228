@@ -1946,6 +1946,16 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 
 	std::unique_ptr<SaveStateScreenshotData> screenshot = SaveState_SaveScreenshot();
 
+	// The state carries a GS dump of its last frames, ending on the saved one, to replay what the GS drew.
+	if (EmuConfig.SaveStateGSDump)
+	{
+		std::vector<u8> gs_dump;
+		MTGS::RunOnGSThread([&gs_dump]() { GSWriteSavestateGSDump([&gs_dump](std::vector<u8> data) { gs_dump = std::move(data); }); });
+		MTGS::WaitGS(false, false, false);
+		if (!gs_dump.empty())
+			SaveState_AddEntry(*elist, "GS.gs.zst", gs_dump);
+	}
+
 	if (FileSystem::FileExists(filename) && backup_old_state)
 	{
 		const std::string backup_filename(fmt::format("{}.backup", filename));

@@ -7,6 +7,7 @@
 #include "SaveState.h"
 #include "pcsx2/Config.h"
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -76,6 +77,9 @@ std::string GSGetBaseSnapshotFilename();
 std::string GSGetBaseVideoFilename();
 void GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0);
 void GSStopGSDump();
+// GS thread: the last few frames up to the one presented last, as a Zstandard GS dump, which the callback gets,
+// empty while fewer than two frames are kept.
+void GSWriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback);
 bool GSBeginCapture(std::string filename);
 void GSEndCapture();
 void GSPresentCurrentFrame();

@@ -35,9 +35,10 @@ public:
 		if (m_current_value == m_end_value)
 			return m_current_value;
 
-		m_elapsed_time += ImGui::GetIO().DeltaTime;
-
-		const float frac = std::min(0.05f + Easing::OutExpo(m_elapsed_time / m_duration), 1.0f);
+		// Timed by ImGui's clock, which runs on through the frames the GS skips at high speeds, as the drawn frames'
+		// own times alone don't.
+		const float elapsed = static_cast<float>(ImGui::GetTime() - m_start_time);
+		const float frac = std::min(0.05f + Easing::OutExpo(elapsed / m_duration), 1.0f);
 		m_current_value = std::clamp(m_start_value + ((m_end_value - m_start_value) * frac),
 			std::min(m_start_value, m_end_value), std::max(m_start_value, m_end_value));
 		return m_current_value;
@@ -48,7 +49,7 @@ public:
 		m_current_value = start_value;
 		m_start_value = start_value;
 		m_end_value = end_value;
-		m_elapsed_time = 0.0f;
+		m_start_time = ImGui::GetTime();
 		m_duration = duration;
 	}
 
@@ -56,7 +57,7 @@ private:
 	float m_current_value = 0.0f;
 	float m_start_value = 0.0f;
 	float m_end_value = 0.0f;
-	float m_elapsed_time = 0.0f;
+	double m_start_time = 0.0;
 	float m_duration = 1.0f;
 };
 
@@ -85,9 +86,10 @@ public:
 		if (m_current_value.x == m_end_value.x && m_current_value.y == m_end_value.y)
 			return m_current_value;
 
-		m_elapsed_time += ImGui::GetIO().DeltaTime;
-
-		const float frac = std::min(0.05f + Easing::OutExpo(m_elapsed_time / m_duration), 1.0f);
+		// Timed by ImGui's clock, which runs on through the frames the GS skips at high speeds, as the drawn frames'
+		// own times alone don't.
+		const float elapsed = static_cast<float>(ImGui::GetTime() - m_start_time);
+		const float frac = std::min(0.05f + Easing::OutExpo(elapsed / m_duration), 1.0f);
 		m_current_value = ImClamp(ImLerp(m_start_value, m_end_value, frac), ImMin(m_start_value, m_end_value),
 			ImMax(m_start_value, m_end_value));
 		return m_current_value;
@@ -98,7 +100,7 @@ public:
 		m_current_value = start_value;
 		m_start_value = start_value;
 		m_end_value = end_value;
-		m_elapsed_time = 0.0f;
+		m_start_time = ImGui::GetTime();
 		m_duration = duration;
 	}
 
@@ -106,6 +108,6 @@ private:
 	ImVec2 m_current_value = {};
 	ImVec2 m_start_value = {};
 	ImVec2 m_end_value = {};
-	float m_elapsed_time = 0.0f;
+	double m_start_time = 0.0;
 	float m_duration = 1.0f;
 };
