@@ -981,6 +981,10 @@ void FullscreenUI::DoReset()
 			return;
 
 		VMManager::Reset();
+
+		// A reset asked for while paused starts the game running again, so it shows.
+		if (VMManager::GetState() == VMState::Paused)
+			VMManager::SetPaused(false);
 	});
 }
 
