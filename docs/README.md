@@ -127,6 +127,8 @@ Saving to a slot shows "Failed to save GS dump to slot N." when writing the
 dump fails, and no message of its own when it succeeds (`pcsx2/VMManager.cpp`).
 
 - [Build for Intel Macs](building_macos_x86_64.md)
+- [Maintaining the fork](maintenance.md): what the code relies on that it
+  doesn't say, and what merges have broken before.
 - [Launch options](launch_options.md): command-line options for windows,
   speed, settings, memory cards, PINE, and agent replay.
 - [Input recording capture](input_recording_capture.md): recording paths,
