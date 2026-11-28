@@ -36,6 +36,8 @@ public:
 	u32 getStartingFrame();
 
 	void handleExceededFrameCounter();
+	// Resuming a read-only playback paused on its last frame ends it, and the game plays on.
+	void stopReadOnlyReplayAtEndOnResume();
 	void handleReset();
 	void handleLoadingSavestate();
 	bool isTypeSavestate() const;

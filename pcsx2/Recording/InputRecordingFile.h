@@ -50,11 +50,13 @@ public:
 	bool fromSaveState() const noexcept;
 	// Increment the number of undo actions and commit it to the recording file
 	void incrementUndoCount();
-	// Open an existing recording file
+	// Open an existing recording file for shared, read-only playback
 	bool openExisting(const std::string& path);
 	// Create and open a brand new input recording, either starting from a save-state or from
 	// booting the game
 	bool openNew(const std::string& path, bool fromSaveState);
+	// Discard all samples and counters while preserving a power-on recording's metadata.
+	bool restartPowerOnRecording();
 	// Reads the current frame's input data from the file in order to intercept and overwrite
 	// the current frame's value from the emulator
 	std::optional<PadData> readPadData(const uint frame, const uint port, const uint slot);
@@ -89,6 +91,7 @@ private:
 
 	std::string m_filename = "";
 	FILE* m_recordingFile = nullptr;
+	bool m_writable = false;
 	bool m_savestate = false;
 
 	// An signed 32-bit frame limit is equivalent to 1.13 years of continuous 60fps footage
