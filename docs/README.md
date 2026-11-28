@@ -4,6 +4,30 @@ These documents describe behavior that this fork adds to or changes in
 upstream PCSX2, written from the current fork source. Upstream behavior is
 documented by the PCSX2 project.
 
+## Run by the NA2.28 app
+
+The fork is one build for both the NA2.28 app's players and research. Started
+with `-na228-app`, as the app always starts it, PCSX2 keeps the behavior
+players get; started any other way, it behaves as these documents describe.
+`Host::RunByNA228App()` makes the choice. Under the app:
+
+- Savestates are zip files (`.p2s`), as upstream keeps them; so are they in
+  every netplay session, the release build's starting-state maker included,
+  whose states ship to players. Elsewhere a state is a directory with its
+  screenshot beside it (`pcsx2/VMManager.cpp`, `pcsx2/SaveState.cpp`).
+- There are 10 save slots instead of 100, and backups older than a week stay.
+- The toolbar holds the app's buttons for the mode, with no Toolbar Buttons
+  menu or reordering.
+- Hotkeys stay in one `[Hotkeys]` section instead of a section per category.
+- The cycle-rate warning shows, and controllers connected at startup are
+  announced.
+- No default input profile applies: the controllers are the shared settings.
+- Screenshots default to the window's size, and Recenter sizes the window to
+  0.75 of the screen's free height instead of 768 pixels
+  (`pcsx2-qt/RecenterSize.h`).
+- Other programs may only read a folder card's files while PCSX2 has them
+  open (`pcsx2/SIO/Memcard/MemoryCardFolder.cpp`).
+
 Start File Directory (`StartFile` in `[Folders]`) sets the Start File folder; when empty or missing, it uses the last folder used.
 
 `InputProfileName` in `PCSX2.ini`'s `[EmuCore]` names a default input profile
