@@ -12,6 +12,7 @@
 #include "ps2/BiosTools.h"
 #include "Recording/InputRecording.h"
 #include "Netplay.h"
+#include "Recording/CaptureScript.h"
 #include "Host.h"
 #include "R3000A.h"
 #include "Common.h"
@@ -974,7 +975,7 @@ void cdvdResetRTC()
 	DevCon.WriteLn(Color_StrongGreen, "Time Format: %s-Hour", configParams2.timeFormat ? "12" : "24");
  	DevCon.WriteLn(Color_StrongGreen, "Date Format: %s", configParams2.dateFormat ? (configParams2.dateFormat == 2 ? "DD/MM/YYYY" : "MM/DD/YYYY") : "YYYY/MM/DD");
 	// Both netplay PCs must start from the same clock, so netplay ignores a manually set one.
-	const bool fixed_time = g_InputRecording.isActive() || Netplay::IsActive();
+	const bool fixed_time = g_InputRecording.isActive() || CaptureScript::Runtime::IsActive() || Netplay::IsActive();
 	const bool manual_time = EmuConfig.ManuallySetRealTimeClock && !Netplay::IsActive();
 	DevCon.WriteLn(Color_StrongGreen, "System Time Basis: %s",
 				   manual_time ? "Manual RTC" : fixed_time ? "Default Input Recording Time" : "Operating System Time");

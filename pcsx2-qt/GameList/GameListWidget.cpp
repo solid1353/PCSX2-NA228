@@ -247,6 +247,7 @@ void GameListWidget::initialize()
 	m_sort_model->setSourceModel(m_model);
 
 	m_ui.setupUi(this);
+	m_ui.filterBar->setVisible(Host::GetBaseBoolSettingValue("UI", "ShowGameListFilterBar", true));
 	m_ui.stack->installEventFilter(this);
 	m_ui.stack->setAutoFillBackground(false);
 
@@ -280,9 +281,6 @@ void GameListWidget::initialize()
 		m_sort_model->setFilterName(text);
 	});
 
-	connect(new QShortcut(QKeySequence::Find, this), &QShortcut::activated, [this]() {
-		m_ui.searchText->setFocus();
-	});
 
 	m_table_view = new QTableView(m_ui.stack);
 	m_table_view->setModel(m_sort_model);
@@ -363,6 +361,39 @@ void GameListWidget::initialize()
 
 	m_ui.stack->insertWidget(1, m_list_view);
 
+	const auto add_shortcut = [this](const char* name, QWidget* parent, const std::function<void()>& handler) {
+		QShortcut* shortcut = new QShortcut(parent);
+		shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+		shortcut->setAutoRepeat(false);
+		connect(shortcut, &QShortcut::activated, this, handler);
+		m_hotkey_shortcuts.emplace_back(name, shortcut);
+	};
+	add_shortcut("GameListRescan", m_ui.stack, [this]() { emit rescanRequested(); });
+	add_shortcut("GameListSearch", this, [this]() {
+		setFilterBarVisible(true);
+		m_ui.searchText->setFocus();
+	});
+	add_shortcut("RecenterDisplay", this, [this]() { emit recenterRequested(); });
+	add_shortcut("GameListZoomIn", m_list_view, [this]() { gridZoomIn(); });
+	add_shortcut("GameListZoomOut", m_list_view, [this]() { gridZoomOut(); });
+	for (QWidget* view : {static_cast<QWidget*>(m_table_view), static_cast<QWidget*>(m_list_view)})
+	{
+		add_shortcut("GameListRename", view, [this]() {
+			const std::optional<GameList::Entry> entry = getSelectedEntry();
+			if (entry.has_value())
+				emit entryRenameRequested(QString::fromStdString(entry->path)); });
+
+		add_shortcut("GameListDelete", view, [this]() {
+			const std::optional<GameList::Entry> entry = getSelectedEntry();
+			if (entry.has_value())
+				emit entryDeleteRequested(QString::fromStdString(entry->path)); });
+
+		add_shortcut("GameListCopyFileName", view, [this]() {
+			const std::optional<GameList::Entry> entry = getSelectedEntry();
+			if (entry.has_value())
+				emit entryCopyFileNameRequested(QString::fromStdString(entry->path)); });
+	}
+
 	m_empty_widget = new QWidget(m_ui.stack);
 	m_empty_ui.setupUi(m_empty_widget);
 	m_empty_ui.supportedFormats->setText(qApp->translate("GameListWidget", SUPPORTED_FORMATS_STRING));
@@ -381,6 +412,13 @@ void GameListWidget::initialize()
 	updateToolbar();
 	resizeTableViewColumnsToFit();
 	setCustomBackground();
+	reloadHotkeyBindings();
+}
+
+void GameListWidget::reloadHotkeyBindings()
+{
+	for (const auto& [name, shortcut] : m_hotkey_shortcuts)
+		shortcut->setKeys(QtUtils::GetHotkeyShortcuts(name));
 }
 
 void GameListWidget::setCustomBackground()
@@ -539,6 +577,11 @@ bool GameListWidget::isShowingGameList() const
 bool GameListWidget::isShowingGameGrid() const
 {
 	return m_ui.stack->currentIndex() == 1;
+}
+
+bool GameListWidget::isFilterBarVisible() const
+{
+	return !m_ui.filterBar->isHidden();
 }
 
 bool GameListWidget::getShowGridCoverTitles() const
@@ -771,6 +814,17 @@ void GameListWidget::showGameGrid()
 	emit layoutChange();
 }
 
+void GameListWidget::setFilterBarVisible(bool visible)
+{
+	if (isFilterBarVisible() == visible)
+		return;
+
+	Host::SetBaseBoolSettingValue("UI", "ShowGameListFilterBar", visible);
+	Host::CommitBaseSettingChanges();
+	m_ui.filterBar->setVisible(visible);
+	emit filterBarVisibilityChanged(visible);
+}
+
 void GameListWidget::setShowCoverTitles(bool enabled)
 {
 	if (m_model->getShowCoverTitles() == enabled)
@@ -831,6 +885,7 @@ void GameListWidget::updateToolbar()
 
 void GameListWidget::showEvent(QShowEvent* event)
 {
+	reloadHotkeyBindings();
 	QWidget::showEvent(event);
 	updateCustomBackgroundState();
 	processBackgroundFrames();

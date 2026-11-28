@@ -11,6 +11,11 @@ struct ImVec2;
 namespace ImGuiManager
 {
 	void RenderOverlays();
+	// Called on the GS thread, like the overlay renderer.
+	void SetNA228ResourceMonitor(bool enabled);
+	void SetNA228UJFrame(bool enabled);
+	// The y below the NA228 panels drawn in the top-left corner this frame, or 0 when none were drawn.
+	float GetNA228PanelsBottom();
 }
 
 ImVec2 CalculateOSDPosition(OsdOverlayPos position, float margin, const ImVec2& text_size, float window_width, float window_height);
@@ -19,7 +24,7 @@ bool ShouldUseLeftAlignment(OsdOverlayPos position);
 
 namespace SaveStateSelectorUI
 {
-	static constexpr float DEFAULT_OPEN_TIME = 5.0f;
+	static constexpr float DEFAULT_OPEN_TIME = 1.0f;
 
 	void Open(float open_time = DEFAULT_OPEN_TIME);
 	void RefreshList(const std::string& serial, u32 crc);
@@ -35,6 +40,7 @@ namespace SaveStateSelectorUI
 	void LoadCurrentSlot();
 	void LoadCurrentBackupSlot();
 	void SaveCurrentSlot();
+	void DeleteCurrentSlot();
 } // namespace SaveStateSelectorUI
 
 namespace InputRecordingUI
@@ -42,6 +48,7 @@ namespace InputRecordingUI
 	struct InputRecordingData
 	{
 		bool is_recording = false;
+		bool is_input_only = false;
 		TinyString recording_active_message = "";
 		TinyString frame_data_message = "";
 		TinyString undo_count_message = "";

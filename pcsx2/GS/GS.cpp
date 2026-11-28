@@ -5,6 +5,7 @@
 #include "Counters.h"
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiManager.h"
+#include "ImGui/ImGuiOverlays.h"
 #include "GS/GS.h"
 #include "GS/GSCapture.h"
 #include "GS/GSExtra.h"
@@ -16,6 +17,8 @@
 #include "Host.h"
 #include "Input/InputManager.h"
 #include "MTGS.h"
+#include "MemoryTypes.h"
+#include "NA228UJFrame.h"
 #include "pcsx2/GS.h"
 #include "GS/Renderers/Null/GSRendererNull.h"
 #include "GS/Renderers/HW/GSRendererHW.h"
@@ -52,7 +55,10 @@
 
 #include "fmt/format.h"
 
+#include <cstdio>
+#include <ctime>
 #include <fstream>
+#include <optional>
 
 Pcsx2Config::GSOptions GSConfig;
 
@@ -264,10 +270,16 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 
 	std::string capture_filename;
 	GSVector2i capture_size;
-	if (GSCapture::IsCapturing())
+	bool force_audio_video = false;
+	if (GSCapture::IsRecordingReplay())
+	{
+		GSCapture::PrepareForGSReopen();
+	}
+	else if (GSCapture::IsCapturing())
 	{
 		capture_filename = GSCapture::GetNextCaptureFileName();
 		capture_size = GSCapture::GetSize();
+		force_audio_video = GSCapture::IsForcingAudioVideo();
 		Console.Warning(fmt::format("Restarting video capture to {}.", capture_filename));
 		g_gs_renderer->EndCapture();
 	}
@@ -339,7 +351,7 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 	}
 
 	if (!capture_filename.empty())
-		g_gs_renderer->BeginCapture(std::move(capture_filename), capture_size);
+		g_gs_renderer->BeginCapture(std::move(capture_filename), capture_size, force_audio_video);
 
 	return true;
 }
@@ -388,13 +400,14 @@ void GSreset(bool hardware_reset)
 
 	// Restart video capture if it's been started.
 	// Otherwise we get a buildup of audio frames from the CPU thread.
-	if (hardware_reset && GSCapture::IsCapturing())
+	if (hardware_reset && GSCapture::IsCapturing() && !GSCapture::IsRecordingReplay())
 	{
 		std::string next_filename = GSCapture::GetNextCaptureFileName();
 		const GSVector2i size = GSCapture::GetSize();
+		const bool force_audio_video = GSCapture::IsForcingAudioVideo();
 		Console.Warning(fmt::format("Restarting video capture to {}.", next_filename));
 		g_gs_renderer->EndCapture();
-		g_gs_renderer->BeginCapture(std::move(next_filename), size);
+		g_gs_renderer->BeginCapture(std::move(next_filename), size, force_audio_video);
 	}
 }
 
@@ -494,6 +507,14 @@ bool GSQueueOSDSnapshot(const std::string& path, u32 width, u32 height)
 	return g_gs_renderer && g_gs_renderer->QueueOSDSnapshot(path, width, height);
 }
 
+void GSQueueSnapshotToFile(const std::string& path, std::function<void(bool)> callback)
+{
+	if (g_gs_renderer)
+		g_gs_renderer->QueueSnapshot(path, 0, std::move(callback));
+	else
+		callback(false);
+}
+
 void GSStopGSDump()
 {
 	if (g_gs_renderer)
@@ -508,18 +529,28 @@ void GSWriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback)
 		data_callback({});
 }
 
-bool GSBeginCapture(std::string filename)
+bool GSBeginCapture(std::string filename, bool force_audio_video)
 {
 	if (g_gs_renderer)
-		return g_gs_renderer->BeginCapture(std::move(filename));
+		return g_gs_renderer->BeginCapture(std::move(filename), GSVector2i(0, 0), force_audio_video);
 	else
 		return false;
 }
 
-void GSEndCapture()
+bool GSEndCapture()
+{
+	return g_gs_renderer && g_gs_renderer->EndCapture();
+}
+
+bool GSBeginReplayCapture(std::string filename)
+{
+	return g_gs_renderer && g_gs_renderer->BeginCapture(std::move(filename), GSVector2i(0, 0), true, true);
+}
+
+void GSQueueReplayCapture(std::function<void()> callback)
 {
 	if (g_gs_renderer)
-		g_gs_renderer->EndCapture();
+		g_gs_renderer->QueueReplayCapture(std::move(callback));
 }
 
 void GSPresentCurrentFrame()
@@ -934,8 +965,7 @@ bool GSSaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspe
 	if (!g_gs_renderer)
 		return false;
 
-	return g_gs_renderer->SaveSnapshotToMemory(window_width, window_height, apply_aspect, crop_borders,
-		width, height, pixels);
+	return g_gs_renderer->SaveSnapshotToMemory(window_width, window_height, apply_aspect, crop_borders, width, height, pixels);
 }
 
 #ifdef _WIN32
@@ -1199,6 +1229,14 @@ static void HotkeyToggleOSD()
 		GSConfig.OsdPerformancePos == OsdOverlayPos::None ? EmuConfig.GS.OsdPerformancePos : OsdOverlayPos::None;
 }
 
+// Saves the NA228 overlay's new state to the base settings and shows it on the GS thread.
+static void SetNA228Overlay(const char* key, bool enabled, void (*apply)(bool))
+{
+	Host::SetBaseBoolSettingValue("EmuCore/GS", key, enabled);
+	Host::CommitBaseSettingChanges();
+	MTGS::RunOnGSThread([apply, enabled]() { apply(enabled); });
+}
+
 BEGIN_HOTKEY_LIST(g_gs_hotkeys){"Screenshot", TRANSLATE_NOOP("Hotkeys", "Graphics"),
 	TRANSLATE_NOOP("Hotkeys", "Save Screenshot"),
 	[](s32 pressed) {
@@ -1265,6 +1303,57 @@ BEGIN_HOTKEY_LIST(g_gs_hotkeys){"Screenshot", TRANSLATE_NOOP("Hotkeys", "Graphic
 		[](s32 pressed) {
 			if (!pressed)
 				HotkeyToggleOSD();
+		}},
+	{"ToggleNA228ResourceMonitor", TRANSLATE_NOOP("Hotkeys", "Graphics"), TRANSLATE_NOOP("Hotkeys", "Toggle NA228 Resource Monitor"),
+		[](s32 pressed) {
+			if (pressed)
+				return;
+
+			EmuConfig.GS.OsdShowNA228ResourceMonitor = !EmuConfig.GS.OsdShowNA228ResourceMonitor;
+			SetNA228Overlay("OsdShowNA228ResourceMonitor", EmuConfig.GS.OsdShowNA228ResourceMonitor,
+				&ImGuiManager::SetNA228ResourceMonitor);
+		}},
+	{"ToggleNA228UJFrame", TRANSLATE_NOOP("Hotkeys", "Graphics"), TRANSLATE_NOOP("Hotkeys", "Toggle NA228 UJ Frame"),
+		[](s32 pressed) {
+			if (pressed)
+				return;
+
+			EmuConfig.GS.OsdShowNA228UJFrame = !EmuConfig.GS.OsdShowNA228UJFrame;
+			SetNA228Overlay("OsdShowNA228UJFrame", EmuConfig.GS.OsdShowNA228UJFrame, &ImGuiManager::SetNA228UJFrame);
+		}},
+	{"MarkNA228UJFrame", TRANSLATE_NOOP("Hotkeys", "Graphics"), TRANSLATE_NOOP("Hotkeys", "Mark UJ Frame"),
+		[](s32 pressed) {
+			// Only the widescreen NA228 instance marks, silently elsewhere, so one gamepad press that reaches
+			// every running instance marks once.
+			if (pressed || !VMManager::HasValidVM() || !eeMem || !VMManager::IsNA228Widescreen())
+				return;
+
+			const std::optional<NA228UJFrame::Film> film = NA228UJFrame::Read({eeMem->Main, Ps2MemSize::MainRam});
+			if (!film.has_value())
+			{
+				Host::AddKeyedOSDMessage("MarkNA228UJFrame", "No UJ film playing", Host::OSD_QUICK_DURATION);
+				return;
+			}
+
+			// The marks file sits beside the savestates folder. It is read afresh and appended in one write each
+			// time, never held open, since a script takes marks out by replacing the whole file.
+			const std::string path = Path::Combine(Path::GetDirectory(EmuFolders::Savestates), "uj_frames.tsv");
+			const std::time_t now = std::time(nullptr);
+			char time[32] = {};
+			std::strftime(time, sizeof(time), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+			const std::string contents = FileSystem::ReadFileToString(path.c_str()).value_or(std::string());
+			u32 mark;
+			const std::string text =
+				NA228UJFrame::MarkText(contents, *film, time, Path::GetFileTitle(VMManager::GetDiscPath()), &mark);
+			std::FILE* file = FileSystem::OpenCFile(path.c_str(), "ab");
+			bool written = file && std::fwrite(text.data(), 1, text.size(), file) == text.size();
+			if (file)
+				written = (std::fclose(file) == 0) && written;
+
+			Host::AddKeyedOSDMessage("MarkNA228UJFrame",
+				written ? fmt::format("Mark {}: {} {}", mark, film->name, NA228UJFrame::FormatPosition(*film)) :
+				          fmt::format("Could not write UJ frame mark to '{}'.", path),
+				written ? Host::OSD_QUICK_DURATION : Host::OSD_ERROR_DURATION);
 		}},
 	{"CycleAspectRatio", TRANSLATE_NOOP("Hotkeys", "Graphics"), TRANSLATE_NOOP("Hotkeys", "Cycle Aspect Ratio"),
 		[](s32 pressed) {

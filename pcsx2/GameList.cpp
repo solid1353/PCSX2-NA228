@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "CDVD/CDVD.h"
+#include "Config.h"
 #include "Elfheader.h"
 #include "GameList.h"
 #include "Host.h"
@@ -37,7 +38,7 @@ namespace GameList
 	enum : u32
 	{
 		GAME_LIST_CACHE_SIGNATURE = 0x45434C47,
-		GAME_LIST_CACHE_VERSION = 34,
+		GAME_LIST_CACHE_VERSION = 35,
 
 
 		PLAYED_TIME_SERIAL_LENGTH = 32,
@@ -420,21 +421,34 @@ bool GameList::GetIsoListEntry(const std::string& path, GameList::Entry* entry)
 	entry->total_size = sd.Size;
 	entry->compatibility_rating = CompatibilityRating::Unknown;
 
-	if (const GameDatabaseSchema::GameEntry* db_entry = GameDatabase::findGame(entry->serial))
+	const GameDatabaseSchema::GameEntry* db_entry = GameDatabase::findGame(entry->serial);
+	if (db_entry)
 	{
-		entry->title = std::move(db_entry->name);
-		entry->title_sort = std::move(db_entry->name_sort);
-		entry->title_en = std::move(db_entry->name_en);
 		entry->compatibility_rating = db_entry->compat;
 		entry->region = ParseDatabaseRegion(db_entry->region);
 	}
 	else
 	{
-		entry->title = Path::GetFileTitle(path);
 		entry->region = Region::Other;
 	}
 
+	TitleInfo titles = ResolveTitle(path, entry->serial, entry->crc);
+	entry->title = std::move(titles.title);
+	entry->title_sort = std::move(titles.title_sort);
+	entry->title_en = std::move(titles.title_en);
+
 	return true;
+}
+
+GameList::TitleInfo GameList::ResolveTitle(const std::string& path, const std::string& serial, u32 crc)
+{
+	const std::string identity_serial = EmuFolders::GetContentIdentitySerial(serial, crc);
+	if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(identity_serial))
+	{
+		return {game->name, game->name_sort, game->name_en};
+	}
+
+	return {std::string(Path::GetFileTitle(path)), {}, {}};
 }
 
 bool GameList::PopulateEntryFromPath(const std::string& path, GameList::Entry* entry)
@@ -741,7 +755,7 @@ bool GameList::AddFileFromCache(const std::string& path, std::time_t timestamp, 
 	if (entry.type == EntryType::Invalid)
 		return true;
 
-	auto iter = played_time_map.find(entry.serial);
+	auto iter = played_time_map.find(EmuFolders::GetContentIdentitySerial(entry.serial, entry.crc));
 	if (iter != played_time_map.end())
 	{
 		entry.last_played_time = iter->second.last_played_time;
@@ -779,14 +793,14 @@ bool GameList::ScanFile(std::string path, std::time_t timestamp, std::unique_loc
 		return true;
 	}
 
-	const auto iter = played_time_map.find(entry.serial);
+	const auto iter = played_time_map.find(EmuFolders::GetContentIdentitySerial(entry.serial, entry.crc));
 	if (iter != played_time_map.end())
 	{
 		entry.last_played_time = iter->second.last_played_time;
 		entry.total_played_time = iter->second.total_played_time;
 	}
 
-	auto custom_title = custom_attributes_ini.GetOptionalStringValue(EncodeIniKey(entry.path).c_str(), "Title");
+	auto custom_title = GetCustomTitleForPath(entry.path, &custom_attributes_ini);
 	if (custom_title)
 	{
 		entry.title = std::move(custom_title.value());
@@ -1129,19 +1143,20 @@ GameList::PlayedTimeEntry GameList::UpdatePlayedTimeFile(
 	return new_entry;
 }
 
-void GameList::AddPlayedTimeForSerial(const std::string& serial, std::time_t last_time, std::time_t add_time)
+void GameList::AddPlayedTimeForSerial(const std::string& serial, u32 crc, std::time_t last_time, std::time_t add_time)
 {
 	if (serial.empty())
 		return;
 
-	const PlayedTimeEntry pt(UpdatePlayedTimeFile(GetPlayedTimeFile(), serial, last_time, add_time));
-	Console.WriteLn("Add %u seconds play time to %s -> now %u", static_cast<unsigned>(add_time), serial.c_str(),
+	const std::string identity_serial = EmuFolders::GetContentIdentitySerial(serial, crc);
+	const PlayedTimeEntry pt(UpdatePlayedTimeFile(GetPlayedTimeFile(), identity_serial, last_time, add_time));
+	Console.WriteLn("Add %u seconds play time to %s -> now %u", static_cast<unsigned>(add_time), identity_serial.c_str(),
 		static_cast<unsigned>(pt.total_played_time));
 
 	std::unique_lock<std::recursive_mutex> lock(s_mutex);
 	for (GameList::Entry& entry : s_entries)
 	{
-		if (entry.serial != serial)
+		if (EmuFolders::GetContentIdentitySerial(entry.serial, entry.crc) != identity_serial)
 			continue;
 
 		entry.last_played_time = pt.last_played_time;
@@ -1149,17 +1164,18 @@ void GameList::AddPlayedTimeForSerial(const std::string& serial, std::time_t las
 	}
 }
 
-void GameList::ClearPlayedTimeForSerial(const std::string& serial)
+void GameList::ClearPlayedTimeForSerial(const std::string& serial, u32 crc)
 {
 	if (serial.empty())
 		return;
 
-	UpdatePlayedTimeFile(GetPlayedTimeFile(), serial, 0, 0);
+	const std::string identity_serial = EmuFolders::GetContentIdentitySerial(serial, crc);
+	UpdatePlayedTimeFile(GetPlayedTimeFile(), identity_serial, 0, 0);
 
 	std::unique_lock<std::recursive_mutex> lock(s_mutex);
 	for (GameList::Entry& entry : s_entries)
 	{
-		if (entry.serial != serial)
+		if (EmuFolders::GetContentIdentitySerial(entry.serial, entry.crc) != identity_serial)
 			continue;
 
 		entry.last_played_time = 0;
@@ -1168,15 +1184,16 @@ void GameList::ClearPlayedTimeForSerial(const std::string& serial)
 }
 
 
-std::time_t GameList::GetCachedPlayedTimeForSerial(const std::string& serial)
+std::time_t GameList::GetCachedPlayedTimeForSerial(const std::string& serial, u32 crc)
 {
 	if (serial.empty())
 		return 0;
 
+	const std::string identity_serial = EmuFolders::GetContentIdentitySerial(serial, crc);
 	std::unique_lock<std::recursive_mutex> lock(s_mutex);
 	for (GameList::Entry& entry : s_entries)
 	{
-		if (entry.serial == serial)
+		if (EmuFolders::GetContentIdentitySerial(entry.serial, entry.crc) == identity_serial)
 			return entry.total_played_time;
 	}
 
@@ -1519,18 +1536,17 @@ void GameList::SaveCustomRegionForPath(const std::string& path, int custom_regio
 	}
 }
 
-std::string GameList::GetCustomTitleForPath(const std::string& path)
+std::optional<std::string> GameList::GetCustomTitleForPath(const std::string& path, const INISettingsInterface* custom_attributes)
 {
-	std::string ret;
-
-	std::unique_lock lock(s_mutex);
-	const GameList::Entry* entry = GetEntryForPath(EncodeIniKey(path).c_str());
-	if (entry)
+	if (custom_attributes)
 	{
-		ret = entry->title;
+		return custom_attributes->GetOptionalStringValue(EncodeIniKey(path).c_str(), "Title");
 	}
 
-	return ret;
+	INISettingsInterface names(GetCustomPropertiesFile());
+	if (!names.Load())
+		return std::nullopt;
+	return GetCustomTitleForPath(path, &names);
 }
 
 static std::string GameList::EncodeIniKey(const std::string_view& input)

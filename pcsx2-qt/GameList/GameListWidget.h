@@ -21,6 +21,7 @@ Q_DECLARE_METATYPE(const GameList::Entry*);
 class GameListModel;
 class GameListSortModel;
 class GameListRefreshThread;
+class QShortcut;
 
 class GameListGridListView : public QListView
 {
@@ -48,6 +49,7 @@ public:
 	__fi GameListModel* getModel() const { return m_model; }
 
 	void initialize();
+	void reloadHotkeyBindings();
 	void resizeTableViewColumnsToFit();
 
 	void refresh(bool invalidate_cache, bool popup_on_error);
@@ -60,6 +62,7 @@ public:
 
 	bool isShowingGameList() const;
 	bool isShowingGameGrid() const;
+	bool isFilterBarVisible() const;
 	bool getShowGridCoverTitles() const;
 	bool getShowGridFullCoverTitles() const;
 
@@ -75,9 +78,15 @@ Q_SIGNALS:
 	void selectionChanged();
 	void entryActivated();
 	void entryContextMenuRequested(const QPoint& point);
+	void entryRenameRequested(const QString& path);
+	void entryDeleteRequested(const QString& path);
+	void entryCopyFileNameRequested(const QString& path);
+	void rescanRequested();
+	void recenterRequested();
 
 	void addGameDirectoryRequested();
 	void layoutChange();
+	void filterBarVisibilityChanged(bool visible);
 
 private Q_SLOTS:
 	void onRefreshProgress(const QString& status, int current, int total);
@@ -93,6 +102,7 @@ private Q_SLOTS:
 	void onTableHeaderStateChanged();
 
 public Q_SLOTS:
+	void setFilterBarVisible(bool visible);
 	void showGameList();
 	void showGameGrid();
 	void setShowCoverTitles(bool enabled);
@@ -129,6 +139,7 @@ private:
 	Ui::EmptyGameListWidget m_empty_ui;
 
 	GameListRefreshThread* m_refresh_thread = nullptr;
+	std::vector<std::pair<const char*, QShortcut*>> m_hotkey_shortcuts;
 
 	QMovie* m_background_movie = nullptr;
 	QPixmap m_background_pixmap;

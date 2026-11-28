@@ -24,10 +24,21 @@
 #include <optional>
 #include <chrono>
 
+// Other programs may open a card's files while PCSX2 has them open; run by the NA2.28 app, only to read them, so
+// nothing else changes the player's saves as the game writes them.
+static FileSystem::FileShareMode HostFileShareMode()
+{
+	return Host::RunByNA228App() ? FileSystem::FileShareMode::DenyWrite : FileSystem::FileShareMode::DenyNone;
+}
+
 // A helper function to parse the YAML file
 static std::optional<ryml::Tree> loadYamlFile(const char* filePath)
 {
-	const std::optional<std::string> buffer = FileSystem::ReadFileToString(filePath);
+	auto file = FileSystem::OpenManagedSharedCFile(filePath, "rb", HostFileShareMode());
+	if (!file)
+		return std::nullopt;
+
+	const std::optional<std::string> buffer = FileSystem::ReadFileToString(file.get());
 	if (!buffer.has_value())
 		return std::nullopt;
 
@@ -56,7 +67,7 @@ static std::optional<ryml::Tree> loadYamlFile(const char* filePath)
 /// A helper function to write a YAML file
 static void SaveYAMLToFile(const char* filename, const ryml::NodeRef& node)
 {
-	auto file = FileSystem::OpenCFile(filename, "w");
+	auto file = FileSystem::OpenSharedCFile(filename, "w", HostFileShareMode());
 	ryml::emit_yaml(node, file);
 	std::fflush(file);
 	std::fclose(file);
@@ -138,7 +149,7 @@ bool FolderMemoryCard::IsFormatted() const
 
 void FolderMemoryCard::Open(const bool enableFiltering, std::string filter)
 {
-	Open(EmuConfig.FullpathToMcd(m_slot), EmuConfig.Mcd[m_slot], 0, enableFiltering, std::move(filter), false);
+	Open(EmuConfig.FullpathToMcd(m_slot), EmuConfig.Mcd[m_slot], 0, enableFiltering, std::move(filter), FileMcd_IsVolatileMode());
 }
 
 void FolderMemoryCard::Open(std::string fullPath, const Pcsx2Config::McdOptions& mcdOptions, const u32 sizeInClusters, const bool enableFiltering, std::string filter, bool simulateFileWrites)
@@ -200,7 +211,7 @@ void FolderMemoryCard::Close(bool flush)
 		return;
 	}
 
-	if (flush)
+	if (flush && !FileMcd_IsVolatileMode())
 	{
 		Flush();
 	}
@@ -237,7 +248,7 @@ void FolderMemoryCard::LoadMemoryCardData(const u32 sizeInClusters, const bool e
 	const std::string superBlockFileName(Path::Combine(m_folderName, "_pcsx2_superblock"));
 	if (FileSystem::FileExists(superBlockFileName.c_str()))
 	{
-		auto superBlockFile = FileSystem::OpenManagedCFile(superBlockFileName.c_str(), "rb");
+		auto superBlockFile = FileSystem::OpenManagedSharedCFile(superBlockFileName.c_str(), "rb", HostFileShareMode());
 		if (superBlockFile && std::fread(&m_superBlock.raw, sizeof(m_superBlock.raw), 1, superBlockFile.get()) == 1)
 		{
 			formatted = IsFormatted();
@@ -505,7 +516,7 @@ bool FolderMemoryCard::AddFolder(MemoryCardFileEntry* const dirEntry, const std:
 
 				// set metadata
 				const std::string metaFileName(Path::Combine(Path::Combine(dirPath, file.m_fileName), "_pcsx2_meta_directory"));
-				if (auto metaFile = FileSystem::OpenManagedCFile(metaFileName.c_str(), "rb"); metaFile)
+				if (auto metaFile = FileSystem::OpenManagedSharedCFile(metaFileName.c_str(), "rb", HostFileShareMode()); metaFile)
 				{
 					if (std::fread(&newDirEntry->entry.raw, 1, sizeof(newDirEntry->entry.raw), metaFile.get()) < 0x60)
 					{
@@ -558,7 +569,7 @@ bool FolderMemoryCard::AddFile(MemoryCardFileEntry* const dirEntry, const std::s
 	pxAssertMsg(filePath.starts_with(m_folderName), "Full file path starts with MC folder path");
 	const std::string relativeFilePath(filePath.substr(m_folderName.length() + 1));
 
-	if (auto file = FileSystem::OpenManagedCFile(filePath.c_str(), "rb"); file)
+	if (auto file = FileSystem::OpenManagedSharedCFile(filePath.c_str(), "rb", HostFileShareMode()); file)
 	{
 		// make sure we have enough space on the memcard to hold the data
 		const u32 clusterSize = m_superBlock.data.pages_per_cluster * m_superBlock.data.page_len;
@@ -577,7 +588,7 @@ bool FolderMemoryCard::AddFile(MemoryCardFileEntry* const dirEntry, const std::s
 		memset(newFileEntry->entry.raw, 0x00, sizeof(newFileEntry->entry.raw));
 
 		std::string metaFileName(Path::Combine(Path::Combine(dirPath, "_pcsx2_meta"), fileEntry.m_fileName));
-		if (auto metaFile = FileSystem::OpenManagedCFile(metaFileName.c_str(), "rb"); metaFile)
+		if (auto metaFile = FileSystem::OpenManagedSharedCFile(metaFileName.c_str(), "rb", HostFileShareMode()); metaFile)
 		{
 			size_t bytesRead = std::fread(&newFileEntry->entry.raw, 1, sizeof(newFileEntry->entry.raw), metaFile.get());
 			if (bytesRead < 0x60)
@@ -1060,7 +1071,9 @@ s32 FolderMemoryCard::Save(const u8* src, u32 adr, int size)
 
 void FolderMemoryCard::NextFrame()
 {
-	if (m_framesUntilFlush > 0 && --m_framesUntilFlush == 0)
+	// Volatile pages must stay cached so reads see changes until close or reindex.
+	// Game-level save compatibility still needs proper testing.
+	if (!FileMcd_IsVolatileMode() && m_framesUntilFlush > 0 && --m_framesUntilFlush == 0)
 	{
 		Flush();
 	}
@@ -1198,7 +1211,7 @@ void FolderMemoryCard::FlushSuperBlock()
 	if (FlushBlock(0) && m_performFileWrites)
 	{
 		const std::string superBlockFileName(Path::Combine(m_folderName, "_pcsx2_superblock"));
-		if (auto superBlockFile = FileSystem::OpenManagedCFile(superBlockFileName.c_str(), "wb"); superBlockFile)
+		if (auto superBlockFile = FileSystem::OpenManagedSharedCFile(superBlockFileName.c_str(), "wb", HostFileShareMode()); superBlockFile)
 		{
 			std::fwrite(&m_superBlock.raw, sizeof(m_superBlock.raw), 1, superBlockFile.get());
 		}
@@ -1252,7 +1265,7 @@ void FolderMemoryCard::FlushFileEntries(const u32 dirCluster, const u32 remainin
 						// TODO: This logic doesn't make sense. If it's not a directory, create it, then open it as a file?!
 						if (filenameCleaned || entry->entry.data.mode != MemoryCardFileEntry::DefaultDirMode || entry->entry.data.attr != 0)
 						{
-							if (auto metaFile = FileSystem::OpenManagedCFile(metaFileName.c_str(), "wb"); metaFile)
+							if (auto metaFile = FileSystem::OpenManagedSharedCFile(metaFileName.c_str(), "wb", HostFileShareMode()); metaFile)
 							{
 								std::fwrite(entry->entry.raw, sizeof(entry->entry.raw), 1, metaFile.get());
 							}
@@ -1341,7 +1354,7 @@ void FolderMemoryCard::FlushFileEntries(const u32 dirCluster, const u32 remainin
 								FileSystem::CreateDirectoryPath(fullDirPath.c_str(), false);
 							}
 
-							auto createEmptyFile = FileSystem::OpenManagedCFile(fn.c_str(), "wb");
+							auto createEmptyFile = FileSystem::OpenManagedSharedCFile(fn.c_str(), "wb", HostFileShareMode());
 						}
 					}
 				}
@@ -1746,7 +1759,7 @@ void FolderMemoryCard::AttemptToRecreateIndexFile(const std::string& directory) 
 
 	root["$ROOT"]["timeModified"] << currTime;
 
-	auto file = FileSystem::OpenManagedCFile(Path::Combine(directory, "_pcsx2_index").c_str(), "w");
+	auto file = FileSystem::OpenManagedSharedCFile(Path::Combine(directory, "_pcsx2_index").c_str(), "w", HostFileShareMode());
 	if (file)
 		ryml::emit_yaml(tree, file.get());
 }
@@ -1954,7 +1967,7 @@ void FolderMemoryCard::CalculateECC(u8* ecc, const u8* data)
 
 void FolderMemoryCard::WriteToFile(const std::string& filename)
 {
-	auto targetFile = FileSystem::OpenManagedCFile(filename.c_str(), "wb");
+	auto targetFile = FileSystem::OpenManagedSharedCFile(filename.c_str(), "wb", HostFileShareMode());
 	if (!targetFile)
 	{
 		Console.Error("(FolderMemoryCard::WriteToFile) Failed to open '%s'.", filename.c_str());
@@ -1986,16 +1999,17 @@ std::FILE* FileAccessHelper::Open(const std::string_view folderName, MemoryCardF
 	std::string filename(folderName);
 	fileRef->GetPath(&filename);
 
-	if (!FileSystem::FileExists(filename.c_str()))
+	const bool volatileMode = FileMcd_IsVolatileMode();
+	if (!volatileMode && !FileSystem::FileExists(filename.c_str()))
 	{
 		const std::string directory(Path::GetDirectory(filename));
 		if (!FileSystem::DirectoryExists(directory.c_str()))
 			FileSystem::CreateDirectoryPath(directory.c_str(), true);
 
-		auto createEmptyFile = FileSystem::OpenManagedCFile(filename.c_str(), "wb");
+		auto createEmptyFile = FileSystem::OpenManagedSharedCFile(filename.c_str(), "wb", HostFileShareMode());
 	}
 
-	std::FILE* file = FileSystem::OpenCFile(filename.c_str(), "r+b");
+	std::FILE* file = FileSystem::OpenSharedCFile(filename.c_str(), volatileMode ? "rb" : "r+b", HostFileShareMode());
 
 	std::string internalPath;
 	fileRef->GetInternalPath(&internalPath);
@@ -2005,7 +2019,7 @@ std::FILE* FileAccessHelper::Open(const std::string_view folderName, MemoryCardF
 	handleStruct.hostFilePath = std::move(filename);
 	m_files.emplace(std::move(internalPath), std::move(handleStruct));
 
-	if (writeMetadata)
+	if (writeMetadata && !volatileMode)
 	{
 		WriteMetadata(folderName, fileRef);
 	}
@@ -2031,7 +2045,7 @@ void FileAccessHelper::WriteMetadata(const std::string_view folderName, const Me
 			FileSystem::CreateDirectoryPath(metaDirName.c_str(), false);
 		}
 
-		auto metaFile = FileSystem::OpenManagedCFile(metaFileName.c_str(), "wb");
+		auto metaFile = FileSystem::OpenManagedSharedCFile(metaFileName.c_str(), "wb", HostFileShareMode());
 		if (metaFile)
 			std::fwrite(entry->raw, sizeof(entry->raw), 1, metaFile.get());
 	}
@@ -2118,7 +2132,7 @@ std::FILE* FileAccessHelper::ReOpen(const std::string_view folderName, MemoryCar
 		// we already have a handle to this file
 
 		// if the caller wants to write metadata and we haven't done this recently, do so and remember that we did
-		if (writeMetadata)
+		if (writeMetadata && !FileMcd_IsVolatileMode())
 		{
 			if (m_lastWrittenFileRef != fileRef)
 			{

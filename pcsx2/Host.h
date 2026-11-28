@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+class Error;
 class ProgressCallback;
 class SettingsInterface;
 
@@ -119,6 +120,9 @@ namespace Host
 	/// Requests shut down of the current virtual machine.
 	void RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool default_save_state);
 
+	/// Returns whether the process was launched for read-only agent replay.
+	bool IsAgentReplayMode();
+
 	/// Returns the user agent to use for HTTP requests.
 	std::string GetHTTPUserAgent();
 
@@ -175,6 +179,9 @@ namespace Host
 
 	namespace Internal
 	{
+		/// Adds a process-only setting override before settings initialization.
+		bool SetCommandLineSetting(std::string_view assignment, Error* error = nullptr);
+
 		/// Retrieves the base settings layer. Must call with lock held.
 		SettingsInterface* GetBaseSettingsLayer();
 

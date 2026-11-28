@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Achievements.h"
+#include "Recording/CaptureScript.h"
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
 #include "CDVD/IsoReader.h"
@@ -66,6 +67,7 @@
 #include "fmt/format.h"
 
 #include <atomic>
+#include <filesystem>
 #include <mutex>
 #include <sstream>
 #include <common/RedtapeWilCom.h>
@@ -85,6 +87,35 @@
 
 namespace VMManager
 {
+	struct SaveStateGSDump
+	{
+		// Accessed only on the CPU thread; workers and the GS thread just retain the request.
+		std::vector<std::string> directories;
+		std::vector<u8> data;
+		s32 slot_for_message = -1;
+		bool saved = false;
+	};
+	static std::vector<std::weak_ptr<SaveStateGSDump>> s_save_state_gs_dumps;
+
+	static void CancelSaveStateGSDumps()
+	{
+		for (const auto& request : s_save_state_gs_dumps)
+		{
+			if (const auto dump = request.lock())
+			{
+				dump->directories.clear();
+				dump->data.clear();
+			}
+		}
+		s_save_state_gs_dumps.clear();
+	}
+
+	static std::optional<int> s_pine_port_override;
+	static std::optional<bool> s_pine_enabled_override;
+	static std::optional<std::string> s_memory_card_override;
+	static bool s_memory_cards_disconnected = false;
+	static bool s_output_muted_override = false;
+
 	static void SetDefaultLoggingSettings(SettingsInterface& si);
 	static void UpdateLoggingSettings(SettingsInterface& si);
 
@@ -118,17 +149,31 @@ namespace VMManager
 	static bool HasValidOrInitializingVM();
 	static void PrecacheCDVDFile();
 
+	static std::string GetSaveStateBackupFileName(const std::string_view filename);
 	static std::string GetCurrentSaveStateFileName(s32 slot, bool backup = false);
 	static bool DoLoadState(const char* filename, Error* error = nullptr, bool netplay_start = false);
-	static void DoSaveState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state, std::function<void(const std::string&)> error_callback);
-	static void ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
+	static void DoSaveState(const char* filename, s32 slot_for_message, bool save_on_thread, bool backup_old_state,
+		std::string screenshot_filename, std::function<void(const std::string&)> error_callback);
+	static void ZipSaveState(std::unique_ptr<SaveStateEntryList> elist,
 		std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
 		s32 slot_for_message, std::function<void(const std::string&)> error_callback);
-	static void ZipSaveStateOnThread(std::unique_ptr<ArchiveEntryList> elist,
+	static void ZipSaveStateOnThread(std::unique_ptr<SaveStateEntryList> elist,
 		std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
 		s32 slot_for_message, std::function<void(const std::string&)> error_callback);
+	static void DoSaveZipState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state,
+		std::unique_ptr<SaveStateEntryList> elist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+		std::function<void(const std::string&)> error_callback);
+	static void WriteSaveState(std::unique_ptr<SaveStateEntryList> elist,
+		std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
+		const char* screenshot_filename, s32 slot_for_message, std::shared_ptr<SaveStateGSDump> gs_dump,
+		std::function<void(const std::string&)> error_callback);
+	static void WriteSaveStateOnThread(std::unique_ptr<SaveStateEntryList> elist,
+		std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
+		std::string screenshot_filename, s32 slot_for_message, std::shared_ptr<SaveStateGSDump> gs_dump,
+		std::function<void(const std::string&)> error_callback);
 
 	static void LoadSettings();
+	static void ShutdownImpl(bool save_resume_state, bool restarting);
 	static void LoadCoreSettings(SettingsInterface& si);
 	static void ApplyCoreSettings();
 	static void UpdateNA228Widescreen();
@@ -138,7 +183,7 @@ namespace VMManager
 	static void UpdateInhibitScreensaver(bool allow);
 	static void AccumulateSessionPlaytime();
 	static void ResetResumeTimestamp();
-	static void SaveSessionTime(const std::string& prev_serial);
+	static void SaveSessionTime(const std::string& prev_serial, u32 prev_crc);
 	static void ReloadPINE();
 
 	static float GetTargetSpeedForLimiterMode(LimiterModeType mode);
@@ -163,6 +208,7 @@ static bool s_log_block_system_console = false;
 static bool s_log_force_file_log = false;
 
 static std::atomic<VMState> s_state{VMState::Shutdown};
+static VMBootParameters s_boot_parameters;
 static bool s_cpu_implementation_changed = false;
 static Threading::ThreadHandle s_vm_thread_handle;
 
@@ -177,6 +223,7 @@ static std::string s_title;
 static std::string s_title_en_search;
 static std::string s_title_en_replace;
 static u32 s_disc_crc;
+static std::atomic_bool s_na228_widescreen{false};
 static u32 s_current_crc;
 static u32 s_elf_entry_point = 0xFFFFFFFFu;
 static std::string s_elf_path;
@@ -185,6 +232,14 @@ static bool s_elf_executed = false;
 static std::string s_elf_override;
 static std::string s_input_profile_name;
 static u32 s_frame_advance_count = 0;
+static u32 s_frame_advance_hotkey_held_count = 0;
+static u64 s_frame_advance_hotkey_start_ticks = 0;
+static bool s_frame_advance_hotkey_continuous = false;
+static constexpr double FRAME_ADVANCE_HOLD_DELAY_MS = 300.0;
+static u64 s_unlimited_frame_count = 0;
+static u64 s_unlimited_frames_remaining = 0;
+static LimiterModeType s_unlimited_frame_fallback_mode = LimiterModeType::Nominal;
+static bool s_unlimited_on_reset = false;
 static bool s_fast_boot_requested = false;
 // The state loading now stands in for booting from power-on.
 static bool s_loading_state_as_boot = false;
@@ -194,6 +249,14 @@ static std::string s_boot_state;
 static bool s_restarting_replay = false;
 static bool s_gs_open_on_initialize = false;
 static bool s_thread_affinities_set = false;
+
+static void ResetFrameAdvanceHotkeyState()
+{
+	s_frame_advance_count = 0;
+	s_frame_advance_hotkey_held_count = 0;
+	s_frame_advance_hotkey_start_ticks = 0;
+	s_frame_advance_hotkey_continuous = false;
+}
 
 static LimiterModeType s_limiter_mode = LimiterModeType::Nominal;
 static s64 s_limiter_ticks_per_frame = 0;
@@ -312,6 +375,8 @@ void VMManager::SetState(VMState state)
 		{
 			Host::OnVMPaused();
 			AccumulateSessionPlaytime();
+			PINEServer::AgentControl::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
+			PINEServer::ReplayAnalysis::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
 		}
 		else
 		{
@@ -343,6 +408,11 @@ std::string VMManager::GetDiscPath()
 {
 	std::unique_lock lock(s_info_mutex);
 	return CDVDsys_GetFile(CDVDsys_GetSourceType());
+}
+
+bool VMManager::IsNA228Widescreen()
+{
+	return s_na228_widescreen.load(std::memory_order_acquire);
 }
 
 std::string VMManager::GetDiscSerial()
@@ -431,6 +501,9 @@ bool VMManager::Internal::CPUThreadInitialize()
 
 	USBinit();
 
+	// Activate the default input profile before any bindings load, so it applies outside games too.
+	UpdateGameSettingsLayer();
+
 	// We want settings loaded so we choose the correct renderer for big picture mode.
 	// This also sorts out input sources.
 	LoadSettings();
@@ -487,6 +560,33 @@ void VMManager::Internal::SetFileLogPath(std::string path)
 	s_log_force_file_log = Log::SetFileOutputLevel(LOGLEVEL_DEBUG, std::move(path));
 }
 
+void VMManager::Internal::SetPINEPortOverride(int port)
+{
+	s_pine_port_override = port;
+}
+
+void VMManager::Internal::SetPINEEnabledOverride(bool enabled)
+{
+	s_pine_enabled_override = enabled;
+}
+
+void VMManager::Internal::SetMemoryCardOverride(std::string path)
+{
+	s_memory_card_override = std::move(path);
+	s_memory_cards_disconnected = false;
+}
+
+void VMManager::Internal::SetMemoryCardsDisconnected()
+{
+	s_memory_card_override.reset();
+	s_memory_cards_disconnected = true;
+}
+
+void VMManager::Internal::SetOutputMutedOverride(bool muted)
+{
+	s_output_muted_override = muted;
+}
+
 void VMManager::Internal::SetBlockSystemConsole(bool block)
 {
 	s_log_block_system_console = block;
@@ -507,7 +607,7 @@ void VMManager::UpdateLoggingSettings(SettingsInterface& si)
 	if (system_console_enabled != Log::IsConsoleOutputEnabled())
 		Log::SetConsoleOutputLevel(system_console_enabled ? level : LOGLEVEL_NONE);
 
-		// Debug console only exists on Windows.
+	// Debug console only exists on Windows.
 #ifdef _WIN32
 	const bool debug_console_enabled = IsDebuggerPresent() && si.GetBoolValue("Logging", "EnableDebugConsole", false);
 	Log::SetDebugOutputLevel(debug_console_enabled ? level : LOGLEVEL_NONE);
@@ -669,6 +769,24 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+	if (s_output_muted_override)
+		EmuConfig.SPU2.OutputMuted = true;
+	if (s_pine_enabled_override.has_value())
+		EmuConfig.EnablePINE = *s_pine_enabled_override;
+	if (s_pine_port_override.has_value())
+		EmuConfig.PINESlot = *s_pine_port_override;
+	if (s_memory_cards_disconnected)
+	{
+		for (Pcsx2Config::McdOptions& card : EmuConfig.Mcd)
+			card.Enabled = false;
+	}
+	else if (s_memory_card_override.has_value())
+	{
+		EmuConfig.CurrentMemoryCardPath = *s_memory_card_override;
+		EmuConfig.Mcd[0].Enabled = true;
+		EmuConfig.Mcd[0].Filename = Path::GetFileName(*s_memory_card_override);
+		EmuConfig.Mcd[0].Type = FileSystem::DirectoryExists(s_memory_card_override->c_str()) ? MemoryCardType::Folder : MemoryCardType::File;
+	}
 	Patch::ApplyPatchSettingOverrides();
 
 	// Achievements hardcore mode disallows setting some configuration options.
@@ -831,13 +949,85 @@ bool VMManager::ReloadGameSettings()
 	return true;
 }
 
+static std::optional<std::string> FindNestedGameSettingsFile(const std::string& directory, const std::string_view filename)
+{
+	FileSystem::FindResultsArray files;
+	FileSystem::FindFiles(directory.c_str(), std::string(filename).c_str(),
+		FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES | FILESYSTEM_FIND_RECURSIVE, &files);
+	if (files.empty())
+		return std::nullopt;
+
+	std::sort(files.begin(), files.end(), [](const FILESYSTEM_FIND_DATA& lhs, const FILESYSTEM_FIND_DATA& rhs) {
+		return lhs.FileName < rhs.FileName;
+	});
+	if (files.size() > 1)
+	{
+		Console.Warning("Multiple recursive GameSettings matches found for '%s'; using '%s'.", std::string(filename).c_str(),
+			files.front().FileName.c_str());
+	}
+	return std::move(files.front().FileName);
+}
+
+static std::optional<std::string> FindGameSettingsFile(
+	const std::string& directory, const std::string_view preferred_filename, const std::string_view exact_filename = {})
+{
+	const std::string preferred_path = Path::Combine(directory, preferred_filename);
+	if (FileSystem::FileExists(preferred_path.c_str()))
+		return preferred_path;
+	if (!exact_filename.empty())
+	{
+		const std::string exact_path = Path::Combine(directory, exact_filename);
+		if (FileSystem::FileExists(exact_path.c_str()))
+			return exact_path;
+	}
+	if (std::optional<std::string> path = FindNestedGameSettingsFile(directory, preferred_filename))
+		return path;
+	if (!exact_filename.empty())
+		return FindNestedGameSettingsFile(directory, exact_filename);
+	return std::nullopt;
+}
+
 std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u32 game_crc)
 {
-	std::string sanitized_serial(Path::SanitizeFileName(game_serial));
+	const std::string sanitized_serial(Path::SanitizeFileName(game_serial));
+	if (!sanitized_serial.empty())
+	{
+		if (const std::string content_alias = EmuFolders::GetContentAlias(game_serial, game_crc); !content_alias.empty())
+			return EmuFolders::FindContentAliasFile(content_alias, ".ini");
 
-	return game_serial.empty() ?
-	           Path::Combine(EmuFolders::GameSettings, fmt::format("{:08X}.ini", game_crc)) :
-	           Path::Combine(EmuFolders::GameSettings, fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc));
+		const std::string serial_filename = fmt::format("{}.ini", sanitized_serial);
+		const std::string exact_filename = fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc);
+		const std::string root_exact_path = Path::Combine(EmuFolders::GameSettings, exact_filename);
+		for (const std::string& directory : EmuFolders::GetContentSearchFolders(EmuFolders::GameSettings))
+		{
+			if (std::optional<std::string> path = FindGameSettingsFile(directory, serial_filename, exact_filename))
+				return std::move(path.value());
+		}
+
+		return root_exact_path;
+	}
+
+	const std::string crc_filename = fmt::format("{:08X}.ini", game_crc);
+	const std::string root_crc_path = Path::Combine(EmuFolders::GameSettings, crc_filename);
+	for (const std::string& directory : EmuFolders::GetContentSearchFolders(EmuFolders::GameSettings))
+	{
+		if (std::optional<std::string> path = FindGameSettingsFile(directory, crc_filename))
+			return std::move(path.value());
+	}
+	return root_crc_path;
+}
+
+std::string VMManager::GetGameSettingsSectionPrefix(const std::string_view game_serial, u32 game_crc)
+{
+	if (game_serial.empty())
+		return {};
+
+	if (!EmuFolders::GetContentAlias(game_serial, game_crc).empty())
+		return {};
+
+	const std::string sanitized_serial(Path::SanitizeFileName(game_serial));
+	const std::string filename(Path::GetFileName(GetGameSettingsPath(game_serial, game_crc)));
+	return filename == fmt::format("{}.ini", sanitized_serial) ? fmt::format("CRC.{:08X}.", game_crc) : std::string();
 }
 
 std::string VMManager::GetDiscOverrideFromGameSettings(const std::string& elf_path)
@@ -862,9 +1052,30 @@ std::string VMManager::GetDiscOverrideFromGameSettings(const std::string& elf_pa
 	return iso_path;
 }
 
+std::string VMManager::GetInputProfileName()
+{
+	auto lock = Host::GetSettingsLock();
+	return s_input_profile_name;
+}
+
 std::string VMManager::GetInputProfilePath(const std::string_view name)
 {
 	return Path::Combine(EmuFolders::InputProfiles, fmt::format("{}.ini", name));
+}
+
+std::string VMManager::GetDefaultInputProfileName()
+{
+	// Run by the NA2.28 app, the controllers are the shared settings, as PCSX2 has them.
+	if (Host::RunByNA228App())
+		return {};
+
+	std::string name = Host::GetBaseStringSettingValue("EmuCore", "InputProfileName");
+	if (!name.empty() && !FileSystem::FileExists(GetInputProfilePath(name).c_str()))
+	{
+		Console.Error(fmt::format("Default input profile '{}' not found, using the shared settings.", name));
+		name.clear();
+	}
+	return name;
 }
 
 std::string VMManager::GetDebuggerSettingsFilePath(const std::string_view game_serial, u32 game_crc)
@@ -873,7 +1084,8 @@ std::string VMManager::GetDebuggerSettingsFilePath(const std::string_view game_s
 	if (!game_serial.empty() && game_crc != 0)
 	{
 		auto lock = Host::GetSettingsLock();
-		return Path::Combine(EmuFolders::DebuggerSettings, fmt::format("{}_{:08X}.json", game_serial, game_crc));
+		return Path::Combine(EmuFolders::DebuggerSettings,
+			fmt::format("{}_{:08X}.json", EmuFolders::GetContentIdentitySerial(game_serial, game_crc), game_crc));
 	}
 	return path;
 }
@@ -887,6 +1099,9 @@ void VMManager::Internal::UpdateEmuFolders()
 {
 	const std::string old_cheats_directory(EmuFolders::Cheats);
 	const std::string old_patches_directory(EmuFolders::Patches);
+	const std::string old_game_settings_directory(EmuFolders::GameSettings);
+	const std::vector<std::string> old_additional_content_folders(EmuFolders::AdditionalContentFolders);
+	const std::vector<std::pair<std::string, std::string>> old_content_aliases(EmuFolders::ContentAliases);
 	const std::string old_memcards_directory(EmuFolders::MemoryCards);
 	const std::string old_textures_directory(EmuFolders::Textures);
 	const std::string old_videos_directory(EmuFolders::Videos);
@@ -894,13 +1109,24 @@ void VMManager::Internal::UpdateEmuFolders()
 	auto lock = Host::GetSettingsLock();
 	EmuFolders::LoadConfig(*Host::Internal::GetBaseSettingsLayer());
 	EmuFolders::EnsureFoldersExist();
+	lock.unlock();
 
 	if (VMManager::HasValidVM())
 	{
-		if (EmuFolders::Cheats != old_cheats_directory || EmuFolders::Patches != old_patches_directory)
+		const bool additional_content_folders_changed =
+			EmuFolders::AdditionalContentFolders != old_additional_content_folders;
+		const bool content_aliases_changed = EmuFolders::ContentAliases != old_content_aliases;
+		const bool game_settings_folders_changed =
+			EmuFolders::GameSettings != old_game_settings_directory || additional_content_folders_changed || content_aliases_changed;
+		if (game_settings_folders_changed)
+		{
+			ReloadGameSettings();
+			Patch::ReloadPatches(s_disc_serial, s_current_crc, true, false, true, true);
+		}
+		else if (EmuFolders::Cheats != old_cheats_directory || EmuFolders::Patches != old_patches_directory)
 			Patch::ReloadPatches(s_disc_serial, s_current_crc, true, false, true, true);
 
-		if (EmuFolders::MemoryCards != old_memcards_directory)
+		if (EmuFolders::MemoryCards != old_memcards_directory || additional_content_folders_changed)
 		{
 			std::string memcardFilters = "";
 			if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
@@ -994,8 +1220,10 @@ bool VMManager::UpdateGameSettingsLayer()
 	std::unique_ptr<INISettingsInterface> new_interface;
 	if (s_disc_crc != 0)
 	{
-		std::string filename(GetGameSettingsPath(GetSerialForGameSettings(), s_disc_crc));
-		if (!FileSystem::FileExists(filename.c_str()))
+		const std::string settings_serial = GetSerialForGameSettings();
+		const bool has_content_alias = !EmuFolders::GetContentAlias(settings_serial, s_disc_crc).empty();
+		std::string filename(GetGameSettingsPath(settings_serial, s_disc_crc));
+		if (!has_content_alias && !FileSystem::FileExists(filename.c_str()))
 		{
 			// try the legacy format (crc.ini)
 			filename = GetGameSettingsPath({}, s_disc_crc);
@@ -1004,7 +1232,8 @@ bool VMManager::UpdateGameSettingsLayer()
 		if (FileSystem::FileExists(filename.c_str()))
 		{
 			Console.WriteLn("Loading game settings from '%s'...", filename.c_str());
-			new_interface = std::make_unique<INISettingsInterface>(std::move(filename));
+			new_interface = std::make_unique<INISettingsInterface>(std::move(filename),
+				GetGameSettingsSectionPrefix(GetSerialForGameSettings(), s_disc_crc));
 			if (!new_interface->Load())
 			{
 				Console.Error("Failed to parse game settings ini '%s'", new_interface->GetFileName().c_str());
@@ -1020,8 +1249,12 @@ bool VMManager::UpdateGameSettingsLayer()
 	std::string input_profile_name;
 	if (new_interface)
 		new_interface->GetStringValue("EmuCore", "InputProfileName", &input_profile_name);
+	if (input_profile_name.empty())
+		input_profile_name = GetDefaultInputProfileName();
 
-	if (!s_game_settings_interface && !new_interface && s_input_profile_name == input_profile_name)
+	// An active input profile is reread every time, so edits saved to it apply without a restart.
+	if (!s_game_settings_interface && !new_interface && s_input_profile_name == input_profile_name &&
+		input_profile_name.empty())
 		return false;
 
 	auto lock = Host::GetSettingsLock();
@@ -1104,32 +1337,29 @@ void VMManager::UpdateDiscDetails(bool booting)
 			return;
 		}
 
-		SaveSessionTime(old_serial);
+		SaveSessionTime(old_serial, old_crc);
 
 		s_title_en_search.clear();
 		s_title_en_replace.clear();
-		std::string custom_title = GameList::GetCustomTitleForPath(CDVDsys_GetFile(CDVDsys_GetSourceType()));
 		if (serial_is_valid)
 		{
+			const std::string& disc_path = CDVDsys_GetFile(CDVDsys_GetSourceType());
+			GameList::TitleInfo titles = GameList::ResolveTitle(disc_path, s_disc_serial, s_disc_crc);
+			if (auto custom_title = GameList::GetCustomTitleForPath(disc_path))
+				titles.title = std::move(*custom_title);
+			if (!titles.title_en.empty())
+			{
+				s_title_en_search = titles.title;
+				s_title_en_replace = std::move(titles.title_en);
+			}
+			title = std::move(titles.title);
+
 			if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
 			{
-				if (!game->name_en.empty())
-				{
-					s_title_en_search = game->name;
-					s_title_en_replace = game->name_en;
-				}
-
-				std::string game_title = custom_title.empty() ? game->name : std::move(custom_title);
-
 				// Append the ELF override if we're using it with a disc.
 				if (!s_elf_override.empty())
 				{
-					title = fmt::format(
-						"{} [{}]", game_title, Path::GetFileTitle(s_elf_override));
-				}
-				else
-				{
-					title = std::move(game_title);
+					title = fmt::format("{} [{}]", title, Path::GetFileTitle(s_elf_override));
 				}
 
 				memcardFilters = game->memcardFiltersAsString();
@@ -1139,10 +1369,9 @@ void VMManager::UpdateDiscDetails(bool booting)
 				Console.Warning(fmt::format("Serial '{}' not found in GameDB.", s_disc_serial));
 			}
 		}
-
-		if (title.empty())
+		else if (!s_elf_override.empty())
 		{
-			title = std::move(custom_title);
+			title = GameList::GetCustomTitleForPath(s_elf_override).value_or(std::string(Path::GetFileTitle(s_elf_override)));
 		}
 
 		if (title.empty())
@@ -1377,6 +1606,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	Host::CancelGameListRefresh();
 
 	s_state.store(VMState::Initializing, std::memory_order_release);
+	ResetFrameAdvanceHotkeyState();
 	s_vm_thread_handle = Threading::ThreadHandle::GetForCallingThread();
 	Host::OnVMStarting();
 	VMManager::Internal::ResetVMHotkeyState();
@@ -1537,6 +1767,10 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		s_limiter_mode = LimiterModeType::Turbo;
 	else
 		s_limiter_mode = LimiterModeType::Nominal;
+	s_unlimited_frame_count = boot_params.start_unlimited_frame_count.value_or(0);
+	s_unlimited_frames_remaining = s_unlimited_frame_count;
+	s_unlimited_frame_fallback_mode = boot_params.unlimited_frame_fallback_mode;
+	s_unlimited_on_reset = boot_params.unlimited_on_reset;
 
 	s_target_speed = GetTargetSpeedForLimiterMode(s_limiter_mode);
 	s_use_vsync_for_timing = false;
@@ -1571,6 +1805,10 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		Error::SetString(error, TRANSLATE_STR("VMManager", "Failed to initialize SPU2."));
 		return VMBootResult::StartupFailure;
 	}
+
+	// Startup limiter selection happens before the GS and SPU2 are opened. Force the runtime
+	// side effects now that both subsystems are available, matching a limiter-mode hotkey change.
+	UpdateTargetSpeed(true);
 	ScopedGuard close_spu2(&SPU2::Close);
 
 
@@ -1688,14 +1926,23 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	Netplay::OnVMStarted();
 
 	PerformanceMetrics::Clear();
+	s_boot_parameters = boot_params;
 	return VMBootResult::StartupSuccess;
 }
 
 void VMManager::Shutdown(bool save_resume_state)
 {
+	ShutdownImpl(save_resume_state, false);
+}
+
+void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
+{
 	// we'll probably already be stopping (this is how Qt calls shutdown),
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
 	s_state.store(VMState::Stopping, std::memory_order_release);
+	ResetFrameAdvanceHotkeyState();
+	PINEServer::AgentControl::OnVMShutdown();
+	PINEServer::ReplayAnalysis::OnVMShutdown();
 
 	SetTimerResolutionIncreased(false);
 
@@ -1709,19 +1956,23 @@ void VMManager::Shutdown(bool save_resume_state)
 		std::string resume_file_name(GetCurrentSaveStateFileName(-1));
 		if (!resume_file_name.empty())
 		{
-			DoSaveState(resume_file_name.c_str(), -1, true, false, [](const std::string& error) {
+			DoSaveState(resume_file_name.c_str(), -1, true, false, {}, [](const std::string& error) {
 				Host::AddIconOSDMessage("SaveResumeState", ICON_FA_TRIANGLE_EXCLAMATION,
 					fmt::format(TRANSLATE_FS("VMManager", "Failed to save resume state: {}"), error), Host::OSD_QUICK_DURATION);
 			});
 		}
 	}
 
+	// Discard captures which cannot finish before this VM stops.
+	CancelSaveStateGSDumps();
+
 	// end input recording before clearing state
+	CaptureScript::Runtime::Shutdown();
 	if (g_InputRecording.isActive())
 		g_InputRecording.stop();
 	Netplay::End("stopped", "emulation stopped");
 
-	SaveSessionTime(s_disc_serial);
+	SaveSessionTime(s_disc_serial, s_disc_crc);
 	s_elf_override = {};
 	ClearELFInfo();
 	CDVDsys_ClearFiles();
@@ -1743,6 +1994,7 @@ void VMManager::Shutdown(bool save_resume_state)
 	FPControlRegister::SetCurrent(FPControlRegister::GetDefault());
 
 	Patch::UnloadPatches();
+	s_na228_widescreen.store(false, std::memory_order_release);
 	R3000A::ioman::reset();
 	vtlb_Shutdown();
 	USBclose();
@@ -1783,7 +2035,9 @@ void VMManager::Shutdown(bool save_resume_state)
 	SaveStateSelectorUI::Clear();
 	UpdateInhibitScreensaver(false);
 	SetEmuThreadAffinities();
-	Host::OnVMDestroyed();
+	// A recording restart boots again synchronously; reporting a stop here would exit batch mode.
+	if (!restarting)
+		Host::OnVMDestroyed();
 
 	// clear out any potentially-incorrect settings from the last game
 	LoadSettings();
@@ -1809,9 +2063,27 @@ bool VMManager::RequestReset()
 	return true;
 }
 
+VMBootParameters VMManager::Internal::GetInputRecordingRestartParameters(const VMBootParameters& launch)
+{
+	VMBootParameters params = launch;
+	params.save_state.clear();
+	params.state_index.reset();
+	params.input_recording.clear();
+	params.create_input_recording = false;
+	params.input_recording_capture_directory.clear();
+	params.input_recording_capture_mode.reset();
+	params.input_recording_capture_markers.clear();
+	params.input_recording_video.clear();
+	params.input_recording_video_frames.reset();
+	return params;
+}
+
 void VMManager::Reset()
 {
 	pxAssert(HasValidVM());
+	ResetFrameAdvanceHotkeyState();
+	PINEServer::AgentControl::OnVMReset();
+	PINEServer::ReplayAnalysis::OnVMReset();
 
 	// A netplay match is never reset: the other PC's game would run on without this one. A replay restarting is.
 	if (Netplay::IsActive() && !s_restarting_replay)
@@ -1831,6 +2103,48 @@ void VMManager::Reset()
 	if (!Achievements::ConfirmSystemReset())
 		return;
 
+	if (g_InputRecording.needsPowerOnRestart())
+	{
+		const bool was_running = (GetState() == VMState::Resetting);
+		const VMBootParameters boot_params = Internal::GetInputRecordingRestartParameters(s_boot_parameters);
+		Error error;
+		bool boot_attempted = false;
+		const bool restarted = g_InputRecording.restartPowerOnRecording(
+			[]() {
+				ShutdownImpl(false, true);
+				// CPU providers and the VU worker live beyond VM shutdown.
+				vu1Thread.WaitVU();
+				vu1Thread.Reset();
+				// File-card RAM copies intentionally survive ordinary shutdowns and disc changes.
+				FileMcd_ClearVolatileCards();
+			},
+			[&]() {
+				boot_attempted = true;
+				if (Initialize(boot_params, &error) != VMBootResult::StartupSuccess)
+					return false;
+				// Launch-started recordings also reset once after Initialize, with the recording RTC active.
+				// Game-level frame parity still needs proper testing.
+				Reset();
+				return true;
+			});
+		if (!restarted)
+		{
+			if (!boot_attempted)
+				Host::OnVMDestroyed();
+			else
+				Host::ReportErrorAsync(TRANSLATE_STR("VMManager", "Startup Error"), error.GetDescription());
+			return;
+		}
+		// Keep the user's pause state, independently of the launch's Start Paused setting.
+		if (was_running)
+			SetState(VMState::Running);
+		else
+			Host::OnVMPaused();
+		Host::OnVMRestarted();
+		MTGS::PresentCurrentFrame();
+		return;
+	}
+
 	// Re-enforce hardcode mode constraints if we're now enabling it.
 	if (!GSDumpReplayer::IsReplayingDump() && Achievements::ResetHardcoreMode(false))
 		ApplySettings();
@@ -1838,6 +2152,7 @@ void VMManager::Reset()
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
 	MTGS::WaitGS();
+	CancelSaveStateGSDumps();
 
 	const bool elf_was_changed = (s_current_crc != 0);
 	ClearELFInfo();
@@ -1861,6 +2176,15 @@ void VMManager::Reset()
 	}
 
 	ResetFrameLimiter();
+	if (s_unlimited_frame_count > 0)
+	{
+		s_unlimited_frames_remaining = s_unlimited_frame_count;
+		SetLimiterMode(LimiterModeType::Unlimited);
+	}
+	else if (s_unlimited_on_reset)
+	{
+		SetLimiterMode(LimiterModeType::Unlimited);
+	}
 
 	if (s_restarting_replay)
 	{
@@ -1959,19 +2283,40 @@ bool SaveStateBase::vmFreeze()
 	return IsOkay();
 }
 
+// Run by the NA2.28 app, and in netplay, a state is one zip file, as PCSX2 keeps it: netplay's starting states ship to
+// players as such files, and the app handles states as files. Otherwise a state is a directory.
+static bool SavesZipStates()
+{
+	return Host::RunByNA228App() || Netplay::IsActive();
+}
+
+static bool SaveStateExists(const std::string& path)
+{
+	return !path.empty() && (FileSystem::FileExists(path.c_str()) || FileSystem::DirectoryExists(path.c_str()));
+}
+
+std::string VMManager::GetSaveStateBackupFileName(const std::string_view filename)
+{
+	return Path::Combine(Path::Combine(Path::GetDirectory(filename), "backups"),
+		fmt::format("{}.backup", Path::GetFileName(filename)));
+}
+
 std::string VMManager::GetSaveStateFileName(const char* game_serial, u32 game_crc, s32 slot, bool backup)
 {
 	std::string filename;
 	if (std::strlen(game_serial) > 0)
 	{
+		const std::string identity_serial = EmuFolders::GetContentIdentitySerial(game_serial, game_crc);
 		if (slot < 0)
-			filename = fmt::format("{} ({:08X}).resume.p2s", game_serial, game_crc);
-		else if (backup)
-			filename = fmt::format("{} ({:08X}).{:02d}.p2s.backup", game_serial, game_crc, slot);
+			filename = fmt::format("{} ({:08X}).resume", identity_serial, game_crc);
 		else
-			filename = fmt::format("{} ({:08X}).{:02d}.p2s", game_serial, game_crc, slot);
+			filename = fmt::format("{} ({:08X}).{:02d}", identity_serial, game_crc, slot);
+		if (SavesZipStates())
+			filename += ".p2s";
 
 		filename = Path::Combine(EmuFolders::Savestates, filename);
+		if (backup)
+			filename = GetSaveStateBackupFileName(filename);
 	}
 
 	return filename;
@@ -1990,10 +2335,14 @@ std::string VMManager::GetSaveStateFileName(const char* filename, s32 slot, bool
 	return ret;
 }
 
+s32 VMManager::GetSaveStateSlotCount()
+{
+	return Host::RunByNA228App() ? 10 : NUM_SAVE_STATE_SLOTS;
+}
+
 bool VMManager::HasSaveStateInSlot(const char* game_serial, u32 game_crc, s32 slot)
 {
-	std::string filename(GetSaveStateFileName(game_serial, game_crc, slot));
-	return (!filename.empty() && FileSystem::FileExists(filename.c_str()));
+	return SaveStateExists(GetSaveStateFileName(game_serial, game_crc, slot));
 }
 
 std::string VMManager::GetCurrentSaveStateFileName(s32 slot, bool backup)
@@ -2018,8 +2367,16 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 
 	Host::OnSaveStateLoading(filename);
 
-	if (!SaveState_UnzipFromDisk(filename, error))
+	if (FileSystem::DirectoryExists(filename))
+	{
+		if (!SaveState_LoadFromDirectory(filename, error))
+			return false;
+		CancelSaveStateGSDumps();
+	}
+	else if (!SaveState_UnzipFromDisk(filename, error))
+	{
 		return false;
+	}
 
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
@@ -2032,7 +2389,134 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 	return true;
 }
 
-void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state, std::function<void(const std::string&)> error_callback)
+void VMManager::UpdateSaveStateGSDumpPaths(const std::string& source, const std::string& destination, bool copy)
+{
+	std::erase_if(s_save_state_gs_dumps, [](const auto& request) { return request.expired(); });
+	for (const auto& request : s_save_state_gs_dumps)
+	{
+		const auto dump = request.lock();
+		if (!dump)
+			continue;
+
+		const auto it = std::find(dump->directories.begin(), dump->directories.end(), source);
+		if (it == dump->directories.end())
+			continue;
+
+		if (copy)
+			dump->directories.push_back(destination);
+		else if (destination.empty())
+			dump->directories.erase(it);
+		else
+			*it = destination;
+	}
+}
+
+// A savestate's screenshot sits beside its directory, so it moves and goes with it.
+static bool MoveSaveStateScreenshot(const std::string& from, const std::string& to)
+{
+	const std::string source = SaveState_GetScreenshotPath(from);
+	const std::string destination = SaveState_GetScreenshotPath(to);
+	if (FileSystem::FileExists(destination.c_str()) && !FileSystem::DeleteFilePath(destination.c_str()))
+		return false;
+	return !FileSystem::FileExists(source.c_str()) || FileSystem::RenamePath(source.c_str(), destination.c_str());
+}
+
+static bool DeleteSaveStateScreenshot(const std::string& directory)
+{
+	const std::string path = SaveState_GetScreenshotPath(directory);
+	return !FileSystem::FileExists(path.c_str()) || FileSystem::DeleteFilePath(path.c_str());
+}
+
+// Deletes a state of either kind: a zip file, or a directory with its screenshot beside it.
+static bool DeleteSaveState(const std::string& path)
+{
+	if (FileSystem::DirectoryExists(path.c_str()))
+		return FileSystem::RecursiveDeleteDirectory(path.c_str()) && DeleteSaveStateScreenshot(path);
+	return FileSystem::DeleteFilePath(path.c_str());
+}
+
+// A renamed folder keeps its old date, so a backup is stamped with the time it was made; startup cleanup ages
+// backups from that stamp.
+static void StampSaveStateBackup(const std::string& directory)
+{
+	const auto to_path = [](const std::string& path) {
+		return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+	};
+	const auto now = std::filesystem::file_time_type::clock::now();
+	std::error_code error;
+	std::filesystem::last_write_time(to_path(directory), now, error);
+	const std::string screenshot = SaveState_GetScreenshotPath(directory);
+	if (FileSystem::FileExists(screenshot.c_str()))
+		std::filesystem::last_write_time(to_path(screenshot), now, error);
+}
+
+static bool WriteSaveStateGSDump(const std::string& directory, const std::vector<u8>& data)
+{
+	const std::string filename = Path::Combine(directory, "GS.gs.zst");
+	const std::string temporary_filename = filename + ".tmp";
+	ScopedGuard cleanup([&temporary_filename]() { FileSystem::DeleteFilePath(temporary_filename.c_str()); });
+	FILE* fp = FileSystem::OpenCFile(temporary_filename.c_str(), "wb");
+	bool written = false;
+	if (fp)
+	{
+		written = (std::fwrite(data.data(), 1, data.size(), fp) == data.size());
+		written = (std::fclose(fp) == 0) && written;
+	}
+	if (!written || !FileSystem::RenamePath(temporary_filename.c_str(), filename.c_str()))
+	{
+		Console.Warning("Failed to save savestate GS dump to '%s'.", filename.c_str());
+		return false;
+	}
+	return true;
+}
+
+static void PublishSaveStateGSDump(VMManager::SaveStateGSDump& request)
+{
+	if (!request.saved || request.data.empty())
+		return;
+
+	bool any_failed = false;
+	for (const std::string& directory : request.directories)
+		any_failed = !WriteSaveStateGSDump(directory, request.data) || any_failed;
+	const bool any_attempted = !request.directories.empty();
+	request.directories.clear();
+	request.data.clear();
+
+	// A written dump needs no message of its own: it is written with the state.
+	if (!any_attempted || !any_failed || request.slot_for_message < 0 || !VMManager::HasValidVM())
+		return;
+
+	Host::AddIconOSDMessage(fmt::format("SaveStateGSDump{}", request.slot_for_message), ICON_FA_TRIANGLE_EXCLAMATION,
+		fmt::format(TRANSLATE_FS("VMManager", "Failed to save GS dump to slot {}."), request.slot_for_message),
+		Host::OSD_QUICK_DURATION);
+}
+
+static void QueueSaveStateGSDump(std::shared_ptr<VMManager::SaveStateGSDump> request)
+{
+	if (request->directories.empty() || !VMManager::HasValidVM() || !MTGS::IsOpen())
+		return;
+
+	MTGS::RunOnGSThread([request = std::move(request)]() {
+		GSWriteSavestateGSDump([request](std::vector<u8> data) {
+			// Directory operations and publication run on the CPU thread, so a late completion
+			// follows a backup rename and cannot recreate a deleted or replaced savestate.
+			Host::RunOnCPUThread([request, data = std::move(data)]() mutable {
+				// No frame completed since the game started or a state loaded, so there is no dump.
+				if (data.empty())
+				{
+					request->directories.clear();
+					return;
+				}
+
+				request->data = std::move(data);
+				PublishSaveStateGSDump(*request);
+			});
+		});
+	});
+}
+
+void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool save_on_thread, bool backup_old_state,
+	std::string screenshot_filename, std::function<void(const std::string&)> error_callback)
 {
 	// Saving reads the game without changing it, so a replay can be dumped to a state, and in development, as na app
 	// pcsx2 and the NA2.28 app's preview run PCSX2, a match can be saved to look at later. Loading stays off: a state
@@ -2051,7 +2535,7 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	}
 
 	Error error;
-	std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
+	std::unique_ptr<SaveStateEntryList> elist = SaveState_DownloadState(&error);
 	if (!elist)
 	{
 		error_callback(error.GetDescription());
@@ -2062,7 +2546,85 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	std::unique_ptr<SaveStateScreenshotData> screenshot;
 	if (!Netplay::IsMakingState())
 		screenshot = SaveState_SaveScreenshot();
+	WaitForSaveStateFlush();
 
+	if (SavesZipStates())
+	{
+		DoSaveZipState(filename, slot_for_message, save_on_thread, backup_old_state, std::move(elist), std::move(screenshot),
+			std::move(error_callback));
+		return;
+	}
+
+	if (FileSystem::DirectoryExists(filename))
+	{
+		if (backup_old_state)
+		{
+			const std::string backup_filename = GetSaveStateBackupFileName(filename);
+			const std::string backup_directory(Path::GetDirectory(backup_filename));
+			Console.WriteLn(fmt::format("Creating save state backup {}...", backup_filename));
+			bool backed_up = FileSystem::EnsureDirectoryExists(backup_directory.c_str(), false) &&
+			                 (!FileSystem::DirectoryExists(backup_filename.c_str()) ||
+								 FileSystem::RecursiveDeleteDirectory(backup_filename.c_str()));
+			if (backed_up)
+			{
+				UpdateSaveStateGSDumpPaths(backup_filename, {});
+				backed_up = FileSystem::RenamePath(filename, backup_filename.c_str()) &&
+				            MoveSaveStateScreenshot(filename, backup_filename);
+				if (backed_up)
+					StampSaveStateBackup(backup_filename);
+			}
+			if (!backed_up)
+			{
+				error_callback(fmt::format(
+					TRANSLATE_FS("VMManager", "Cannot back up old save state '{}'."),
+					Path::GetFileName(filename)));
+				return;
+			}
+			UpdateSaveStateGSDumpPaths(filename, backup_filename);
+		}
+		else if (!FileSystem::RecursiveDeleteDirectory(filename) || !DeleteSaveStateScreenshot(filename))
+		{
+			error_callback(fmt::format(
+				TRANSLATE_FS("VMManager", "Cannot replace old save state '{}'."),
+				Path::GetFileName(filename)));
+			return;
+		}
+	}
+	UpdateSaveStateGSDumpPaths(filename, {});
+
+	std::shared_ptr<SaveStateGSDump> gs_dump;
+	if (EmuConfig.SaveStateGSDump && HasValidVM())
+	{
+		gs_dump = std::make_shared<SaveStateGSDump>();
+		gs_dump->directories.emplace_back(filename);
+		gs_dump->slot_for_message = slot_for_message;
+		std::erase_if(s_save_state_gs_dumps, [](const auto& request) { return request.expired(); });
+		s_save_state_gs_dumps.push_back(gs_dump);
+		QueueSaveStateGSDump(gs_dump);
+	}
+
+	if (save_on_thread)
+	{
+		// lock order here is important; the thread could exit before we resume here.
+		std::unique_lock lock(s_save_state_threads_mutex);
+		s_save_state_threads.emplace_back(&VMManager::WriteSaveStateOnThread, std::move(elist), std::move(screenshot),
+			std::string(filename), std::move(screenshot_filename), slot_for_message, std::move(gs_dump), std::move(error_callback));
+	}
+	else
+	{
+		WriteSaveState(std::move(elist), std::move(screenshot), filename,
+			screenshot_filename.empty() ? nullptr : screenshot_filename.c_str(), slot_for_message, std::move(gs_dump), std::move(error_callback));
+	}
+
+	Host::OnSaveStateSaved(filename);
+	MemcardBusy::CheckSaveStateDependency();
+	return;
+}
+
+void VMManager::DoSaveZipState(const char* filename, s32 slot_for_message, bool zip_on_thread, bool backup_old_state,
+	std::unique_ptr<SaveStateEntryList> elist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+	std::function<void(const std::string&)> error_callback)
+{
 	// The state carries a GS dump of its last frames, ending on the saved one, to replay what the GS drew.
 	if (EmuConfig.SaveStateGSDump)
 	{
@@ -2075,15 +2637,18 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 
 	if (FileSystem::FileExists(filename) && backup_old_state)
 	{
-		const std::string backup_filename(fmt::format("{}.backup", filename));
+		const std::string backup_filename = GetSaveStateBackupFileName(filename);
 		Console.WriteLn(fmt::format("Creating save state backup {}...", backup_filename));
-		if (!FileSystem::RenamePath(filename, backup_filename.c_str()))
+		if (!FileSystem::EnsureDirectoryExists(std::string(Path::GetDirectory(backup_filename)).c_str(), false) ||
+			!FileSystem::RenamePath(filename, backup_filename.c_str()))
 		{
 			error_callback(fmt::format(
 				TRANSLATE_FS("VMManager", "Cannot back up old save state '{}'."),
 				Path::GetFileName(filename)));
 			return;
 		}
+		if (!Host::RunByNA228App())
+			StampSaveStateBackup(backup_filename);
 	}
 
 	if (zip_on_thread)
@@ -2095,16 +2660,14 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	}
 	else
 	{
-		ZipSaveState(
-			std::move(elist), std::move(screenshot), filename, slot_for_message, std::move(error_callback));
+		ZipSaveState(std::move(elist), std::move(screenshot), filename, slot_for_message, std::move(error_callback));
 	}
 
 	Host::OnSaveStateSaved(filename);
 	MemcardBusy::CheckSaveStateDependency();
-	return;
 }
 
-void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
+void VMManager::ZipSaveState(std::unique_ptr<SaveStateEntryList> elist,
 	std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
 	s32 slot_for_message, std::function<void(const std::string&)> error_callback)
 {
@@ -2127,12 +2690,63 @@ void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 	DevCon.WriteLn("Zipping save state to '%s' took %.2f ms", filename, timer.GetTimeMilliseconds());
 }
 
-void VMManager::ZipSaveStateOnThread(std::unique_ptr<ArchiveEntryList> elist,
+void VMManager::ZipSaveStateOnThread(std::unique_ptr<SaveStateEntryList> elist,
 	std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
 	s32 slot_for_message, std::function<void(const std::string&)> error_callback)
 {
-	ZipSaveState(
-		std::move(elist), std::move(screenshot), filename.c_str(), slot_for_message, std::move(error_callback));
+	ZipSaveState(std::move(elist), std::move(screenshot), filename.c_str(), slot_for_message, std::move(error_callback));
+
+	// remove ourselves from the thread list. if we're joining, we might not be in there.
+	const auto this_id = std::this_thread::get_id();
+	std::unique_lock lock(s_save_state_threads_mutex);
+	for (auto it = s_save_state_threads.begin(); it != s_save_state_threads.end(); ++it)
+	{
+		if (it->get_id() == this_id)
+		{
+			it->detach();
+			s_save_state_threads.erase(it);
+			break;
+		}
+	}
+}
+
+void VMManager::WriteSaveState(std::unique_ptr<SaveStateEntryList> elist,
+	std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
+	const char* screenshot_filename, s32 slot_for_message, std::shared_ptr<SaveStateGSDump> gs_dump,
+	std::function<void(const std::string&)> error_callback)
+{
+	Common::Timer timer;
+
+	Error error;
+	if (!SaveState_SaveToDirectory(std::move(elist), std::move(screenshot), filename, screenshot_filename, &error))
+	{
+		error_callback(error.GetDescription());
+		return;
+	}
+
+	if (slot_for_message >= 0 && VMManager::HasValidVM())
+	{
+		Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot_for_message), ICON_FA_FLOPPY_DISK,
+			fmt::format(TRANSLATE_FS("VMManager", "Saved state to slot {}."), slot_for_message),
+			Host::OSD_QUICK_DURATION);
+	}
+
+	DevCon.WriteLn("Writing save state to '%s' took %.2f ms", filename, timer.GetTimeMilliseconds());
+
+	if (gs_dump)
+		Host::RunOnCPUThread([request = std::move(gs_dump)]() {
+			request->saved = true;
+			PublishSaveStateGSDump(*request);
+		});
+}
+
+void VMManager::WriteSaveStateOnThread(std::unique_ptr<SaveStateEntryList> elist,
+	std::unique_ptr<SaveStateScreenshotData> screenshot, std::string filename,
+	std::string screenshot_filename, s32 slot_for_message, std::shared_ptr<SaveStateGSDump> gs_dump,
+	std::function<void(const std::string&)> error_callback)
+{
+	WriteSaveState(std::move(elist), std::move(screenshot), filename.c_str(),
+		screenshot_filename.empty() ? nullptr : screenshot_filename.c_str(), slot_for_message, std::move(gs_dump), std::move(error_callback));
 
 	// remove ourselves from the thread list. if we're joining, we might not be in there.
 	const auto this_id = std::this_thread::get_id();
@@ -2163,6 +2777,30 @@ void VMManager::WaitForSaveStateFlush()
 	}
 }
 
+bool VMManager::DeleteStateFromSlot(s32 slot, Error* error)
+{
+	WaitForSaveStateFlush();
+
+	const std::string filename = GetCurrentSaveStateFileName(slot);
+	if (!SaveStateExists(filename))
+	{
+		Error::SetString(error, TRANSLATE_STR("VMManager", "The save slot is empty."));
+		return false;
+	}
+
+	if (!DeleteSaveState(filename))
+	{
+		Error::SetString(error, TRANSLATE_STR("VMManager", "Failed to delete the save state directory."));
+		return false;
+	}
+
+	UpdateSaveStateGSDumpPaths(filename, {});
+
+	Host::AddIconOSDMessage("DeleteStateFromSlot", ICON_FA_TRASH,
+		fmt::format(TRANSLATE_FS("VMManager", "Deleted state from slot {}."), slot), Host::OSD_QUICK_DURATION);
+	return true;
+}
+
 u32 VMManager::DeleteSaveStates(const char* game_serial, u32 game_crc, bool also_backups /* = true */)
 {
 	WaitForSaveStateFlush();
@@ -2171,14 +2809,20 @@ u32 VMManager::DeleteSaveStates(const char* game_serial, u32 game_crc, bool also
 	for (s32 i = -1; i <= NUM_SAVE_STATE_SLOTS; i++)
 	{
 		std::string filename(GetSaveStateFileName(game_serial, game_crc, i));
-		if (FileSystem::FileExists(filename.c_str()) && FileSystem::DeleteFilePath(filename.c_str()))
+		if (SaveStateExists(filename) && DeleteSaveState(filename))
+		{
+			UpdateSaveStateGSDumpPaths(filename, {});
 			deleted++;
+		}
 
 		if (also_backups)
 		{
-			filename += ".backup";
-			if (FileSystem::FileExists(filename.c_str()) && FileSystem::DeleteFilePath(filename.c_str()))
+			filename = GetSaveStateBackupFileName(filename);
+			if (SaveStateExists(filename) && DeleteSaveState(filename))
+			{
+				UpdateSaveStateGSDumpPaths(filename, {});
 				deleted++;
+			}
 		}
 	}
 
@@ -2214,7 +2858,7 @@ bool VMManager::LoadState(const char* filename, Error* error)
 bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 {
 	const std::string filename = GetCurrentSaveStateFileName(slot, backup);
-	if (filename.empty() || !FileSystem::FileExists(filename.c_str()))
+	if (!SaveStateExists(filename))
 	{
 		Error::SetString(error, TRANSLATE_STR("VMManager", "The save slot is empty."));
 		return false;
@@ -2255,19 +2899,28 @@ bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 }
 
 void VMManager::SaveState(
-	const char* filename, bool zip_on_thread, bool backup_old_state, std::function<void(const std::string&)> error_callback)
+	const char* filename, bool save_on_thread, bool backup_old_state,
+	std::function<void(const std::string&)> error_callback, std::string screenshot_filename)
 {
 	if (MemcardBusy::IsBusy())
 	{
-		error_callback(TRANSLATE_STR("VMManager",
-			"The memory card is busy, so the state save operation has been cancelled to prevent data loss."));
+		std::string save_error = TRANSLATE_STR("VMManager",
+			"The memory card is busy, so the state save operation has been cancelled to prevent data loss.");
+		if (!screenshot_filename.empty())
+		{
+			Error screenshot_error;
+			if (!SaveState_SaveScreenshotToFile(screenshot_filename.c_str(), &screenshot_error))
+				save_error = fmt::format("{} {}", save_error, screenshot_error.GetDescription());
+		}
+		error_callback(save_error);
 		return;
 	}
 
-	DoSaveState(filename, -1, zip_on_thread, backup_old_state, std::move(error_callback));
+	DoSaveState(filename, -1, save_on_thread, backup_old_state,
+		std::move(screenshot_filename), std::move(error_callback));
 }
 
-void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void(const std::string&)> error_callback)
+void VMManager::SaveStateToSlot(s32 slot, bool save_on_thread, std::function<void(const std::string&)> error_callback)
 {
 	const std::string filename(GetCurrentSaveStateFileName(slot));
 	if (filename.empty())
@@ -2293,7 +2946,7 @@ void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void
 	};
 
 	return DoSaveState(
-		filename.c_str(), slot, zip_on_thread, EmuConfig.BackupSavestate, std::move(callback));
+		filename.c_str(), slot, save_on_thread, EmuConfig.BackupSavestate, {}, std::move(callback));
 }
 
 LimiterModeType VMManager::GetLimiterMode()
@@ -2339,7 +2992,7 @@ float VMManager::GetTargetSpeedForLimiterMode(LimiterModeType mode)
 	}
 }
 
-void VMManager::UpdateTargetSpeed()
+void VMManager::UpdateTargetSpeed(bool force)
 {
 	const float frame_rate = GetFrameRate();
 	float target_speed = GetTargetSpeedForLimiterMode(s_limiter_mode);
@@ -2381,7 +3034,7 @@ void VMManager::UpdateTargetSpeed()
 	DevCon.WriteLn(fmt::format("Frame rate: {}, target speed: {}, target frame rate: {}, ticks per frame: {}", frame_rate, target_speed,
 		target_frame_rate, s_limiter_ticks_per_frame));
 
-	if (s_target_speed != target_speed)
+	if (force || s_target_speed != target_speed)
 	{
 		s_target_speed = target_speed;
 
@@ -2472,6 +3125,45 @@ void VMManager::FrameAdvance(u32 num_frames /*= 1*/)
 
 	s_frame_advance_count = num_frames;
 	SetState(VMState::Running);
+}
+
+void VMManager::Internal::CancelFrameAdvanceHotkeyHold()
+{
+	if (s_frame_advance_hotkey_continuous && s_frame_advance_count > 0)
+		s_frame_advance_count = 1;
+
+	s_frame_advance_hotkey_held_count = 0;
+	s_frame_advance_hotkey_start_ticks = 0;
+	s_frame_advance_hotkey_continuous = false;
+}
+
+void VMManager::Internal::HandleFrameAdvanceHotkey(u32 num_frames, s32 pressed)
+{
+	if (pressed < 0)
+	{
+		CancelFrameAdvanceHotkeyHold();
+		return;
+	}
+	if (pressed == 0)
+	{
+		if (s_frame_advance_hotkey_held_count > 0 && --s_frame_advance_hotkey_held_count == 0)
+			CancelFrameAdvanceHotkeyHold();
+		return;
+	}
+
+	if (!HasValidVM())
+		return;
+
+	if (Achievements::IsHardcoreModeActive())
+	{
+		CancelFrameAdvanceHotkeyHold();
+		FrameAdvance(num_frames);
+		return;
+	}
+
+	if (s_frame_advance_hotkey_held_count++ == 0)
+		s_frame_advance_hotkey_start_ticks = Common::Timer::GetCurrentValue();
+	FrameAdvance(num_frames);
 }
 
 bool VMManager::ChangeDisc(CDVD_SourceType source, std::string path)
@@ -2579,9 +3271,11 @@ bool VMManager::IsGSDumpFileName(const std::string_view path)
 			StringUtil::EndsWithNoCase(path, ".gs.zst"));
 }
 
-bool VMManager::IsSaveStateFileName(const std::string_view path)
+bool VMManager::IsSaveStatePath(const std::string_view path)
 {
-	return StringUtil::EndsWithNoCase(path, ".p2s");
+	const std::string directory(path);
+	return FileSystem::DirectoryExists(directory.c_str()) &&
+	       FileSystem::FileExists(Path::Combine(directory, "PCSX2 Savestate Version.id").c_str());
 }
 
 bool VMManager::IsDiscFileName(const std::string_view path)
@@ -2916,12 +3610,34 @@ void VMManager::IdlePollUpdate()
 	PollDiscordPresence();
 
 	InputManager::PollSources();
+	PINEServer::AgentControl::ApplyOverridesAfterInputPoll();
+
+	if (s_frame_advance_hotkey_held_count > 0 && !s_frame_advance_hotkey_continuous &&
+		GetState() == VMState::Paused &&
+		Common::Timer::ConvertValueToMilliseconds(
+			Common::Timer::GetCurrentValue() - s_frame_advance_hotkey_start_ticks) >= FRAME_ADVANCE_HOLD_DELAY_MS)
+	{
+		if (Achievements::IsHardcoreModeActive())
+		{
+			Internal::CancelFrameAdvanceHotkeyHold();
+		}
+		else
+		{
+			s_frame_advance_hotkey_continuous = true;
+			FrameAdvance(1);
+		}
+	}
 }
 
 void VMManager::SetPaused(bool paused)
 {
 	if (!HasValidVM())
 		return;
+	if (s_frame_advance_hotkey_held_count > 0 || s_frame_advance_hotkey_continuous)
+	{
+		s_frame_advance_count = 0;
+		Internal::CancelFrameAdvanceHotkeyHold();
+	}
 
 	// A live netplay match never pauses, whatever asks: the other PC would wait, and end the match after 10 seconds.
 	if (paused && !Netplay::CanPause())
@@ -3073,6 +3789,7 @@ void VMManager::UpdateNA228Widescreen()
 					 cdvdLoadDiscElf(&elfo, isor, s_disc_elf, false, nullptr) && NA228Widescreen::Detect(elfo.GetData());
 	}
 
+	s_na228_widescreen.store(widescreen, std::memory_order_release);
 	const float old_aspect_ratio = EmuConfig.CurrentCustomAspectRatio;
 	Patch::SetRuntimeAspectRatio(widescreen ? std::optional<float>(16.0f / 9.0f) : std::nullopt);
 	if (EmuConfig.CurrentCustomAspectRatio != old_aspect_ratio)
@@ -3085,6 +3802,14 @@ void VMManager::Internal::VSyncOnCPUThread()
 
 	Patch::ApplyVsyncPatches();
 
+	// Count emulated frames at the CPU-thread VSync boundary; this needs proper runtime testing across consecutive VM launches.
+	if (s_unlimited_frames_remaining > 0)
+	{
+		s_unlimited_frames_remaining--;
+		if (s_unlimited_frames_remaining == 0 && s_limiter_mode == LimiterModeType::Unlimited)
+			SetLimiterMode(s_unlimited_frame_fallback_mode);
+	}
+
 	// Frame advance must be done *before* pumping messages, because otherwise
 	// we'll immediately reduce the counter we just set.
 	if (s_frame_advance_count > 0)
@@ -3092,8 +3817,16 @@ void VMManager::Internal::VSyncOnCPUThread()
 		s_frame_advance_count--;
 		if (s_frame_advance_count == 0)
 		{
-			// auto pause at the end of frame advance
-			SetState(VMState::Paused);
+			// A tap ends after its requested step; a hold keeps advancing one VSync at a time.
+			if (s_frame_advance_hotkey_continuous && s_frame_advance_hotkey_held_count > 0 &&
+				!Achievements::IsHardcoreModeActive())
+				s_frame_advance_count = 1;
+			else
+			{
+				s_frame_advance_hotkey_continuous = false;
+				// auto pause at the end of frame advance
+				SetState(VMState::Paused);
+			}
 		}
 	}
 
@@ -3107,8 +3840,9 @@ void VMManager::Internal::PollInputOnCPUThread()
 	Netplay::BeforeInputPoll();
 	Host::PumpMessagesOnCPUThread();
 	InputManager::PollSources();
+	PINEServer::AgentControl::ApplyOverridesAfterInputPoll();
 
-	if (EmuConfig.EnableRecordingTools)
+	if (EmuConfig.EnableRecordingTools || g_InputRecording.isActive())
 	{
 		// This code is called _before_ Counter's vsync end, and _after_ vsync start
 		if (g_InputRecording.isActive())
@@ -3124,6 +3858,10 @@ void VMManager::Internal::PollInputOnCPUThread()
 		// so we can either read from it, or overwrite it!
 		g_InputRecording.handleControllerDataUpdate();
 	}
+
+	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
+	PINEServer::AgentControl::OnInputFrameProcessed();
+	CaptureScript::Runtime::ApplyInput();
 
 	// Last, so a replaying input recording supplies the local player's input.
 	Netplay::OnVSync();
@@ -3409,7 +4147,8 @@ void VMManager::WarnAboutUnsafeSettings()
 
 	if (EmuConfig.Speedhacks.fastCDVD)
 		append(ICON_FA_COMPACT_DISC, TRANSLATE_SV("VMManager", "Fast CDVD is enabled, this may break games."));
-	if (EmuConfig.Speedhacks.EECycleRate != 0 || EmuConfig.Speedhacks.EECycleSkip != 0)
+	// Outside the app, research runs change the cycle rate on purpose, so only the app's runs warn of it.
+	if (Host::RunByNA228App() && (EmuConfig.Speedhacks.EECycleRate != 0 || EmuConfig.Speedhacks.EECycleSkip != 0))
 	{
 		append(ICON_FA_GAUGE_SIMPLE_HIGH,
 			TRANSLATE_SV("VMManager", "Cycle rate/skip is not at default, this may crash or make games run too slow."));
@@ -3571,8 +4310,6 @@ void VMManager::WarnAboutUnsafeSettings()
 	}
 	if (EmuConfig.GS.FramerateNTSC != Pcsx2Config::GSOptions::DEFAULT_FRAME_RATE_NTSC)
 		append(ICON_FA_TV, TRANSLATE_SV("VMManager", "Frame rate for NTSC is not default. This may break some games."));
-	if (EmuConfig.GS.FrameratePAL != Pcsx2Config::GSOptions::DEFAULT_FRAME_RATE_PAL)
-		append(ICON_FA_TV, TRANSLATE_SV("VMManager", "Frame rate for PAL is not default. This may break some games."));
 
 	if (!messages.empty())
 	{
@@ -3661,7 +4398,7 @@ void VMManager::UpdateInhibitScreensaver(bool inhibit)
 		Console.Warning("Failed to inhibit screen saver.");
 }
 
-void VMManager::SaveSessionTime(const std::string& prev_serial)
+void VMManager::SaveSessionTime(const std::string& prev_serial, const u32 prev_crc)
 {
 	// Don't save time when running dumps, just messes up your list.
 	if (GSDumpReplayer::IsReplayingDump())
@@ -3673,7 +4410,7 @@ void VMManager::SaveSessionTime(const std::string& prev_serial)
 		const std::time_t etime =
 			static_cast<std::time_t>(std::round(Common::Timer::ConvertValueToSeconds(std::exchange(s_session_accumulated_playtime, 0))));
 		const std::time_t wtime = std::time(nullptr);
-		GameList::AddPlayedTimeForSerial(prev_serial, wtime, etime);
+		GameList::AddPlayedTimeForSerial(prev_serial, prev_crc, wtime, etime);
 	}
 }
 
@@ -4026,7 +4763,7 @@ void VMManager::PollDiscordPresence()
 
 bool VMManager::WriteBytesToEESIORXFIFO(const std::span<const u8> data)
 {
-	if(ee_sio_rx_fifo.size() + data.size() > 1024)
+	if (ee_sio_rx_fifo.size() + data.size() > 1024)
 	{
 		Console.Warning("EE RX FIFO is full, not appending more bytes.");
 		return false;

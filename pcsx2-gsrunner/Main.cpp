@@ -242,7 +242,7 @@ std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 	return GSRunner::GetPlatformWindowInfo();
 }
 
-void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
+void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce)
 {
 }
 
@@ -322,6 +322,10 @@ void Host::OnVMStarting()
 }
 
 void Host::OnVMStarted()
+{
+}
+
+void Host::OnVMRestarted()
 {
 }
 
@@ -411,6 +415,11 @@ void Host::RequestExitBigPicture()
 void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool default_save_state)
 {
 	VMManager::SetState(VMState::Stopping);
+}
+
+bool Host::IsAgentReplayMode()
+{
+	return false;
 }
 
 void Host::OnAchievementsLoginSuccess(const char* username, u32 points, u32 sc_points, u32 unread_messages)

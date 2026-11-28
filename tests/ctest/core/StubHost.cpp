@@ -103,7 +103,7 @@ std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 	return std::nullopt;
 }
 
-void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
+void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce)
 {
 }
 
@@ -141,6 +141,10 @@ void Host::OnVMStarting()
 }
 
 void Host::OnVMStarted()
+{
+}
+
+void Host::OnVMRestarted()
 {
 }
 
@@ -222,6 +226,11 @@ void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool def
 {
 }
 
+bool Host::IsAgentReplayMode()
+{
+	return false;
+}
+
 void Host::PumpMessagesOnCPUThread()
 {
 }
@@ -299,6 +308,12 @@ std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::stri
 {
 	if (str == "Shift")
 		return 16;
+	if (str == "Backspace")
+		return 8;
+	if (str == "Return")
+		return 13;
+	if (str == "E")
+		return 69;
 	if (str == "Alt")
 		return 18;
 	if (str == "W")

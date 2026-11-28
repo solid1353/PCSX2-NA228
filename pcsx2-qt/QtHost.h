@@ -74,6 +74,7 @@ public:
 
 	void startBackgroundControllerPollTimer();
 	void stopBackgroundControllerPollTimer();
+	void startTimedLimiterTimer();
 	void updatePerformanceMetrics(bool force);
 
 public Q_SLOTS:
@@ -118,7 +119,7 @@ Q_SIGNALS:
 	void statusMessage(const QString& message);
 
 	std::optional<WindowInfo> onAcquireRenderWindowRequested(bool recreate_window, bool fullscreen, bool render_to_main, bool surfaceless);
-	void onResizeRenderWindowRequested(qint32 width, qint32 height, bool center_window, bool game_list = false);
+	void onResizeRenderWindowRequested(qint32 width, qint32 height, bool force_center, bool game_list = false);
 	void onReleaseRenderWindowRequested();
 	void onMouseModeRequested(bool relative_mode, bool hide_cursor);
 	void onMouseLockRequested(bool state);
@@ -154,7 +155,7 @@ Q_SIGNALS:
 	/// Called after a save state is successfully loaded. If the save state was invalid, was_successful will be false.
 	void onSaveStateLoaded(const QString& path, bool was_successful);
 
-	/// Called when a save state is being created/saved. The compression/write to disk is asynchronous, so this callback
+	/// Called when a save state is being created/saved. The write to disk is asynchronous, so this callback
 	/// just signifies that the save has started, not necessarily completed.
 	void onSaveStateSaved(const QString& path);
 
@@ -185,6 +186,8 @@ private:
 
 	void createBackgroundControllerPollTimer();
 	void destroyBackgroundControllerPollTimer();
+	void createTimedLimiterTimer();
+	void destroyTimedLimiterTimer();
 	void connectSignals();
 
 private Q_SLOTS:
@@ -199,6 +202,7 @@ private:
 	QSemaphore m_started_semaphore;
 	QEventLoop* m_event_loop = nullptr;
 	QTimer* m_background_controller_polling_timer = nullptr;
+	QTimer* m_timed_limiter_timer = nullptr;
 
 	std::atomic_bool m_shutdown_flag{false};
 	std::atomic_bool m_run_fullscreen_ui{false};
@@ -258,6 +262,12 @@ namespace QtHost
 
 	/// Returns true if advanced settings should be shown.
 	bool ShouldShowAdvancedSettings();
+
+	/// Returns true if the display window should track the presented game aspect and remain centered for this process.
+	bool ShouldCenterDisplayWindow();
+
+	/// Returns true if the main window draws over its left, right and bottom frames for this process (Windows).
+	bool ShouldHideSideFrames();
 
 	/// Executes a function on the UI thread.
 	void RunOnUIThread(const std::function<void()>& func, bool block = false);

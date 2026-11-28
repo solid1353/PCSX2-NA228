@@ -67,6 +67,10 @@ extern void* vtlb_GetPhyPtr(u32 paddr);
 extern u32  vtlb_V2P(u32 vaddr);
 extern void vtlb_DynV2P();
 
+// An EE load or store whose address is not a multiple of its size, which raises an address error on a PS2:
+// with Pause On Misaligned Access on, pauses the VM after the current block and logs the instruction's PC.
+extern void vtlb_MisalignedAccess(u32 pc, u32 addr, u32 size, u32 store);
+
 //virtual mappings
 extern void vtlb_VMap(u32 vaddr,u32 paddr,u32 sz);
 extern void vtlb_VMapBuffer(u32 vaddr,void* buffer,u32 sz);

@@ -34,4 +34,3 @@ private:
 	bool m_record_mode_enabled = false;
 	std::queue<std::function<void()>> m_controlQueue;
 };
-

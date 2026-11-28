@@ -5,6 +5,9 @@
 
 #include "common/WindowInfo.h"
 
+#include <QtCore/QPoint>
+#include <QtCore/QRect>
+#include <QtCore/QStringList>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QMainWindow>
 #include <QtWidgets/QMenu>
@@ -167,6 +170,7 @@ public Q_SLOTS:
 	bool requestShutdown(bool allow_confirm = true, bool allow_save_to_state = true, bool default_save_to_state = true);
 	void requestExit(bool allow_confirm = true);
 	void checkForSettingChanges();
+	void reloadHotkeyBindings();
 	std::optional<WindowInfo> getWindowInfo();
 
 private Q_SLOTS:
@@ -174,7 +178,7 @@ private Q_SLOTS:
 
 	std::optional<WindowInfo> acquireRenderWindow(bool recreate_window, bool fullscreen, bool render_to_main, bool surfaceless);
 	void recenterWindow();
-	void displayResizeRequested(qint32 width, qint32 height, bool center_window, bool game_list = false);
+	void displayResizeRequested(qint32 width, qint32 height, bool force_center, bool game_list = false);
 	void mouseModeRequested(bool relative_mode, bool hide_cursor);
 	void mouseLockRequested(bool state);
 	void releaseRenderWindow();
@@ -228,7 +232,6 @@ private Q_SLOTS:
 	void onBlockDumpActionToggled(bool checked);
 	void onShowAdvancedSettingsToggled(bool checked);
 	void onVideoCaptureToggled(bool checked);
-	void onSettingsTriggeredFromToolbar();
 
 	// Input Recording
 	void onInputRecNewActionTriggered();
@@ -252,6 +255,7 @@ private Q_SLOTS:
 	void onNetplayActiveChanged();
 
 protected:
+	bool eventFilter(QObject* watched, QEvent* event) override;
 	void showEvent(QShowEvent* event) override;
 	void closeEvent(QCloseEvent* event) override;
 	void changeEvent(QEvent* event) override;
@@ -269,11 +273,26 @@ private:
 	void centerMainWindow();
 	void setToolbarStyle(Qt::ToolButtonStyle style);
 	void updateToolbarLabels(int window_width);
+#ifdef _WIN32
+	void updateSideFrameMargins(bool remeasure);
+#endif
 	void setupAdditionalUi();
 	void setupNetplayMenu();
 	void startNetplayMatch(bool host);
 	void cancelNetplay();
 	void onNetplayTick();
+	void setupToolbarCustomization();
+	void populateToolbarActionsMenu();
+	void restoreToolbarActionOrder();
+	void saveToolbarActionOrder();
+	void setToolbarActionVisible(QAction* action, bool visible);
+	void moveToolbarAction(QAction* action, QAction* before_action);
+	QAction* getToolbarActionForWidget(QObject* widget) const;
+	QAction* getToolbarActionAt(const QPoint& position) const;
+	QRect getToolbarActionIconRect(QAction* action) const;
+	QAction* getToolbarDropBeforeAction(const QPoint& position, QAction* dragged_action) const;
+	void updateToolbarDropIndicator(const QPoint& position, QAction* dragged_action);
+	void rebuildToolbar();
 	void setupStatusBarWidgets();
 	void updateStatusBarTooltips();
 	void applyStatusBarVolumeChanges(std::optional<int> volume, bool toggle_mute, bool show_osd = false);
@@ -329,6 +348,9 @@ private:
 	void startGameListEntry(
 		const GameList::Entry& entry, std::optional<s32> save_slot = std::nullopt, std::optional<bool> fast_boot = std::nullopt, bool load_backup = false);
 	void setGameListEntryCoverImage(const GameList::Entry& entry);
+	void renameGameListEntryFile(const QString& path);
+	void copyGameListEntryFileName(const QString& path);
+	void deleteGameListEntryFile(const QString& path);
 	void clearGameListEntryPlayTime(const GameList::Entry& entry, const time_t entry_played_time);
 	void goToWikiPage(const GameList::Entry& entry);
 	void openMemoryCardFolder();
@@ -382,7 +404,12 @@ private:
 	QToolButton* m_status_connection_widget = nullptr;
 	QToolButton* m_status_resolution_widget = nullptr;
 
-	QMenu* m_settings_toolbar_menu = nullptr;
+	QMenu* m_toolbar_actions_menu = nullptr;
+	QList<QAction*> m_toolbar_actions;
+	QStringList m_hidden_toolbar_actions;
+	QAction* m_toolbar_drag_action = nullptr;
+	QPoint m_toolbar_drag_start_position;
+	QWidget* m_toolbar_drop_indicator = nullptr;
 
 	bool m_display_created = false;
 	bool m_status_volume_muted = false;
@@ -391,6 +418,9 @@ private:
 	bool m_was_paused_on_surface_loss = false;
 	bool m_was_disc_change_request = false;
 	bool m_is_closing = false;
+	bool m_side_frame_margins_set = false;
+	// -no-side-frames: the left, right and bottom non-client area removed, in physical pixels.
+	QMargins m_side_frame_margins;
 	bool m_is_temporarily_windowed = false;
 
 	// Run by the NA2.28 app: the labelled toolbar's width, and how much wider a window gets with icons only.

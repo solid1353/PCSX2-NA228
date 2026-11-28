@@ -68,7 +68,7 @@ static void PreLoadPrep()
 static void PostLoadPrep()
 {
 	resetCache();
-//	WriteCP0Status(cpuRegs.CP0.n.Status.val);
+	//	WriteCP0Status(cpuRegs.CP0.n.Status.val);
 	for (int i = 0; i < 48; i++)
 	{
 		if (std::memcmp(&s_tlb_backup[i], &tlb[i], sizeof(tlbs)) != 0)
@@ -78,7 +78,8 @@ static void PostLoadPrep()
 		}
 	}
 
-	if (EmuConfig.Gamefixes.GoemonTlbHack) GoemonPreloadTlb();
+	if (EmuConfig.Gamefixes.GoemonTlbHack)
+		GoemonPreloadTlb();
 	CBreakPoints::SetSkipFirst(BREAKPOINT_EE, 0);
 	CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, 0);
 
@@ -164,8 +165,7 @@ bool SaveStateBase::FreezeBios()
 			"    Current BIOS:   %s (crc=0x%08x)\n"
 			"    Savestate BIOS: %s (crc=0x%08x)\n",
 			BiosDescription.c_str(), BiosChecksum,
-			biosdesc, bioscheck
-		);
+			biosdesc, bioscheck);
 	}
 
 	return IsOkay();
@@ -185,12 +185,12 @@ bool SaveStateBase::FreezeInternals(Error* error)
 	if (!FreezeTag("cpuRegs"))
 		return false;
 
-	Freeze(cpuRegs);		// cpu regs + COP0
-	Freeze(psxRegs);		// iop regs
+	Freeze(cpuRegs); // cpu regs + COP0
+	Freeze(psxRegs); // iop regs
 	Freeze(fpuRegs);
-	Freeze(tlb);			// tlbs
-	Freeze(cachedTlbs);		// cached tlbs
-	Freeze(AllowParams1);	//OSDConfig written (Fast Boot)
+	Freeze(tlb); // tlbs
+	Freeze(cachedTlbs); // cached tlbs
+	Freeze(AllowParams1); //OSDConfig written (Fast Boot)
 	Freeze(AllowParams2);
 
 	// Third Block - Cycle Timers and Events
@@ -232,7 +232,7 @@ bool SaveStateBase::FreezeInternals(Error* error)
 	if (!FreezeTag("IOP-Subsystems"))
 		return false;
 
-	FreezeMem(iopMem->Sif, sizeof(iopMem->Sif));		// iop's sif memory (not really needed, but oh well)
+	FreezeMem(iopMem->Sif, sizeof(iopMem->Sif)); // iop's sif memory (not really needed, but oh well)
 
 	okay = okay && psxRcntFreeze();
 
@@ -302,7 +302,8 @@ memSavingState::memSavingState(VmStateBuffer& save_to)
 // Saving of state data
 void memSavingState::FreezeMem(void* data, int size)
 {
-	if (!size) return;
+	if (!size)
+		return;
 
 	const int new_size = m_idx + size;
 	if (static_cast<u32>(new_size) > m_memory.size())
@@ -321,7 +322,7 @@ memLoadingState::memLoadingState(const VmStateBuffer& load_from)
 }
 
 // Loading of state data from a memory buffer...
-void memLoadingState::FreezeMem( void* data, int size )
+void memLoadingState::FreezeMem(void* data, int size)
 {
 	if (static_cast<u32>(m_idx + size) > m_memory.size())
 		m_error = true;
@@ -338,9 +339,16 @@ void memLoadingState::FreezeMem( void* data, int size )
 }
 
 static const char* EntryFilename_StateVersion = "PCSX2 Savestate Version.id";
+// A zip state's screenshot, which it holds inside, where a directory state keeps it beside itself.
 static const char* EntryFilename_Screenshot = "Screenshot.png";
 static const char* EntryFilename_InternalStructures = "PCSX2 Internal Structures.dat";
 static constexpr u32 STATE_PCSX2_VERSION_SIZE = 32;
+
+struct SaveStateVersionIndicator
+{
+	u32 save_version;
+	char version[STATE_PCSX2_VERSION_SIZE];
+};
 
 struct SysState_Component
 {
@@ -350,36 +358,38 @@ struct SysState_Component
 
 static int SysState_MTGSFreeze(FreezeAction mode, freezeData* fP)
 {
-	MTGS::FreezeData sstate = { fP, 0 };
+	MTGS::FreezeData sstate = {fP, 0};
 	MTGS::Freeze(mode, sstate);
 	return sstate.retval;
 }
 
-static constexpr SysState_Component SPU2_{ "SPU2", SPU2freeze };
-static constexpr SysState_Component GS{ "GS", SysState_MTGSFreeze };
+static constexpr SysState_Component SPU2_{"SPU2", SPU2freeze};
+static constexpr SysState_Component GS{"GS", SysState_MTGSFreeze};
 
-static bool SysState_ComponentFreezeIn(zip_file_t* zf, SysState_Component comp)
+static bool SysState_ComponentFreezeIn(const std::optional<std::vector<u8>>& data, SysState_Component comp)
 {
-	if (!zf)
+	if (!data.has_value())
 		return true;
 
-	freezeData fP = { 0, nullptr };
+	freezeData fP = {0, nullptr};
 	if (comp.freeze(FreezeAction::Size, &fP) != 0)
 		fP.size = 0;
 
 	Console.WriteLn("  Loading %s", comp.name);
 
-	std::unique_ptr<u8[]> data;
+	std::unique_ptr<u8[]> buffer;
 	if (fP.size > 0)
 	{
-		data = std::make_unique<u8[]>(fP.size);
-		fP.data = data.get();
+		buffer = std::make_unique<u8[]>(fP.size);
+		fP.data = buffer.get();
 
-		if (zip_fread(zf, data.get(), fP.size) != static_cast<zip_int64_t>(fP.size))
+		if (data->size() != static_cast<size_t>(fP.size))
 		{
-			Console.Error(fmt::format("* {}: Failed to decompress save data", comp.name));
+			Console.Error(fmt::format("* {}: Save data has the wrong size", comp.name));
 			return false;
 		}
+
+		std::memcpy(fP.data, data->data(), data->size());
 	}
 
 	if (comp.freeze(FreezeAction::Load, &fP) != 0)
@@ -419,18 +429,11 @@ static bool SysState_ComponentFreezeOut(SaveStateBase& writer, SysState_Componen
 	return true;
 }
 
-static bool SysState_ComponentFreezeInNew(zip_file_t* zf, const char* name, bool(*do_state_func)(StateWrapper&))
+static bool SysState_ComponentFreezeInNew(
+	const std::optional<std::vector<u8>>& data, const char* name, bool (*do_state_func)(StateWrapper&))
 {
-	// TODO: We could decompress on the fly here for a little bit more speed.
-	std::vector<u8> data;
-	if (zf)
-	{
-		std::optional<std::vector<u8>> optdata(ReadBinaryFileInZip(zf));
-		if (optdata.has_value())
-			data = std::move(optdata.value());
-	}
-
-	StateWrapper::ReadOnlyMemoryStream stream(data.empty() ? nullptr : data.data(), data.size());
+	const std::span<const u8> bytes = data.has_value() ? std::span<const u8>(*data) : std::span<const u8>();
+	StateWrapper::ReadOnlyMemoryStream stream(bytes.data(), bytes.size());
 	StateWrapper sw(&stream, StateWrapper::Mode::Read, g_SaveVersion);
 
 	return do_state_func(sw);
@@ -467,7 +470,7 @@ public:
 	virtual ~BaseSavestateEntry() = default;
 
 	virtual const char* GetFilename() const = 0;
-	virtual bool FreezeIn(zip_file_t* zf) const = 0;
+	virtual bool FreezeIn(const std::optional<std::vector<u8>>& data) const = 0;
 	virtual bool FreezeOut(SaveStateBase& writer) const = 0;
 	virtual bool IsRequired() const = 0;
 };
@@ -479,7 +482,7 @@ protected:
 	virtual ~MemorySavestateEntry() = default;
 
 public:
-	virtual bool FreezeIn(zip_file_t* zf) const;
+	virtual bool FreezeIn(const std::optional<std::vector<u8>>& data) const;
 	virtual bool FreezeOut(SaveStateBase& writer) const;
 	virtual bool IsRequired() const { return true; }
 
@@ -488,14 +491,16 @@ protected:
 	virtual u32 GetDataSize() const = 0;
 };
 
-bool MemorySavestateEntry::FreezeIn(zip_file_t* zf) const
+bool MemorySavestateEntry::FreezeIn(const std::optional<std::vector<u8>>& data) const
 {
 	const u32 expectedSize = GetDataSize();
-	const s64 bytesRead = zip_fread(zf, GetDataPtr(), expectedSize);
-	if (bytesRead != static_cast<s64>(expectedSize))
+	const size_t bytes_read = data.has_value() ? std::min<size_t>(data->size(), expectedSize) : 0;
+	if (bytes_read > 0)
+		std::memcpy(GetDataPtr(), data->data(), bytes_read);
+	if (bytes_read != expectedSize)
 	{
 		Console.WriteLn(Color_Yellow, " '%s' is incomplete (expected 0x%x bytes, loading only 0x%x bytes)",
-			GetFilename(), expectedSize, static_cast<u32>(bytesRead));
+			GetFilename(), expectedSize, static_cast<u32>(bytes_read));
 	}
 
 	return true;
@@ -525,9 +530,9 @@ public:
 	u8* GetDataPtr() const override { return eeMem->Main; }
 	uint GetDataSize() const override { return Ps2MemSize::ExposedRam; }
 
-	virtual bool FreezeIn(zip_file_t* zf) const override
+	virtual bool FreezeIn(const std::optional<std::vector<u8>>& data) const override
 	{
-		return MemorySavestateEntry::FreezeIn(zf);
+		return MemorySavestateEntry::FreezeIn(data);
 	}
 };
 
@@ -617,7 +622,7 @@ public:
 	~SavestateEntry_SPU2() override = default;
 
 	const char* GetFilename() const override { return "SPU2.bin"; }
-	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeIn(zf, SPU2_); }
+	bool FreezeIn(const std::optional<std::vector<u8>>& data) const override { return SysState_ComponentFreezeIn(data, SPU2_); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOut(writer, SPU2_); }
 	bool IsRequired() const override { return true; }
 };
@@ -628,7 +633,7 @@ public:
 	~SavestateEntry_USB() override = default;
 
 	const char* GetFilename() const override { return "USB.bin"; }
-	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeInNew(zf, "USB", &USB::DoState); }
+	bool FreezeIn(const std::optional<std::vector<u8>>& data) const override { return SysState_ComponentFreezeInNew(data, "USB", &USB::DoState); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOutNew(writer, "USB", 16 * 1024, &USB::DoState); }
 	bool IsRequired() const override { return false; }
 };
@@ -639,7 +644,7 @@ public:
 	~SavestateEntry_PAD() override = default;
 
 	const char* GetFilename() const override { return "PAD.bin"; }
-	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeInNew(zf, "PAD", &Pad::Freeze); }
+	bool FreezeIn(const std::optional<std::vector<u8>>& data) const override { return SysState_ComponentFreezeInNew(data, "PAD", &Pad::Freeze); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOutNew(writer, "PAD", 16 * 1024, &Pad::Freeze); }
 	bool IsRequired() const override { return true; }
 };
@@ -650,7 +655,7 @@ public:
 	~SavestateEntry_GS() = default;
 
 	const char* GetFilename() const { return "GS.bin"; }
-	bool FreezeIn(zip_file_t* zf) const { return SysState_ComponentFreezeIn(zf, GS); }
+	bool FreezeIn(const std::optional<std::vector<u8>>& data) const { return SysState_ComponentFreezeIn(data, GS); }
 	bool FreezeOut(SaveStateBase& writer) const { return SysState_ComponentFreezeOut(writer, GS); }
 	bool IsRequired() const { return true; }
 };
@@ -660,17 +665,13 @@ class SaveStateEntry_Achievements final : public BaseSavestateEntry
 	~SaveStateEntry_Achievements() override = default;
 
 	const char* GetFilename() const override { return "Achievements.bin"; }
-	bool FreezeIn(zip_file_t* zf) const override
+	bool FreezeIn(const std::optional<std::vector<u8>>& data) const override
 	{
 		if (!Achievements::IsActive())
 			return true;
 
-		std::optional<std::vector<u8>> data;
-		if (zf)
-			data = ReadBinaryFileInZip(zf);
-
 		if (data.has_value())
-			Achievements::LoadState(data.value());
+			Achievements::LoadState(*data);
 		else
 			Achievements::LoadState(std::span<const u8>());
 
@@ -711,13 +712,13 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 	std::unique_ptr<BaseSavestateEntry>(new SaveStateEntry_Achievements),
 };
 
-std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
+std::unique_ptr<SaveStateEntryList> SaveState_DownloadState(Error* error)
 {
-	std::unique_ptr<ArchiveEntryList> destlist = std::make_unique<ArchiveEntryList>();
+	std::unique_ptr<SaveStateEntryList> destlist = std::make_unique<SaveStateEntryList>();
 	destlist->GetBuffer().resize(1024 * 1024 * 64);
 
 	memSavingState saveme(destlist->GetBuffer());
-	ArchiveEntry internals(EntryFilename_InternalStructures);
+	SaveStateEntry internals(EntryFilename_InternalStructures);
 	internals.SetDataIndex(saveme.GetCurrentPos());
 
 	if (!saveme.FreezeBios())
@@ -748,7 +749,7 @@ std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
 		}
 
 		destlist->Add(
-			ArchiveEntry(entry->GetFilename())
+			SaveStateEntry(entry->GetFilename())
 				.SetDataIndex(startpos)
 				.SetDataSize(saveme.GetCurrentPos() - startpos));
 	}
@@ -758,12 +759,9 @@ std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
 
 std::unique_ptr<SaveStateScreenshotData> SaveState_SaveScreenshot()
 {
-	static constexpr u32 SCREENSHOT_WIDTH = 640;
-	static constexpr u32 SCREENSHOT_HEIGHT = 480;
-
 	u32 width, height;
 	std::vector<u32> pixels;
-	if (!MTGS::SaveMemorySnapshot(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT, true, false, &width, &height, &pixels))
+	if (!MTGS::SaveMemorySnapshot(640, 480, true, false, &width, &height, &pixels))
 	{
 		// saving failed for some reason, device lost?
 		return nullptr;
@@ -776,6 +774,381 @@ std::unique_ptr<SaveStateScreenshotData> SaveState_SaveScreenshot()
 	return data;
 }
 
+static bool SaveState_EncodeScreenshot(SaveStateScreenshotData* data, std::vector<u8>* encoded_png)
+{
+	png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+	png_infop info_ptr = nullptr;
+	if (!png_ptr)
+		return false;
+
+	ScopedGuard cleanup([&png_ptr, &info_ptr]() {
+		if (png_ptr)
+			png_destroy_write_struct(&png_ptr, info_ptr ? &info_ptr : nullptr);
+	});
+
+	info_ptr = png_create_info_struct(png_ptr);
+	if (!info_ptr)
+		return false;
+
+	if (setjmp(png_jmpbuf(png_ptr)))
+		return false;
+
+	encoded_png->clear();
+	png_set_write_fn(png_ptr, encoded_png, [](png_structp png_ptr, png_bytep data_ptr, png_size_t size) {
+		auto* const output = static_cast<std::vector<u8>*>(png_get_io_ptr(png_ptr));
+		output->insert(output->end(), data_ptr, data_ptr + size); }, nullptr);
+	png_set_compression_level(png_ptr, 5);
+	png_set_IHDR(png_ptr, info_ptr, data->width, data->height, 8, PNG_COLOR_TYPE_RGBA,
+		PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+	png_write_info(png_ptr, info_ptr);
+
+	for (u32 y = 0; y < data->height; ++y)
+	{
+		// ensure the alpha channel is set to opaque
+		u32* row = &data->pixels[y * data->width];
+		for (u32 x = 0; x < data->width; x++)
+			row[x] |= 0xFF000000u;
+
+		png_write_row(png_ptr, reinterpret_cast<png_bytep>(row));
+	}
+
+	png_write_end(png_ptr, nullptr);
+
+	return true;
+}
+
+bool SaveState_SaveScreenshotToFile(const char* filename, Error* error)
+{
+	std::unique_ptr<SaveStateScreenshotData> screenshot = SaveState_SaveScreenshot();
+	if (!screenshot)
+	{
+		Error::SetString(error, TRANSLATE_STR("SaveState", "Failed to capture save state screenshot."));
+		return false;
+	}
+
+	std::vector<u8> encoded_screenshot;
+	if (!SaveState_EncodeScreenshot(screenshot.get(), &encoded_screenshot))
+	{
+		Error::SetString(error, TRANSLATE_STR("SaveState", "Failed to encode save state screenshot."));
+		return false;
+	}
+
+	if (!FileSystem::WriteBinaryFile(filename, encoded_screenshot.data(), encoded_screenshot.size()))
+	{
+		Error::SetStringFmt(error,
+			TRANSLATE_FS("SaveState", "Failed to save screenshot to '{}'."), filename);
+		return false;
+	}
+
+	return true;
+}
+
+struct SaveStateScreenshotReadContext
+{
+	std::span<const u8> data;
+	size_t position = 0;
+};
+
+static bool SaveState_DecodeScreenshot(
+	const std::vector<u8>& encoded_png, u32* out_width, u32* out_height, std::vector<u32>* out_pixels)
+{
+	png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+	if (!png_ptr)
+		return false;
+
+	png_infop info_ptr = png_create_info_struct(png_ptr);
+	if (!info_ptr)
+	{
+		png_destroy_read_struct(&png_ptr, nullptr, nullptr);
+		return false;
+	}
+
+	ScopedGuard cleanup([&png_ptr, &info_ptr]() {
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+	});
+
+	if (setjmp(png_jmpbuf(png_ptr)))
+		return false;
+
+	SaveStateScreenshotReadContext context{encoded_png};
+	png_set_read_fn(png_ptr, &context, [](png_structp png_ptr, png_bytep data_ptr, png_size_t size) {
+		auto* const context = static_cast<SaveStateScreenshotReadContext*>(png_get_io_ptr(png_ptr));
+		if (context->position > context->data.size() || size > (context->data.size() - context->position))
+			png_error(png_ptr, "Unexpected end of save state screenshot");
+		std::memcpy(data_ptr, context->data.data() + context->position, size);
+		context->position += size;
+	});
+
+	png_read_info(png_ptr, info_ptr);
+
+	png_uint_32 width = 0;
+	png_uint_32 height = 0;
+	int bitDepth = 0;
+	int colorType = -1;
+	if (png_get_IHDR(png_ptr, info_ptr, &width, &height, &bitDepth, &colorType, nullptr, nullptr, nullptr) != 1 ||
+		width == 0 || height == 0)
+	{
+		return false;
+	}
+
+	const png_uint_32 bytesPerRow = png_get_rowbytes(png_ptr, info_ptr);
+	std::vector<u8> rowData(bytesPerRow);
+
+	*out_width = width;
+	*out_height = height;
+	out_pixels->resize(width * height);
+
+	for (u32 y = 0; y < height; y++)
+	{
+		png_read_row(png_ptr, static_cast<png_bytep>(rowData.data()), nullptr);
+
+		const u8* row_ptr = rowData.data();
+		u32* out_ptr = &out_pixels->at(y * width);
+		if (colorType == PNG_COLOR_TYPE_RGB)
+		{
+			for (u32 x = 0; x < width; x++)
+			{
+				u32 pixel = static_cast<u32>(*(row_ptr)++);
+				pixel |= static_cast<u32>(*(row_ptr)++) << 8;
+				pixel |= static_cast<u32>(*(row_ptr)++) << 16;
+				pixel |= static_cast<u32>(*(row_ptr)++) << 24;
+				*(out_ptr++) = pixel | 0xFF000000u; // make opaque
+			}
+		}
+		else if (colorType == PNG_COLOR_TYPE_RGBA)
+		{
+			for (u32 x = 0; x < width; x++)
+			{
+				u32 pixel;
+				std::memcpy(&pixel, row_ptr, sizeof(u32));
+				row_ptr += sizeof(u32);
+				*(out_ptr++) = pixel | 0xFF000000u; // make opaque
+			}
+		}
+	}
+
+	return true;
+}
+
+static bool SaveState_WriteFile(
+	const std::string& directory, const char* filename, const void* data, size_t size, Error* error)
+{
+	const std::string path = Path::Combine(directory, filename);
+	if (!FileSystem::WriteBinaryFile(path.c_str(), data, size))
+	{
+		Error::SetStringFmt(error, TRANSLATE_FS("SaveState", "Failed to write save state component '{}'."), filename);
+		return false;
+	}
+	return true;
+}
+
+std::string SaveState_GetScreenshotPath(std::string_view directory)
+{
+	while (!directory.empty() && (directory.back() == '/' || directory.back() == '\\'))
+		directory.remove_suffix(1);
+	return fmt::format("{}.png", directory);
+}
+
+bool SaveState_SaveToDirectory(
+	std::unique_ptr<SaveStateEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+	const char* directory, const char* screenshot_filename, Error* error)
+{
+	if (!FileSystem::CreateDirectoryPath(directory, false, error))
+	{
+		if (!error->IsValid())
+			Error::SetStringFmt(error, TRANSLATE_FS("SaveState", "Failed to create save state directory '{}'."), directory);
+		return false;
+	}
+
+	SaveStateVersionIndicator version = {g_SaveVersion, {}};
+	StringUtil::Strlcpy(version.version, BuildVersion::GitTaggedCommit ? BuildVersion::GitTag : "Unknown", std::size(version.version));
+	if (!SaveState_WriteFile(directory, EntryFilename_StateVersion, &version, sizeof(version), error))
+		return false;
+
+	for (uint i = 0; i < srclist->GetLength(); ++i)
+	{
+		const SaveStateEntry& entry = (*srclist)[i];
+		if (entry.GetDataSize() && !SaveState_WriteFile(directory, entry.GetFilename().c_str(),
+									   srclist->GetPtr(entry.GetDataIndex()), entry.GetDataSize(), error))
+		{
+			return false;
+		}
+	}
+
+	std::vector<u8> encoded_screenshot;
+	if (screenshot && !SaveState_EncodeScreenshot(screenshot.get(), &encoded_screenshot))
+	{
+		Error::SetString(error, TRANSLATE_STR("SaveState", "Failed to encode save state screenshot."));
+		return false;
+	}
+
+	const std::string screenshot_path = SaveState_GetScreenshotPath(directory);
+	if (!encoded_screenshot.empty() &&
+		!FileSystem::WriteBinaryFile(screenshot_path.c_str(), encoded_screenshot.data(), encoded_screenshot.size()))
+	{
+		Error::SetStringFmt(error, TRANSLATE_FS("SaveState", "Failed to save screenshot to '{}'."), screenshot_path);
+		return false;
+	}
+
+	if (screenshot_filename && !encoded_screenshot.empty() &&
+		!FileSystem::WriteBinaryFile(screenshot_filename, encoded_screenshot.data(), encoded_screenshot.size()))
+	{
+		Error::SetStringFmt(error,
+			TRANSLATE_FS("SaveState", "Failed to save screenshot to '{}'."), screenshot_filename);
+		return false;
+	}
+
+	return true;
+}
+
+static bool SaveState_ReadDirectoryScreenshot(const std::string& directory, u32* out_width, u32* out_height, std::vector<u32>* out_pixels)
+{
+	const std::optional<std::vector<u8>> screenshot =
+		FileSystem::ReadBinaryFile(SaveState_GetScreenshotPath(directory).c_str());
+	if (!screenshot.has_value())
+		return false;
+
+	return SaveState_DecodeScreenshot(*screenshot, out_width, out_height, out_pixels);
+}
+
+static bool CheckVersion(const std::string& directory, Error* error)
+{
+	const std::optional<std::vector<u8>> data =
+		FileSystem::ReadBinaryFile(Path::Combine(directory, EntryFilename_StateVersion).c_str());
+	if (!data.has_value() || data->size() < sizeof(u32))
+	{
+		Error::SetString(error, "Save state directory does not contain version indicator.");
+		return false;
+	}
+	u32 savever;
+	std::memcpy(&savever, data->data(), sizeof(savever));
+
+	char version_string[STATE_PCSX2_VERSION_SIZE] = {};
+	if (data->size() >= sizeof(SaveStateVersionIndicator))
+	{
+		std::memcpy(version_string, data->data() + sizeof(u32), STATE_PCSX2_VERSION_SIZE);
+		version_string[STATE_PCSX2_VERSION_SIZE - 1] = 0;
+	}
+	else
+		StringUtil::Strlcpy(version_string, "Unknown", std::size(version_string));
+
+	// Major version mismatch.  Means we can't load this savestate at all.  Support for it
+	// was removed entirely.
+	// check for a "minor" version incompatibility; which happens if the savestate being loaded is a newer version
+	// than the emulator recognizes.  99% chance that trying to load it will just corrupt emulation or crash.
+	if (savever > g_SaveVersion || (savever >> 16) != (g_SaveVersion >> 16))
+	{
+		std::string current_emulator_version = BuildVersion::GitTag;
+		if (current_emulator_version.empty())
+		{
+			current_emulator_version = "Unknown";
+		}
+		Error::SetString(error, fmt::format(TRANSLATE_FS("SaveState", "This save state was created with PCSX2 version {0}. It is no longer compatible "
+																	  "with your current PCSX2 version {1}.\n\n"
+																	  "If you have any unsaved progress on this save state, you can download the compatible PCSX2 version {0} "
+																	  "from pcsx2.net, load the save state, and save your progress to the memory card."),
+									version_string, current_emulator_version));
+		return false;
+	}
+
+	return true;
+}
+
+static bool CheckFileExistsInState(const std::string& directory, const char* name, bool required)
+{
+	if (FileSystem::FileExists(Path::Combine(directory, name).c_str()))
+	{
+		DevCon.WriteLn(Color_Green, " ... found '%s'", name);
+		return true;
+	}
+
+	if (required)
+		Console.WriteLn(Color_Red, " ... not found '%s'!", name);
+	else
+		DevCon.WriteLn(Color_Red, " ... not found '%s'!", name);
+
+	return false;
+}
+
+static bool LoadInternalStructuresState(const std::string& directory, Error* error)
+{
+	std::optional<std::vector<u8>> buffer =
+		FileSystem::ReadBinaryFile(Path::Combine(directory, EntryFilename_InternalStructures).c_str());
+	if (!buffer.has_value() || buffer->size() > std::numeric_limits<int>::max())
+		return false;
+
+	memLoadingState state(*buffer);
+	if (!state.FreezeBios())
+		return false;
+
+	if (!state.FreezeInternals(error))
+		return false;
+
+	return true;
+}
+
+bool SaveState_LoadFromDirectory(const std::string& directory, Error* error)
+{
+	if (!FileSystem::DirectoryExists(directory.c_str()))
+	{
+		Error::SetString(error, "Save state directory does not exist.");
+		return false;
+	}
+
+	if (!CheckVersion(directory, error))
+		return false;
+
+	// check that all parts are included
+	const bool has_internal_structures = CheckFileExistsInState(directory, EntryFilename_InternalStructures, true);
+	bool entry_present[std::size(SavestateEntries)];
+
+	// Log any parts and pieces that are missing, and then generate an exception.
+	bool allPresent = has_internal_structures;
+	for (u32 i = 0; i < std::size(SavestateEntries); i++)
+	{
+		const bool required = SavestateEntries[i]->IsRequired();
+		entry_present[i] = CheckFileExistsInState(directory, SavestateEntries[i]->GetFilename(), required);
+		if (!entry_present[i] && required)
+		{
+			allPresent = false;
+			break;
+		}
+	}
+	if (!allPresent)
+	{
+		Error::SetString(error, "Some required components were not found or are incomplete.");
+		return false;
+	}
+
+	PreLoadPrep();
+
+	if (!LoadInternalStructuresState(directory, error))
+	{
+		if (!error->IsValid())
+			Error::SetString(error, "Save state corruption in internal structures.");
+
+		VMManager::Reset();
+		return false;
+	}
+
+	for (u32 i = 0; i < std::size(SavestateEntries); ++i)
+	{
+		std::optional<std::vector<u8>> data;
+		if (entry_present[i])
+			data = FileSystem::ReadBinaryFile(Path::Combine(directory, SavestateEntries[i]->GetFilename()).c_str());
+		if ((entry_present[i] && !data.has_value()) || !SavestateEntries[i]->FreezeIn(data))
+		{
+			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
+			VMManager::Reset();
+			return false;
+		}
+	}
+
+	PostLoadPrep();
+	return true;
+}
+
+// The NA2.28 app and netplay keep a state in one zip file, PCSX2's own format; elsewhere a state is a directory.
 static bool SaveState_CompressScreenshot(SaveStateScreenshotData* data, zip_t* zf)
 {
 	zip_error_t ze = {};
@@ -925,7 +1298,7 @@ static bool SaveState_ReadScreenshot(zip_t* zf, u32* out_width, u32* out_height,
 // --------------------------------------------------------------------------------------
 //  CompressThread_VmState
 // --------------------------------------------------------------------------------------
-static bool SaveState_AddToZip(zip_t* zf, ArchiveEntryList* srclist, SaveStateScreenshotData* screenshot)
+static bool SaveState_AddToZip(zip_t* zf, SaveStateEntryList* srclist, SaveStateScreenshotData* screenshot)
 {
 	u32 compression = ZIP_CM_DEFAULT;
 	u32 compression_level = 0;
@@ -1003,7 +1376,7 @@ static bool SaveState_AddToZip(zip_t* zf, ArchiveEntryList* srclist, SaveStateSc
 	const uint listlen = srclist->GetLength();
 	for (uint i = 0; i < listlen; ++i)
 	{
-		const ArchiveEntry& entry = (*srclist)[i];
+		const SaveStateEntry& entry = (*srclist)[i];
 		if (!entry.GetDataSize())
 			continue;
 
@@ -1045,20 +1418,20 @@ static bool SaveState_AddToZip(zip_t* zf, ArchiveEntryList* srclist, SaveStateSc
 	return true;
 }
 
-void SaveState_AddEntry(ArchiveEntryList& list, std::string filename, const std::vector<u8>& data)
+void SaveState_AddEntry(SaveStateEntryList& list, std::string filename, const std::vector<u8>& data)
 {
 	uptr end = 0;
 	for (uint i = 0; i < list.GetLength(); i++)
 		end = std::max<uptr>(end, list[i].GetDataIndex() + list[i].GetDataSize());
-	ArchiveEntryList::VmStateBuffer& buffer = list.GetBuffer();
+	SaveStateEntryList::VmStateBuffer& buffer = list.GetBuffer();
 	if (buffer.size() < end + data.size())
 		buffer.resize(end + data.size());
 	std::memcpy(buffer.data() + end, data.data(), data.size());
-	list.Add(ArchiveEntry(std::move(filename)).SetDataIndex(end).SetDataSize(data.size()));
+	list.Add(SaveStateEntry(std::move(filename)).SetDataIndex(end).SetDataSize(data.size()));
 }
 
 bool SaveState_ZipToDisk(
-	std::unique_ptr<ArchiveEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+	std::unique_ptr<SaveStateEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
 	const char* filename, Error* error)
 {
 	zip_error_t ze = {};
@@ -1096,7 +1469,7 @@ bool SaveState_ZipToDisk(
 	return true;
 }
 
-bool SaveState_ReadScreenshot(const std::string& filename, u32* out_width, u32* out_height, std::vector<u32>* out_pixels)
+static bool SaveState_ReadZipScreenshot(const std::string& filename, u32* out_width, u32* out_height, std::vector<u32>* out_pixels)
 {
 	zip_error_t ze = {};
 	auto zf = zip_open_managed(filename.c_str(), ZIP_RDONLY, &ze);
@@ -1246,12 +1619,13 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 	{
 		if (entryIndices[i] < 0)
 		{
-			SavestateEntries[i]->FreezeIn(nullptr);
+			SavestateEntries[i]->FreezeIn(std::nullopt);
 			continue;
 		}
 
 		auto zff = zip_fopen_index_managed(zf.get(), entryIndices[i], 0);
-		if (!zff || !SavestateEntries[i]->FreezeIn(zff.get()))
+		const std::optional<std::vector<u8>> data = zff ? ReadFileInZipToContainer<std::vector<u8>>(zff.get()) : std::nullopt;
+		if (!data.has_value() || !SavestateEntries[i]->FreezeIn(data))
 		{
 			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
 			VMManager::Reset();
@@ -1261,6 +1635,13 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 
 	PostLoadPrep();
 	return true;
+}
+
+bool SaveState_ReadScreenshot(const std::string& path, u32* out_width, u32* out_height, std::vector<u32>* out_pixels)
+{
+	if (FileSystem::DirectoryExists(path.c_str()))
+		return SaveState_ReadDirectoryScreenshot(path, out_width, out_height, out_pixels);
+	return SaveState_ReadZipScreenshot(path, out_width, out_height, out_pixels);
 }
 
 void SaveState_ReportLoadErrorOSD(const std::string& message, std::optional<s32> slot, bool backup)

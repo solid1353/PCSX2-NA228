@@ -48,19 +48,28 @@ struct SaveStateScreenshotData
 	std::vector<u32> pixels;
 };
 
-class ArchiveEntryList;
+class SaveStateEntryList;
 
 // Wrappers to generate a save state compatible across all frontends.
 // These functions assume that the caller has paused the core thread.
-extern std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error);
+extern std::unique_ptr<SaveStateEntryList> SaveState_DownloadState(Error* error);
 extern std::unique_ptr<SaveStateScreenshotData> SaveState_SaveScreenshot();
+extern bool SaveState_SaveScreenshotToFile(const char* filename, Error* error);
+extern bool SaveState_SaveToDirectory(
+	std::unique_ptr<SaveStateEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+	const char* directory, const char* screenshot_filename, Error* error);
+// A savestate is a directory of state files and its screenshot, "<directory>.png", beside it.
+extern std::string SaveState_GetScreenshotPath(std::string_view directory);
+// Reads a state's screenshot, from a directory state or a zip state.
+extern bool SaveState_ReadScreenshot(const std::string& path, u32* out_width, u32* out_height, std::vector<u32>* out_pixels);
 // Adds a file of the given bytes to a state about to be zipped.
-extern void SaveState_AddEntry(ArchiveEntryList& list, std::string filename, const std::vector<u8>& data);
+extern void SaveState_AddEntry(SaveStateEntryList& list, std::string filename, const std::vector<u8>& data);
+// A zip state, PCSX2's own format, which the NA2.28 app and netplay use.
 extern bool SaveState_ZipToDisk(
-	std::unique_ptr<ArchiveEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
+	std::unique_ptr<SaveStateEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
 	const char* filename, Error* error);
-extern bool SaveState_ReadScreenshot(const std::string& filename, u32* out_width, u32* out_height, std::vector<u32>* out_pixels);
 extern bool SaveState_UnzipFromDisk(const std::string& filename, Error* error);
+extern bool SaveState_LoadFromDirectory(const std::string& directory, Error* error);
 
 // --------------------------------------------------------------------------------------
 //  SaveStateBase class
@@ -76,9 +85,9 @@ public:
 protected:
 	VmStateBuffer& m_memory;
 
-	u32 m_version = 0;		// version of the savestate being loaded.
+	u32 m_version = 0; // version of the savestate being loaded.
 
-	int m_idx = 0;			// current read/write index of the allocation
+	int m_idx = 0; // current read/write index of the allocation
 
 	bool m_error = false; // error occurred while reading/writing
 
@@ -101,21 +110,21 @@ public:
 
 	// Loads or saves an arbitrary data type.  Usable on atomic types, structs, and arrays.
 	// For dynamically allocated pointers use FreezeMem instead.
-	template<typename T>
-	void Freeze( T& data )
+	template <typename T>
+	void Freeze(T& data)
 	{
-		FreezeMem( const_cast<void*>((void*)&data), sizeof( T ) );
+		FreezeMem(const_cast<void*>((void*)&data), sizeof(T));
 	}
 
 	// FreezeLegacy can be used to load structures short of their full size, which is
 	// useful for loading structures that have had new stuff added since a previous version.
-	template<typename T>
-	void FreezeLegacy( T& data, int sizeOfNewStuff )
+	template <typename T>
+	void FreezeLegacy(T& data, int sizeOfNewStuff)
 	{
-		FreezeMem( &data, sizeof( T ) - sizeOfNewStuff );
+		FreezeMem(&data, sizeof(T) - sizeOfNewStuff);
 	}
 
-	void PrepBlock( int size );
+	void PrepBlock(int size);
 
 	template <typename T>
 	void FreezeDeque(std::deque<T>& q)
@@ -169,7 +178,7 @@ public:
 		return &m_memory[m_idx];
 	}
 
-	void CommitBlock( int size )
+	void CommitBlock(int size)
 	{
 		m_idx += size;
 	}
@@ -178,16 +187,16 @@ public:
 	// Identifiers can be used to determine where in a savestate that data has become
 	// skewed (if the value does not match then the error occurs somewhere prior to that
 	// position).
-	bool FreezeTag( const char* src );
+	bool FreezeTag(const char* src);
 
 	// Returns true if this object is a StateLoading type object.
 	bool IsLoading() const { return !IsSaving(); }
 
 	// Loads or saves a memory block.
-	virtual void FreezeMem( void* data, int size )=0;
+	virtual void FreezeMem(void* data, int size) = 0;
 
 	// Returns true if this object is a StateSaving type object.
-	virtual bool IsSaving() const=0;
+	virtual bool IsSaving() const = 0;
 
 public:
 	// note: gsFreeze() needs to be public because of the GSState recorder.
@@ -227,32 +236,32 @@ protected:
 };
 
 // --------------------------------------------------------------------------------------
-//  ArchiveEntry
+//  SaveStateEntry
 // --------------------------------------------------------------------------------------
-class ArchiveEntry final
+class SaveStateEntry final
 {
 protected:
-	std::string	m_filename;
-	uptr		m_dataidx;
-	size_t		m_datasize;
+	std::string m_filename;
+	uptr m_dataidx;
+	size_t m_datasize;
 
 public:
-	ArchiveEntry(std::string filename)
+	SaveStateEntry(std::string filename)
 		: m_filename(std::move(filename))
 	{
 		m_dataidx = 0;
 		m_datasize = 0;
 	}
 
-	~ArchiveEntry() = default;
+	~SaveStateEntry() = default;
 
-	ArchiveEntry& SetDataIndex(uptr idx)
+	SaveStateEntry& SetDataIndex(uptr idx)
 	{
 		m_dataidx = idx;
 		return *this;
 	}
 
-	ArchiveEntry& SetDataSize(size_t size)
+	SaveStateEntry& SetDataSize(size_t size)
 	{
 		m_datasize = size;
 		return *this;
@@ -275,21 +284,21 @@ public:
 };
 
 // --------------------------------------------------------------------------------------
-//  ArchiveEntryList
+//  SaveStateEntryList
 // --------------------------------------------------------------------------------------
-class ArchiveEntryList final
+class SaveStateEntryList final
 {
 public:
 	using VmStateBuffer = std::vector<u8>;
-	DeclareNoncopyableObject(ArchiveEntryList);
+	DeclareNoncopyableObject(SaveStateEntryList);
 
 protected:
-	std::vector<ArchiveEntry> m_list;
+	std::vector<SaveStateEntry> m_list;
 	VmStateBuffer m_data;
 
 public:
-	ArchiveEntryList() = default;
-	~ArchiveEntryList() = default;
+	SaveStateEntryList() = default;
+	~SaveStateEntryList() = default;
 
 	const VmStateBuffer& GetBuffer() const
 	{
@@ -311,7 +320,7 @@ public:
 		return &m_data[idx];
 	}
 
-	ArchiveEntryList& Add(const ArchiveEntry& src)
+	SaveStateEntryList& Add(const SaveStateEntry& src)
 	{
 		m_list.push_back(src);
 		return *this;
@@ -322,12 +331,12 @@ public:
 		return m_list.size();
 	}
 
-	ArchiveEntry& operator[](uint idx)
+	SaveStateEntry& operator[](uint idx)
 	{
 		return m_list[idx];
 	}
 
-	const ArchiveEntry& operator[](uint idx) const
+	const SaveStateEntry& operator[](uint idx) const
 	{
 		return m_list[idx];
 	}

@@ -12,7 +12,8 @@
 //    - UI name: "Cheats", Controlled via Per-Game Settings -> Cheats -> Enable Cheat
 //  - At GameIndex.yaml inside a [patches] section
 //    - UI name: "Enable Compatibility Patches", controlled via Advanced section -> Enable compatability settings
-// Note: The file name has to be exactly "<Serial>_<CRC>.pnach" (For example "SLPS-25399_CD62245A.pnach")
+// Note: Files may be named "<Serial>.pnach" for all CRCs, "<Serial>_<CRC>.pnach" for one CRC,
+// or use the legacy "<CRC>.pnach" form. These files are discovered recursively.
 // Note #2: the old sytle of cheats are also supported but arent supported by the UI
 
 #include "Config.h"
@@ -133,11 +134,25 @@ namespace Patch
 		std::vector<DynamicPatchEntry> replacement;
 	};
 
+	enum class PatchActivationMode : u8
+	{
+		GameSettings,
+		ForcedEnabled,
+		ForcedDisabled,
+	};
+
+	struct ParsedPatchSection
+	{
+		std::string_view name;
+		PatchActivationMode activation_mode;
+	};
+
 	struct PatchInfo
 	{
 		std::string name;
 		std::string description;
 		std::string author;
+		PatchActivationMode activation_mode = PatchActivationMode::GameSettings;
 
 		// This is only populated if all the patch lines in a given group have
 		// the same place value.
@@ -147,15 +162,31 @@ namespace Patch
 		std::string_view GetNameParentPart() const;
 	};
 
+	/// Parses a PNACH section name, recognizing cheat-only activation markers.
+	extern ParsedPatchSection ParsePatchSectionName(std::string_view name, bool cheats);
+	extern bool IsPatchEnabled(PatchActivationMode activation_mode, bool enabled_in_settings);
+	extern bool IsPatchToggleable(PatchActivationMode activation_mode);
+
 	// Config sections/keys to use to enable patches.
 	extern const char* PATCHES_CONFIG_SECTION;
 	extern const char* CHEATS_CONFIG_SECTION;
 	extern const char* PATCH_ENABLE_CONFIG_KEY;
 	extern const char* PATCH_DISABLE_CONFIG_KEY;
 
+	/// Adds a process-local PNACH path. When any paths are present, they replace automatic PNACH discovery
+	/// and are loaded in insertion order. Returns false if the path is not a file.
+	extern bool AddPnachOverridePath(std::string path);
+	extern void ClearPnachOverridePaths();
+
+	/// Adds a process-local executable PNACH line to apply after file-based PNACHs.
+	/// Returns false if the line is not accepted by the existing PNACH parser.
+	extern bool AddPnachLine(std::string line);
+	extern void ClearPnachLines();
+	extern const std::vector<std::string>& GetPnachLines();
+
 	extern std::vector<PatchInfo> GetPatchInfo(const std::string_view serial, u32 crc, bool cheats, bool showAllCRCS, u32* num_unlabelled_patches);
 
-	/// Returns the path to a new cheat/patch pnach for the specified serial and CRC.
+	/// Returns the path to a new CRC-specific cheat/patch pnach for the specified serial and CRC.
 	extern std::string GetPnachFilename(const std::string_view serial, u32 crc, bool cheats);
 
 	/// Reloads cheats/patches. If verbose is set, the number of patches loaded will be shown in the OSD.

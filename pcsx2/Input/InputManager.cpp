@@ -976,6 +976,41 @@ std::vector<const HotkeyInfo*> InputManager::GetHotkeyList()
 	return ret;
 }
 
+const HotkeyInfo* InputManager::GetHotkeyInfo(std::string_view name)
+{
+	for (const HotkeyInfo* hotkey_list : s_hotkey_list)
+	{
+		for (const HotkeyInfo* hotkey = hotkey_list; hotkey->name; hotkey++)
+		{
+			if (name == hotkey->name)
+				return hotkey;
+		}
+	}
+	return nullptr;
+}
+
+std::vector<std::string> InputManager::GetHotkeyBindings(SettingsInterface& si, const HotkeyInfo& hotkey)
+{
+	std::vector<std::string> bindings = si.GetStringList(GetHotkeyConfigSection(hotkey).c_str(), hotkey.name);
+	std::erase(bindings, std::string());
+	return bindings;
+}
+
+std::string InputManager::GetHotkeyConfigSection(const HotkeyInfo& hotkey)
+{
+	// Run by the NA2.28 app, every hotkey stays in the one [Hotkeys] section its settings file has.
+	if (Host::RunByNA228App())
+		return "Hotkeys";
+	return fmt::format("Hotkeys/{}", hotkey.category);
+}
+
+bool InputManager::IsHotkeyConfigSection(std::string_view section)
+{
+	if (Host::RunByNA228App())
+		return section == "Hotkeys";
+	return section.starts_with("Hotkeys/");
+}
+
 void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 {
 	// Run by the NA2.28 app, only the hotkeys it offers, whatever a settings file binds another to, each doing nothing
@@ -998,11 +1033,16 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 
 	for (const HotkeyInfo* hotkey : GetHotkeyList())
 	{
-		const std::vector<std::string> bindings(si.GetStringList("Hotkeys", hotkey->name));
+		// Qt handles interface-only keyboard shortcuts in their widget context.
+		if (!hotkey->handler)
+			continue;
+
+		const std::vector<std::string> bindings(GetHotkeyBindings(si, *hotkey));
 		if (bindings.empty())
 			continue;
 
-		AddBindings(bindings, InputButtonEventHandler{hotkey->handler}, InputBindingInfo::Type::Button, si, "Hotkeys", hotkey->name, is_profile);
+		const std::string section = GetHotkeyConfigSection(*hotkey);
+		AddBindings(bindings, InputButtonEventHandler{hotkey->handler}, InputBindingInfo::Type::Button, si, section.c_str(), hotkey->name, is_profile);
 	}
 }
 
@@ -1783,12 +1823,12 @@ void InputManager::UpdatePointerRelativeDelta(u32 index, InputPointerAxis axis, 
 		ImGuiManager::UpdateMousePosition(s_host_pointer_positions[0][0], s_host_pointer_positions[0][1]);
 }
 
-void InputManager::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
+void InputManager::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce)
 {
 	if (VMManager::HasValidVM())
 		USB::InputDeviceConnected(identifier);
 
-	Host::OnInputDeviceConnected(identifier, device_name);
+	Host::OnInputDeviceConnected(identifier, device_name, announce);
 }
 
 void InputManager::OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier)

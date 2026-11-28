@@ -15,6 +15,7 @@
 #include "common/Console.h"
 #include "common/BitUtils.h"
 #include "common/DynamicLibrary.h"
+#include "common/FileSystem.h"
 #include "common/Path.h"
 #include "common/SmallString.h"
 #include "common/StringUtil.h"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 
 // We're using deprecated fields because we're targeting multiple ffmpeg versions.
@@ -32,6 +34,13 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #elif defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+#ifdef _WIN32
+// Before FFmpeg's D3D11 header, which includes d3d11.h inside its extern "C" block.
+#include "common/RedtapeWindows.h"
+#include <d3d11_4.h>
+#include <dxgi1_4.h>
 #endif
 
 extern "C" {
@@ -48,7 +57,16 @@ extern "C" {
 #include "libswscale/version.h"
 #include "libswresample/swresample.h"
 #include "libswresample/version.h"
+#ifdef _WIN32
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_d3d11va.h"
+#endif
 }
+
+#ifdef _WIN32
+#include "GS/Renderers/DX11/D3D.h"
+#include "GS/Renderers/DX12/GSDevice12.h"
+#endif
 
 // Compatibility with both ffmpeg 4.x and 5.x.
 #if (LIBAVFORMAT_VERSION_MAJOR < 59)
@@ -117,6 +135,9 @@ extern "C" {
 	X(av_hwframe_ctx_init) \
 	X(av_hwframe_transfer_data) \
 	X(av_hwframe_get_buffer) \
+	X(av_hwdevice_ctx_alloc) \
+	X(av_hwdevice_ctx_init) \
+	X(av_frame_unref) \
 	X(av_buffer_ref) \
 	X(av_buffer_unref) \
 	X(av_get_pix_fmt_name)
@@ -152,7 +173,41 @@ namespace GSCapture
 		std::unique_ptr<GSDownloadTexture> tex;
 		s64 pts;
 		State state;
+		// GPU frames: the ready fence value after which the frame's shared texture holds it.
+		u64 ready_value;
 	};
+
+#ifdef _WIN32
+	// Frames for an NVENC encoder under the D3D12 renderer stay on the GPU: the renderer copies each one into a
+	// texture it shares with this D3D11 device, which draws it into the encoder's own D3D11 frames. Shared fences
+	// order the two devices. Encoder frames are BGRA, the only 8-bit RGB layout FFmpeg's D3D11 frames take.
+	struct GpuFrames
+	{
+		template <typename T>
+		using ComPtr = wil::com_ptr_nothrow<T>;
+
+		ComPtr<ID3D11Device5> device;
+		ComPtr<ID3D11DeviceContext4> context;
+		ComPtr<ID3D11VertexShader> vertex_shader;
+		ComPtr<ID3D11PixelShader> pixel_shader;
+
+		// Shared with the renderer's current D3D12 device; rebuilt when that device changes.
+		GSDevice12* renderer = nullptr;
+		std::vector<ComPtr<ID3D11ShaderResourceView>> views;
+		ComPtr<ID3D11Fence> ready_fence;
+		ComPtr<ID3D11Fence> free_fence;
+		u64 free_value = 0;
+		std::array<u64, MAX_PENDING_FRAMES> slot_free_values = {};
+
+		// Render target views of the encoder frame textures, by texture and array slice.
+		std::vector<std::pair<std::pair<ID3D11Texture2D*, UINT>, ComPtr<ID3D11RenderTargetView>>> targets;
+	};
+	static std::unique_ptr<GpuFrames> s_gpu_frames;
+	static bool BeginGpuFrames(const AVCodec* vcodec);
+	static bool ShareGpuFrameTextures();
+	static void ReleaseGpuFrameTextures();
+	static bool SendGpuFrame(const PendingFrame& pf, u32 slot);
+#endif
 
 	static void LogAVError(int errnum, const char* format, ...);
 	static bool LoadFFmpeg(bool report_errors);
@@ -166,8 +221,9 @@ namespace GSCapture
 	static void StopEncoderThread(std::unique_lock<std::mutex>& lock);
 	static bool SendFrame(const PendingFrame& pf);
 	static bool ReceivePackets(AVCodecContext* codec_context, AVStream* stream, AVPacket* packet);
-	static bool ProcessAudioPackets(s64 video_pts);
-	static void InternalEndCapture(std::unique_lock<std::mutex>& lock);
+	static bool ProcessAudioPackets(std::optional<s64> video_pts);
+	static bool SendPartialReplayAudioFrame();
+	static bool InternalEndCapture(std::unique_lock<std::mutex>& lock);
 	static CodecList GetCodecListForContainer(const char* container, AVMediaType type);
 
 	static std::mutex s_lock;
@@ -175,6 +231,9 @@ namespace GSCapture
 	static std::string s_filename;
 	static std::atomic_bool s_capturing{false};
 	static std::atomic_bool s_encoding_error{false};
+	static bool s_force_audio_video = false;
+	static bool s_recording_replay = false;
+	static bool s_wrote_media = false;
 
 	static AVFormatContext* s_format_context = nullptr;
 
@@ -371,20 +430,26 @@ bool GSCapture::IsUsingHardwareVideoEncoding()
 	return (s_video_hw_context != nullptr);
 }
 
-bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename)
+bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename,
+	bool force_audio_video, bool recording_replay)
 {
-	const bool capture_video = GSConfig.EnableVideoCapture;
-	const bool capture_audio = GSConfig.EnableAudioCapture;
+	const bool capture_video = force_audio_video || GSConfig.EnableVideoCapture;
+	const bool capture_audio = force_audio_video || GSConfig.EnableAudioCapture;
+
+	if (filename.empty() || fps <= 0.0f ||
+		(capture_video && (recommendedResolution.x <= 0 || recommendedResolution.y <= 0)))
+	{
+		return false;
+	}
 
 	Console.WriteLn("Recommended resolution: %d x %d, DAR for muxing: %.4f", recommendedResolution.x, recommendedResolution.y, aspect);
-	if (filename.empty() || !LoadFFmpeg(true))
-		return false;
 
 	std::unique_lock<std::mutex> lock(s_lock);
 
-	pxAssert(fps != 0);
-
 	InternalEndCapture(lock);
+	s_recording_replay = recording_replay;
+	if (!LoadFFmpeg(!force_audio_video))
+		return false;
 
 	s_size = GSVector2i(Common::AlignUpPow2(recommendedResolution.x, 8), Common::AlignUpPow2(recommendedResolution.y, 8));
 	s_filename = std::move(filename);
@@ -404,7 +469,6 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		InternalEndCapture(lock);
 		return false;
 	}
-
 	// find the codec id
 	if (capture_video)
 	{
@@ -502,6 +566,12 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			}
 		}
 
+#ifdef _WIN32
+		// NVENC under the D3D12 renderer takes its frames on the GPU instead of through a readback.
+		if (BeginGpuFrames(vcodec))
+			hwconfig = nullptr;
+#endif
+
 		if (hwconfig)
 		{
 			const char* device = nullptr;
@@ -561,6 +631,38 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		bool has_pixel_format_override = wrap_av_dict_get(s_video_codec_arguments, "pixel_format", nullptr, 0);
 
 		res = wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+#ifdef _WIN32
+		if (res < 0 && s_gpu_frames)
+		{
+			// The encoder refused GPU frames: reopen it on a fresh context for the readback path.
+			LogAVError(res, "GSCapture: GPU frames unavailable, using readback; avcodec_open2() with GPU frames failed: ");
+			AVCodecContext* const failed = s_video_codec_context;
+			s_video_codec_context = wrap_avcodec_alloc_context3(vcodec);
+			if (s_video_codec_context)
+			{
+				s_video_codec_context->codec_type = AVMEDIA_TYPE_VIDEO;
+				s_video_codec_context->bit_rate = failed->bit_rate;
+				s_video_codec_context->width = failed->width;
+				s_video_codec_context->height = failed->height;
+				s_video_codec_context->sample_aspect_ratio = failed->sample_aspect_ratio;
+				s_video_codec_context->time_base = failed->time_base;
+				s_video_codec_context->flags = failed->flags;
+				s_video_codec_context->pix_fmt = sw_pix_fmt;
+			}
+			AVCodecContext* failed_context = failed;
+			wrap_avcodec_free_context(&failed_context);
+			wrap_av_buffer_unref(&s_video_hw_frames);
+			wrap_av_buffer_unref(&s_video_hw_context);
+			ReleaseGpuFrameTextures();
+			s_gpu_frames.reset();
+			if (s_video_codec_arguments)
+				wrap_av_dict_free(&s_video_codec_arguments);
+			if (GSConfig.EnableVideoCaptureParameters)
+				wrap_av_dict_parse_string(&s_video_codec_arguments, GSConfig.VideoCaptureParameters.c_str(), "=", ":", 0);
+			res = s_video_codec_context ? wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments) :
+			                              AVERROR(ENOMEM);
+		}
+#endif
 		if (res < 0)
 		{
 			LogAVError(res, "avcodec_open2() for video failed: ");
@@ -757,7 +859,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			s_audio_frame_size = AudioStream::CHUNK_SIZE;
 		else
 			s_audio_frame_size = s_audio_codec_context->frame_size;
-		if (s_audio_frame_size >= AUDIO_BUFFER_SIZE)
+		if (s_audio_frame_size == 0 || s_audio_frame_size >= AUDIO_BUFFER_SIZE)
 		{
 			LogAVError(AVERROR(EINVAL), "Audio frame size %u exceeds buffer size %u", s_audio_frame_size, AUDIO_BUFFER_SIZE);
 			InternalEndCapture(lock);
@@ -840,9 +942,10 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		fmt::format(TRANSLATE_FS("GSCapture", "Starting {} to '{}'."), GetCaptureTypeForMessage(capture_video, capture_audio), Path::GetFileName(s_filename)),
 		Host::OSD_INFO_DURATION);
 
-	if (capture_audio)
+	if (capture_audio && !recording_replay)
 		SPU2::SetAudioCaptureActive(true);
 
+	s_force_audio_video = force_audio_video;
 	s_capturing.store(true, std::memory_order_release);
 	StartEncoderThread();
 
@@ -874,6 +977,27 @@ bool GSCapture::DeliverVideoFrame(GSTexture* stex)
 	{
 		s_frame_encoded_cv.wait(lock, [&pf]() { return pf.state == PendingFrame::State::Unused; });
 	}
+
+#ifdef _WIN32
+	if (s_gpu_frames)
+	{
+		// The renderer copies the frame into this slot's shared texture on the GPU; the encoder thread draws it
+		// into an encoder frame once the copy's fence is reached.
+		const u32 slot = s_pending_frames_pos;
+		if (!ShareGpuFrameTextures())
+		{
+			s_encoding_error = true;
+			return false;
+		}
+		pf.ready_value = s_gpu_frames->renderer->CopyToCaptureSharedTexture(stex, slot, s_gpu_frames->slot_free_values[slot]);
+		pf.pts = s_next_video_pts++;
+		pf.state = PendingFrame::State::NeedsEncoding;
+		s_pending_frames_pos = (s_pending_frames_pos + 1) % MAX_PENDING_FRAMES;
+		s_frames_pending_encode++;
+		s_frame_ready_cv.notify_one();
+		return true;
+	}
+#endif
 
 	if (!pf.tex || pf.tex->GetWidth() != static_cast<u32>(stex->GetWidth()) || pf.tex->GetHeight() != static_cast<u32>(stex->GetHeight()))
 	{
@@ -949,11 +1073,16 @@ void GSCapture::EncoderThreadEntryPoint()
 		bool okay = !s_encoding_error;
 
 		// If the frame failed to map, this will be false, and we'll just skip it.
-		if (okay && s_video_stream && pf.tex->IsMapped())
-			okay = SendFrame(pf);
+#ifdef _WIN32
+		if (okay && s_video_stream && s_gpu_frames)
+			okay = SendGpuFrame(pf, s_frames_encode_consume_pos);
+		else
+#endif
+		if (okay && s_video_stream)
+			okay = pf.tex->IsMapped() ? SendFrame(pf) : !s_recording_replay;
 
 		// Encode as many audio frames while the video is ahead.
-		if (okay && s_audio_stream)
+		if (okay && s_audio_stream && !s_recording_replay)
 			okay = ProcessAudioPackets(pf.pts);
 
 		lock.lock();
@@ -994,6 +1123,308 @@ void GSCapture::StopEncoderThread(std::unique_lock<std::mutex>& lock)
 	}
 }
 
+#ifdef _WIN32
+
+static GSDevice12* GetD3D12Renderer()
+{
+	return (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::D3D12) ? static_cast<GSDevice12*>(g_gs_device.get()) :
+	                                                                          nullptr;
+}
+
+bool GSCapture::BeginGpuFrames(const AVCodec* vcodec)
+{
+	// Only NVENC is known to take BGRA frames in D3D11 textures; other encoders keep the readback path.
+	GSDevice12* const renderer = GetD3D12Renderer();
+	if (!renderer || !std::string_view(vcodec->name).ends_with("_nvenc"))
+		return false;
+	bool takes_d3d11_frames = false;
+	for (int i = 0; const AVCodecHWConfig* config = wrap_avcodec_get_hw_config(vcodec, i); i++)
+	{
+		takes_d3d11_frames |= (config->pix_fmt == AV_PIX_FMT_D3D11 &&
+							   (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX));
+	}
+	if (!takes_d3d11_frames)
+		return false;
+
+	const auto fail = [](const char* what, HRESULT hr) {
+		Console.Warning("GSCapture: GPU frames unavailable, %s failed (%08X); using readback.", what, static_cast<unsigned>(hr));
+		return false;
+	};
+
+	// A D3D11 device on the renderer's adapter, for the encoder's frames.
+	auto gpu = std::make_unique<GpuFrames>();
+	GpuFrames::ComPtr<IDXGIFactory4> factory;
+	HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.put()));
+	if (FAILED(hr))
+		return fail("CreateDXGIFactory1", hr);
+	GpuFrames::ComPtr<IDXGIAdapter> adapter;
+	hr = factory->EnumAdapterByLuid(renderer->GetDevice()->GetAdapterLuid(), IID_PPV_ARGS(adapter.put()));
+	if (FAILED(hr))
+		return fail("EnumAdapterByLuid", hr);
+	static constexpr D3D_FEATURE_LEVEL feature_levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+	GpuFrames::ComPtr<ID3D11Device> device;
+	GpuFrames::ComPtr<ID3D11DeviceContext> context;
+	hr = D3D11CreateDevice(adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+		D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, feature_levels,
+		static_cast<UINT>(std::size(feature_levels)), D3D11_SDK_VERSION, device.put(), nullptr, context.put());
+	if (FAILED(hr))
+		return fail("D3D11CreateDevice", hr);
+	gpu->device = device.try_query<ID3D11Device5>();
+	gpu->context = context.try_query<ID3D11DeviceContext4>();
+	if (!gpu->device || !gpu->context)
+		return fail("ID3D11Device5", E_NOINTERFACE);
+
+	// Draws a shared texture into an encoder frame; the BGRA render target swaps the channels.
+	static constexpr std::string_view copy_shader = R"(
+Texture2D<float4> source : register(t0);
+void vs_main(uint id : SV_VertexID, out float4 position : SV_Position)
+{
+	const float2 uv = float2((id << 1) & 2, id & 2);
+	position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+float4 ps_main(float4 position : SV_Position) : SV_Target
+{
+	return source.Load(int3(position.xy, 0));
+}
+)";
+	const auto vs = D3D::CompileShader(D3D::ShaderType::Vertex, D3D::ShaderModel::SM50, false, copy_shader, nullptr, "vs_main");
+	const auto ps = D3D::CompileShader(D3D::ShaderType::Pixel, D3D::ShaderModel::SM50, false, copy_shader, nullptr, "ps_main");
+	if (!vs || !ps)
+		return fail("CompileShader", E_FAIL);
+	hr = gpu->device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, gpu->vertex_shader.put());
+	if (SUCCEEDED(hr))
+		hr = gpu->device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, gpu->pixel_shader.put());
+	if (FAILED(hr))
+		return fail("CreateShader", hr);
+
+	// Share the textures now, so a device that cannot open them falls back to readback before the encoder opens.
+	s_gpu_frames = std::move(gpu);
+	const auto abandon = []() {
+		ReleaseGpuFrameTextures();
+		s_gpu_frames.reset();
+		return false;
+	};
+	if (!ShareGpuFrameTextures())
+	{
+		Console.Warning("GSCapture: GPU frames unavailable, shared textures could not be opened; using readback.");
+		return abandon();
+	}
+
+	// The encoder's frames: BGRA D3D11 textures on that device, allocated as the encoder needs them.
+	AVBufferRef* device_ref = wrap_av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+	if (!device_ref)
+	{
+		fail("av_hwdevice_ctx_alloc", E_OUTOFMEMORY);
+		return abandon();
+	}
+	AVD3D11VADeviceContext* const device_hw =
+		static_cast<AVD3D11VADeviceContext*>(reinterpret_cast<AVHWDeviceContext*>(device_ref->data)->hwctx);
+	device_hw->device = s_gpu_frames->device.get();
+	device_hw->device->AddRef();
+	int res = wrap_av_hwdevice_ctx_init(device_ref);
+	if (res < 0)
+	{
+		LogAVError(res, "GSCapture: GPU frames unavailable, using readback; av_hwdevice_ctx_init() failed: ");
+		wrap_av_buffer_unref(&device_ref);
+		return abandon();
+	}
+	AVBufferRef* frames_ref = wrap_av_hwframe_ctx_alloc(device_ref);
+	if (!frames_ref)
+	{
+		wrap_av_buffer_unref(&device_ref);
+		fail("av_hwframe_ctx_alloc", E_OUTOFMEMORY);
+		return abandon();
+	}
+	AVHWFramesContext* const frames = reinterpret_cast<AVHWFramesContext*>(frames_ref->data);
+	frames->format = AV_PIX_FMT_D3D11;
+	frames->sw_format = AV_PIX_FMT_BGRA;
+	frames->width = s_size.x;
+	frames->height = s_size.y;
+	frames->initial_pool_size = 0;
+	static_cast<AVD3D11VAFramesContext*>(frames->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
+	res = wrap_av_hwframe_ctx_init(frames_ref);
+	if (res < 0)
+	{
+		LogAVError(res, "GSCapture: GPU frames unavailable, using readback; av_hwframe_ctx_init() failed: ");
+		wrap_av_buffer_unref(&frames_ref);
+		wrap_av_buffer_unref(&device_ref);
+		return abandon();
+	}
+
+	s_video_hw_context = device_ref;
+	s_video_hw_frames = frames_ref;
+	s_video_codec_context->hw_frames_ctx = wrap_av_buffer_ref(s_video_hw_frames);
+	s_video_codec_context->pix_fmt = AV_PIX_FMT_D3D11;
+	Console.WriteLnFmt(Color_StrongGreen, "GSCapture: {} takes its frames on the GPU.", vcodec->name);
+	return true;
+}
+
+bool GSCapture::ShareGpuFrameTextures()
+{
+	GpuFrames& gpu = *s_gpu_frames;
+	GSDevice12* const renderer = GetD3D12Renderer();
+	if (gpu.renderer && gpu.renderer == renderer)
+		return true;
+
+	ReleaseGpuFrameTextures();
+	if (!renderer)
+	{
+		Console.Error("GSCapture: GPU frames need the Direct3D 12 renderer.");
+		return false;
+	}
+
+	std::vector<HANDLE> textures;
+	HANDLE ready_fence = nullptr, free_fence = nullptr;
+	if (!renderer->CreateCaptureSharedTextures(MAX_PENDING_FRAMES, s_size.x, s_size.y, &textures, &ready_fence, &free_fence))
+		return false;
+
+	// Each step that fails is logged with its result, so a failure names the call.
+	bool okay = true;
+	const auto check = [&okay](const char* what, HRESULT hr) {
+		if (okay && FAILED(hr))
+		{
+			Console.Error("GSCapture: %s for the shared capture textures failed: %08X", what, static_cast<unsigned>(hr));
+			okay = false;
+		}
+	};
+	for (HANDLE handle : textures)
+	{
+		GpuFrames::ComPtr<ID3D11Texture2D> texture;
+		GpuFrames::ComPtr<ID3D11ShaderResourceView> view;
+		if (okay)
+			check("OpenSharedResource1", gpu.device->OpenSharedResource1(handle, IID_PPV_ARGS(texture.put())));
+		if (okay)
+			check("CreateShaderResourceView", gpu.device->CreateShaderResourceView(texture.get(), nullptr, view.put()));
+		gpu.views.push_back(std::move(view));
+		CloseHandle(handle);
+	}
+	if (okay)
+		check("OpenSharedFence (ready)", gpu.device->OpenSharedFence(ready_fence, IID_PPV_ARGS(gpu.ready_fence.put())));
+	if (okay)
+		check("OpenSharedFence (free)", gpu.device->OpenSharedFence(free_fence, IID_PPV_ARGS(gpu.free_fence.put())));
+	CloseHandle(ready_fence);
+	CloseHandle(free_fence);
+	gpu.renderer = renderer;
+	if (!okay)
+	{
+		ReleaseGpuFrameTextures();
+		return false;
+	}
+	return true;
+}
+
+void GSCapture::ReleaseGpuFrameTextures()
+{
+	GpuFrames& gpu = *s_gpu_frames;
+
+	// Let the encoder's device finish reading the shared textures first.
+	if (gpu.free_fence && gpu.free_value != 0 && gpu.free_fence->GetCompletedValue() < gpu.free_value)
+	{
+		const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (event && SUCCEEDED(gpu.free_fence->SetEventOnCompletion(gpu.free_value, event)))
+			WaitForSingleObject(event, 5000);
+		if (event)
+			CloseHandle(event);
+	}
+
+	gpu.views.clear();
+	gpu.ready_fence.reset();
+	gpu.free_fence.reset();
+	gpu.free_value = 0;
+	gpu.slot_free_values = {};
+	if (gpu.renderer && gpu.renderer == GetD3D12Renderer())
+		gpu.renderer->DestroyCaptureSharedTextures();
+	gpu.renderer = nullptr;
+}
+
+bool GSCapture::SendGpuFrame(const PendingFrame& pf, u32 slot)
+{
+	GpuFrames& gpu = *s_gpu_frames;
+	AVFrame* const frame = s_hw_video_frame;
+	wrap_av_frame_unref(frame);
+	int res = wrap_av_hwframe_get_buffer(s_video_hw_frames, frame, 0);
+	if (res < 0)
+	{
+		LogAVError(res, "av_hwframe_get_buffer() for a GPU frame failed: ");
+		return false;
+	}
+
+	ID3D11Texture2D* const texture = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
+	const UINT index = static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1]));
+	ID3D11RenderTargetView* target = nullptr;
+	for (const auto& [key, view] : gpu.targets)
+	{
+		if (key.first == texture && key.second == index)
+			target = view.get();
+	}
+	if (!target)
+	{
+		D3D11_TEXTURE2D_DESC desc;
+		texture->GetDesc(&desc);
+		D3D11_RENDER_TARGET_VIEW_DESC view_desc = {};
+		view_desc.Format = desc.Format;
+		if (desc.ArraySize > 1)
+		{
+			view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+			view_desc.Texture2DArray.FirstArraySlice = index;
+			view_desc.Texture2DArray.ArraySize = 1;
+		}
+		else
+		{
+			view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		}
+		GpuFrames::ComPtr<ID3D11RenderTargetView> view;
+		const HRESULT hr = gpu.device->CreateRenderTargetView(texture, &view_desc, view.put());
+		if (FAILED(hr))
+		{
+			Console.Error("GSCapture: CreateRenderTargetView for a GPU frame failed: %08X", static_cast<unsigned>(hr));
+			return false;
+		}
+		target = view.get();
+		gpu.targets.emplace_back(std::make_pair(texture, index), std::move(view));
+	}
+
+	// Wait for the renderer's copy, draw the frame into the encoder's texture, and release the shared texture.
+	AVD3D11VADeviceContext* const device_hw = static_cast<AVD3D11VADeviceContext*>(
+		reinterpret_cast<AVHWDeviceContext*>(s_video_hw_context->data)->hwctx);
+	device_hw->lock(device_hw->lock_ctx);
+	ID3D11DeviceContext4* const context = gpu.context.get();
+	context->Wait(gpu.ready_fence.get(), pf.ready_value);
+	const D3D11_VIEWPORT viewport = {0.0f, 0.0f, static_cast<float>(s_size.x), static_cast<float>(s_size.y), 0.0f, 1.0f};
+	context->OMSetRenderTargets(1, &target, nullptr);
+	context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+	context->OMSetDepthStencilState(nullptr, 0);
+	context->RSSetState(nullptr);
+	context->RSSetViewports(1, &viewport);
+	context->IASetInputLayout(nullptr);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	context->VSSetShader(gpu.vertex_shader.get(), nullptr, 0);
+	context->PSSetShader(gpu.pixel_shader.get(), nullptr, 0);
+	ID3D11ShaderResourceView* const source = gpu.views[slot].get();
+	context->PSSetShaderResources(0, 1, &source);
+	context->Draw(3, 0);
+	ID3D11ShaderResourceView* const no_source = nullptr;
+	context->PSSetShaderResources(0, 1, &no_source);
+	context->OMSetRenderTargets(0, nullptr, nullptr);
+	context->Signal(gpu.free_fence.get(), ++gpu.free_value);
+	gpu.slot_free_values[slot] = gpu.free_value;
+	context->Flush();
+	device_hw->unlock(device_hw->lock_ctx);
+
+	frame->pts = pf.pts;
+	res = wrap_avcodec_send_frame(s_video_codec_context, frame);
+	wrap_av_frame_unref(frame);
+	if (res < 0)
+	{
+		LogAVError(res, "avcodec_send_frame() failed: ");
+		return false;
+	}
+
+	return ReceivePackets(s_video_codec_context, s_video_stream, s_video_packet);
+}
+
+#endif
+
 bool GSCapture::SendFrame(const PendingFrame& pf)
 {
 	const AVPixelFormat source_format = AV_PIX_FMT_RGBA;
@@ -1003,7 +1434,12 @@ bool GSCapture::SendFrame(const PendingFrame& pf)
 	const int source_pitch = static_cast<int>(pf.tex->GetMapPitch());
 
 	// In case a previous frame is still using the frame.
-	wrap_av_frame_make_writable(s_converted_video_frame);
+	const int writable_result = wrap_av_frame_make_writable(s_converted_video_frame);
+	if (writable_result < 0)
+	{
+		LogAVError(writable_result, "av_frame_make_writable() for video failed: ");
+		return false;
+	}
 
 	s_sws_context = wrap_sws_getCachedContext(s_sws_context, source_width, source_height, source_format, s_converted_video_frame->width,
 		s_converted_video_frame->height, static_cast<AVPixelFormat>(s_converted_video_frame->format), SWS_BICUBIC, nullptr, nullptr, nullptr);
@@ -1013,8 +1449,12 @@ bool GSCapture::SendFrame(const PendingFrame& pf)
 		return false;
 	}
 
-	wrap_sws_scale(s_sws_context, reinterpret_cast<const u8**>(&source_ptr), &source_pitch, 0, source_height, s_converted_video_frame->data,
-		s_converted_video_frame->linesize);
+	if (wrap_sws_scale(s_sws_context, reinterpret_cast<const u8**>(&source_ptr), &source_pitch, 0, source_height,
+			s_converted_video_frame->data, s_converted_video_frame->linesize) != s_converted_video_frame->height)
+	{
+		Console.Error("GSCapture: Failed to convert the complete video frame.");
+		return false;
+	}
 
 	AVFrame* frame_to_send = s_converted_video_frame;
 	if (IsUsingHardwareVideoEncoding())
@@ -1048,10 +1488,7 @@ void GSCapture::ProcessAllInFlightFrames(std::unique_lock<std::mutex>& lock)
 	while (s_frames_pending_map > 0)
 		ProcessFramePendingMap(lock);
 
-	while (s_frames_pending_encode > 0)
-	{
-		s_frame_encoded_cv.wait(lock, []() { return (s_frames_pending_encode == 0 || s_encoding_error); });
-	}
+	s_frame_encoded_cv.wait(lock, []() { return s_frames_pending_encode == 0; });
 }
 
 bool GSCapture::ReceivePackets(AVCodecContext* codec_context, AVStream* stream, AVPacket* packet)
@@ -1081,6 +1518,9 @@ bool GSCapture::ReceivePackets(AVCodecContext* codec_context, AVStream* stream, 
 			LogAVError(res, "av_interleaved_write_frame() failed: ");
 			return false;
 		}
+
+		if (!s_video_stream || stream == s_video_stream)
+			s_wrote_media = true;
 
 		wrap_av_packet_unref(packet);
 	}
@@ -1132,13 +1572,81 @@ void GSCapture::DeliverAudioPacket(const float* frames)
 	}
 }
 
-bool GSCapture::ProcessAudioPackets(s64 video_pts)
+bool GSCapture::DeliverReplayAudio(const std::vector<float>& samples)
 {
-	u32 pending_frames = s_audio_buffer_size.load(std::memory_order_acquire);
-	while (pending_frames > 0 && (!s_video_codec_context || wrap_av_compare_ts(video_pts, s_video_codec_context->time_base,
-																s_next_audio_pts, s_audio_codec_context->time_base) > 0))
+	std::unique_lock lock(s_lock);
+	if (!s_capturing.load(std::memory_order_acquire) || !s_recording_replay || s_encoding_error)
+		return false;
+
+	// Replay supplies the exact SPU2 samples of one emulated frame on the GS queue.
+	// Drain the encoder before accessing its frame and muxer.
+	ProcessAllInFlightFrames(lock);
+	if (s_encoding_error || !s_audio_stream)
+		return !s_encoding_error;
+
+	// Stage the samples like SPU2 capture does, then encode every complete codec frame now; a partial frame
+	// waits for the next emulated frame, and the last one is sent when the capture ends.
+	const u32 count = static_cast<u32>(samples.size() / AUDIO_CHANNELS);
+	if (count > AUDIO_BUFFER_SIZE - s_audio_buffer_size.load(std::memory_order_acquire))
 	{
-		pxAssert(pending_frames >= AudioStream::CHUNK_SIZE);
+		Console.Error("GSCapture: replay audio of %u samples exceeds the capture buffer.", count);
+		s_encoding_error = true;
+		return false;
+	}
+	for (u32 pos = 0; pos < count;)
+	{
+		const u32 batch = std::min(count - pos, AUDIO_BUFFER_SIZE - s_audio_buffer_write_pos);
+		std::memcpy(s_audio_buffer.get() + (s_audio_buffer_write_pos * AUDIO_CHANNELS), samples.data() + (pos * AUDIO_CHANNELS),
+			sizeof(float) * AUDIO_CHANNELS * batch);
+		s_audio_buffer_write_pos = (s_audio_buffer_write_pos + batch) % AUDIO_BUFFER_SIZE;
+		s_audio_buffer_size.fetch_add(batch, std::memory_order_release);
+		pos += batch;
+	}
+	if (!ProcessAudioPackets(std::nullopt))
+	{
+		s_encoding_error = true;
+		return false;
+	}
+	return true;
+}
+
+s64 GSCapture::GetVideoFrameCount()
+{
+	return s_next_video_pts;
+}
+
+bool GSCapture::SendPartialReplayAudioFrame()
+{
+	// Replay audio ends with its last emulated frame; send the incomplete codec frame when the codec accepts one.
+	if (!s_audio_stream || s_audio_frame_pos == 0 ||
+		!(s_audio_codec_context->codec->capabilities & (AV_CODEC_CAP_VARIABLE_FRAME_SIZE | AV_CODEC_CAP_SMALL_LAST_FRAME)))
+	{
+		return true;
+	}
+
+	s_converted_audio_frame->nb_samples = s_audio_frame_pos;
+	s_converted_audio_frame->pts = s_swr_context ? wrap_swr_next_pts(s_swr_context, s_next_audio_pts) : s_next_audio_pts;
+	s_next_audio_pts += s_audio_frame_pos;
+	s_audio_frame_pos = 0;
+	const int res = wrap_avcodec_send_frame(s_audio_codec_context, s_converted_audio_frame);
+	s_converted_audio_frame->nb_samples = s_audio_frame_size;
+	if (res < 0)
+	{
+		LogAVError(res, "avcodec_send_frame() for final replay audio failed: ");
+		return false;
+	}
+	return ReceivePackets(s_audio_codec_context, s_audio_stream, s_audio_packet);
+}
+
+bool GSCapture::ProcessAudioPackets(std::optional<s64> video_pts)
+{
+	// Without a video timestamp, every staged sample is encoded, as replay audio needs.
+	u32 pending_frames = s_audio_buffer_size.load(std::memory_order_acquire);
+	while (pending_frames > 0 && (!video_pts.has_value() || !s_video_codec_context ||
+									 wrap_av_compare_ts(video_pts.value(), s_video_codec_context->time_base,
+										 s_next_audio_pts, s_audio_codec_context->time_base) > 0))
+	{
+		pxAssert(!video_pts.has_value() || pending_frames >= AudioStream::CHUNK_SIZE);
 
 		// In case the encoder is still using it.
 		if (s_audio_frame_pos == 0)
@@ -1239,11 +1747,12 @@ bool GSCapture::ProcessAudioPackets(s64 video_pts)
 	return true;
 }
 
-void GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
+bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 {
 	int res;
 
 	const bool was_capturing = s_capturing.load(std::memory_order_acquire);
+	bool finalized = was_capturing;
 
 	if (was_capturing)
 	{
@@ -1252,6 +1761,8 @@ void GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 		if (!s_encoding_error)
 		{
 			ProcessAllInFlightFrames(lock);
+			if (s_recording_replay && !s_encoding_error && !SendPartialReplayAudioFrame())
+				s_encoding_error = true;
 			Host::AddIconOSDMessage("GSCapture", ICON_FA_VIDEO_SLASH,
 				fmt::format(
 					TRANSLATE_FS("GSCapture", "Stopped {} to '{}'."), GetCaptureTypeForMessage(IsCapturingVideo(), IsCapturingAudio()), Path::GetFileName(s_filename)),
@@ -1280,38 +1791,43 @@ void GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 		s_audio_buffer_size.store(0, std::memory_order_release);
 		s_audio_frame_pos = 0;
 
-		s_filename = {};
+		finalized = !s_encoding_error;
 		s_encoding_error = false;
 
 		// end of stream
-		if (s_video_stream)
-		{
-			res = wrap_avcodec_send_frame(s_video_codec_context, nullptr);
-			if (res < 0)
-				LogAVError(res, "avcodec_send_frame() for video EOS failed: ");
-			else
-				ReceivePackets(s_video_codec_context, s_video_stream, s_video_packet);
-		}
-		if (s_audio_stream)
-		{
-			res = wrap_avcodec_send_frame(s_audio_codec_context, nullptr);
-			if (res < 0)
-				LogAVError(res, "avcodec_send_frame() for audio EOS failed: ");
-			else
-				ReceivePackets(s_audio_codec_context, s_audio_stream, s_audio_packet);
-		}
+		const auto flush_encoder = [](AVCodecContext* codec, AVStream* stream, AVPacket* packet) {
+			if (!stream)
+				return true;
+
+			const int result = wrap_avcodec_send_frame(codec, nullptr);
+			if (result < 0)
+			{
+				LogAVError(result, "avcodec_send_frame() for EOS failed: ");
+				return false;
+			}
+
+			return ReceivePackets(codec, stream, packet);
+		};
+		finalized = flush_encoder(s_video_codec_context, s_video_stream, s_video_packet) && finalized;
+		finalized = flush_encoder(s_audio_codec_context, s_audio_stream, s_audio_packet) && finalized;
 
 		// end of file!
 		res = wrap_av_write_trailer(s_format_context);
 		if (res < 0)
+		{
 			LogAVError(res, "av_write_trailer() failed: ");
+			finalized = false;
+		}
 	}
 
 	if (s_format_context)
 	{
 		res = wrap_avio_closep(&s_format_context->pb);
 		if (res < 0)
+		{
 			LogAVError(res, "avio_closep() failed: ");
+			finalized = false;
+		}
 	}
 
 	if (s_sws_context)
@@ -1332,6 +1848,13 @@ void GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 	if (s_video_codec_context)
 		wrap_avcodec_free_context(&s_video_codec_context);
 	s_video_stream = nullptr;
+#ifdef _WIN32
+	if (s_gpu_frames)
+	{
+		ReleaseGpuFrameTextures();
+		s_gpu_frames.reset();
+	}
+#endif
 
 	if (s_swr_context)
 		wrap_swr_free(&s_swr_context);
@@ -1355,21 +1878,40 @@ void GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 
 	if (was_capturing)
 		UnloadFFmpeg();
+
+	finalized = finalized && s_wrote_media && FileSystem::OpenManagedCFile(s_filename.c_str(), "rb");
+	s_filename.clear();
+	s_force_audio_video = false;
+	s_recording_replay = false;
+	s_wrote_media = false;
+	return finalized;
 }
 
-void GSCapture::EndCapture()
+bool GSCapture::EndCapture()
 {
+	bool finalized;
 	{
 		std::unique_lock<std::mutex> lock(s_lock);
-		InternalEndCapture(lock);
+		finalized = InternalEndCapture(lock);
 	}
 
 	Host::OnCaptureStopped();
+	return finalized;
 }
 
 bool GSCapture::IsCapturing()
 {
 	return s_capturing.load(std::memory_order_acquire);
+}
+
+bool GSCapture::IsRecordingReplay()
+{
+	return IsCapturing() && s_recording_replay;
+}
+
+bool GSCapture::IsForcingAudioVideo()
+{
+	return s_force_audio_video;
 }
 
 bool GSCapture::IsCapturingVideo()
@@ -1470,6 +2012,21 @@ void GSCapture::Flush()
 		s_audio_buffer_write_pos = 0;
 		s_audio_buffer_size.store(0, std::memory_order_release);
 	}
+}
+
+void GSCapture::PrepareForGSReopen()
+{
+	std::unique_lock lock(s_lock);
+	ProcessAllInFlightFrames(lock);
+	// Download textures belong to the old device. Keep the codecs, timestamps, and file open.
+	// Replay across automatic renderer switches still needs proper runtime testing.
+	for (PendingFrame& frame : s_pending_frames)
+		frame.tex.reset();
+#ifdef _WIN32
+	// So are the GPU frames' shared textures; the next frame shares new ones with the reopened renderer.
+	if (s_gpu_frames)
+		ReleaseGpuFrameTextures();
+#endif
 }
 
 GSCapture::CodecList GSCapture::GetCodecListForContainer(const char* container, AVMediaType type)

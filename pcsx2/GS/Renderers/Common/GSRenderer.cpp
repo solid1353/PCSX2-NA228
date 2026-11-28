@@ -75,7 +75,9 @@ void GSRenderer::Reset(bool hardware_reset)
 
 void GSRenderer::Destroy()
 {
-	GSCapture::EndCapture();
+	// GSclose ends replay capture; a renderer switch keeps its single output file open.
+	if (!GSCapture::IsRecordingReplay())
+		GSCapture::EndCapture();
 }
 
 void GSRenderer::UpdateRenderFixes()
@@ -347,7 +349,7 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 	}
 
 	const float crop_adjust = (static_cast<float>(src_rect.width()) / static_cast<float>(src_size.x)) /
-		(static_cast<float>(src_rect.height()) / static_cast<float>(src_size.y));
+	                          (static_cast<float>(src_rect.height()) / static_cast<float>(src_size.y));
 	if (present_aspect_ratio)
 		*present_aspect_ratio = (targetAr * crop_adjust) / (GSConfig.StretchY / 100.0f);
 
@@ -468,9 +470,17 @@ static const char* GetScreenshotSuffix()
 	return suffixes[static_cast<u8>(GSConfig.ScreenshotFormat)];
 }
 
+static int GetScreenshotQuality()
+{
+	return (GSConfig.ScreenshotFormat == GSScreenshotFormat::PNG)  ? GSConfig.ScreenshotPNGCompression * 10 :
+	       (GSConfig.ScreenshotFormat == GSScreenshotFormat::JPEG) ? GSConfig.ScreenshotJPEGQuality :
+	                                                                 GSConfig.ScreenshotWebPQuality;
+}
+
 // A screenshot taken to an exact path, as PINE takes them for agents, doesn't announce itself on screen, where the next
 // screenshot of the on-screen display would show it.
-static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 height, std::vector<u32> pixels, bool announce = true)
+static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 height, std::vector<u32> pixels,
+	int quality, std::function<void(bool)> callback = {}, bool announce = true)
 {
 	RGBA8Image image;
 	image.SetPixels(width, height, std::move(pixels));
@@ -486,8 +496,11 @@ static void CompressAndWriteScreenshot(std::string filename, u32 width, u32 heig
 	// maybe std::async would be better here.. but it's definitely worth threading, large screenshots take a while to compress.
 	std::unique_lock lock(s_screenshot_threads_mutex);
 	s_screenshot_threads.emplace_back([key = std::move(key), filename = std::move(filename), image = std::move(image),
-										  quality = GSConfig.ScreenshotQuality, announce]() {
-		if (image.SaveToFile(filename.c_str(), quality))
+										  quality, callback = std::move(callback), announce]() {
+		const bool saved = image.SaveToFile(filename.c_str(), quality);
+		if (callback)
+			callback(saved);
+		if (saved)
 		{
 			if (announce && !GSDumpReplayer::IsRunner())
 			{
@@ -640,6 +653,13 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	}
 
 	const bool blank_frame = !Merge(field);
+	if (m_replay_capture_start)
+	{
+		// Merge has established this selected frame's internal size, even at counter zero.
+		std::function<void()> callback = std::move(m_replay_capture_start);
+		m_replay_capture_start = {};
+		callback();
+	}
 
 	m_last_draw_n = s_n;
 	m_last_transfer_n = s_transfer_n;
@@ -727,7 +747,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	// snapshot
 	if (!m_snapshot.empty())
 	{
-		u32 screenshot_width, screenshot_height;
+		u32 screenshot_width = 0, screenshot_height = 0;
 		std::vector<u32> screenshot_pixels;
 
 		if (GSConfig.LinearPresent == GSPostBilinearMode::BilinearSharp)
@@ -749,30 +769,26 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			fd.data = new u8[fd.size];
 			Freeze(&fd, false);
 
-			// keep the screenshot relatively small so we don't bloat the dump
-			static constexpr u32 DUMP_SCREENSHOT_WIDTH = 640;
-			static constexpr u32 DUMP_SCREENSHOT_HEIGHT = 480;
-			SaveSnapshotToMemory(DUMP_SCREENSHOT_WIDTH, DUMP_SCREENSHOT_HEIGHT, true, false,
-				&screenshot_width, &screenshot_height, &screenshot_pixels);
+			SaveSnapshotToMemory(&screenshot_width, &screenshot_height, &screenshot_pixels);
 
 			std::string_view compression_str;
 			if (GSConfig.GSDumpCompression == GSDumpCompressionMethod::Uncompressed)
 			{
-				m_dump = GSDumpBase::CreateUncompressedDump(m_snapshot, VMManager::GetDiscSerial(),
+				m_dump = GSDumpBase::CreateUncompressedDump(m_dump_filename, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
 					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
 				compression_str = TRANSLATE_SV("GS", "with no compression");
 			}
 			else if (GSConfig.GSDumpCompression == GSDumpCompressionMethod::LZMA)
 			{
-				m_dump = GSDumpBase::CreateXzDump(m_snapshot, VMManager::GetDiscSerial(),
+				m_dump = GSDumpBase::CreateXzDump(m_dump_filename, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
 					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
 				compression_str = TRANSLATE_SV("GS", "with LZMA compression");
 			}
 			else
 			{
-				m_dump = GSDumpBase::CreateZstDump(m_snapshot, VMManager::GetDiscSerial(),
+				m_dump = GSDumpBase::CreateZstDump(m_dump_filename, VMManager::GetDiscSerial(),
 					VMManager::GetDiscCRC(), screenshot_width, screenshot_height,
 					screenshot_pixels.empty() ? nullptr : screenshot_pixels.data(), fd, m_regs);
 				compression_str = TRANSLATE_SV("GS", "with Zstandard compression");
@@ -787,25 +803,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 				Host::OSD_INFO_DURATION);
 		}
 
-		const bool internal_resolution = (GSConfig.ScreenshotSize >= GSScreenshotSize::InternalResolution);
-		const bool aspect_correct = (GSConfig.ScreenshotSize != GSScreenshotSize::InternalResolutionUncorrected);
-
-		if (g_gs_device->GetCurrent() && SaveSnapshotToMemory(
-			internal_resolution ? 0 : g_gs_device->GetWindowWidth(),
-			internal_resolution ? 0 : g_gs_device->GetWindowHeight(),
-			aspect_correct, true,
-			&screenshot_width, &screenshot_height, &screenshot_pixels))
-		{
-			CompressAndWriteScreenshot(fmt::format("{}.{}", m_snapshot, GetScreenshotSuffix()),
-				screenshot_width, screenshot_height, std::move(screenshot_pixels), !m_snapshot_exact);
-		}
-		else
-		{
-			Host::AddIconOSDMessage("GSScreenshot", ICON_FA_CAMERA,
-				TRANSLATE_SV("GS", "Failed to render/download screenshot."), Host::OSD_ERROR_DURATION);
-		}
-
-		m_snapshot = {};
+		SaveScreenshot();
 	}
 	else if (m_dump)
 	{
@@ -829,20 +827,13 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		const GSVector2i size = GSCapture::GetSize();
 		if (GSTexture* current = g_gs_device->GetCurrent())
 		{
-			// TODO: Maybe avoid this copy in the future? We can use swscale to fix it up on the dumping thread..
-			if (current->GetSize() != size)
+			// Always read back a drawn copy of the frame, as screenshots do, never the display target itself.
+			GSTexture* temp = g_gs_device->CreateRenderTarget(size.x, size.y, GSTexture::Format::Color, false);
+			if (temp)
 			{
-				GSTexture* temp = g_gs_device->CreateRenderTarget(size.x, size.y, GSTexture::Format::Color, false);
-				if (temp)
-				{
-					g_gs_device->StretchRect(current, temp, GSVector4(0, 0, size.x, size.y), ShaderConvert::COPY, Biln);
-					GSCapture::DeliverVideoFrame(temp);
-					g_gs_device->Recycle(temp);
-				}
-			}
-			else
-			{
-				GSCapture::DeliverVideoFrame(current);
+				g_gs_device->StretchRect(current, temp, GSVector4(0, 0, size.x, size.y), ShaderConvert::COPY, Biln);
+				GSCapture::DeliverVideoFrame(temp);
+				g_gs_device->Recycle(temp);
 			}
 		}
 		else
@@ -862,20 +853,64 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		DumpTransferImages();
 }
 
-void GSRenderer::QueueSnapshot(const std::string& path, const u32 gsdump_frames)
+static std::string GSGetSnapshotDirectory(const std::string& root);
+
+void GSRenderer::QueueSnapshot(const std::string& path, const u32 gsdump_frames, std::function<void(bool)> callback)
 {
 	if (!m_snapshot.empty())
+	{
+		if (callback)
+			callback(false);
 		return;
+	}
 
 	// Allows for providing a complete path
-	m_snapshot_exact = path.size() > 4 && StringUtil::EndsWithNoCase(path, ".png");
-	if (m_snapshot_exact)
+	const bool explicit_path = (path.size() > 4 && StringUtil::EndsWithNoCase(path, ".png"));
+	m_snapshot_exact = explicit_path;
+	if (explicit_path)
 		m_snapshot = path.substr(0, path.size() - 4);
 	else
 		m_snapshot = GSGetBaseSnapshotFilename();
+	m_dump_filename.clear();
+	if (gsdump_frames > 0)
+		m_dump_filename = explicit_path ? m_snapshot :
+			Path::Combine(GSGetSnapshotDirectory(EmuFolders::GSDumps), Path::GetFileName(m_snapshot));
 
-	// this is really gross, but wx we get the snapshot request after shift...
 	m_dump_frames = gsdump_frames;
+	m_snapshot_callback = std::move(callback);
+	if (gsdump_frames == 0 && VMManager::GetState() == VMState::Paused)
+		SaveScreenshot();
+}
+
+void GSRenderer::SaveScreenshot()
+{
+	std::function<void(bool)> callback = std::move(m_snapshot_callback);
+	m_snapshot_callback = {};
+	u32 width = 0, height = 0;
+	std::vector<u32> pixels;
+	if (SaveSnapshotToMemory(&width, &height, &pixels))
+	{
+		// A screenshot with a callback is always a PNG at its exact path.
+		if (callback)
+		{
+			CompressAndWriteScreenshot(fmt::format("{}.png", m_snapshot), width, height, std::move(pixels),
+				GSConfig.ScreenshotPNGCompression * 10, std::move(callback));
+		}
+		else
+		{
+			CompressAndWriteScreenshot(fmt::format("{}.{}", m_snapshot, GetScreenshotSuffix()), width, height,
+				std::move(pixels), GetScreenshotQuality(), {}, !m_snapshot_exact);
+		}
+	}
+	else
+	{
+		Host::AddIconOSDMessage("GSScreenshot", ICON_FA_CAMERA,
+			TRANSLATE_SV("GS", "Failed to render/download screenshot."), Host::OSD_ERROR_DURATION);
+		if (callback)
+			callback(false);
+	}
+	m_snapshot.clear();
+	m_dump_filename.clear();
 }
 
 bool GSRenderer::QueueOSDSnapshot(const std::string& path, u32 width, u32 height)
@@ -1012,7 +1047,7 @@ static std::string GSGetBaseFilename()
 	return filename;
 }
 
-std::string GSGetBaseSnapshotFilename()
+static std::string GSGetSnapshotDirectory(const std::string& root)
 {
 	// If organize by game is enabled, use or create a game-specific folder. Run by the NA2.28 app, the folder is the
 	// app's own.
@@ -1023,17 +1058,22 @@ std::string GSGetBaseSnapshotFilename()
 		if (!game_name.empty())
 		{
 			Path::SanitizeFileName(&game_name);
-			const std::string game_dir = Path::Combine(EmuFolders::Snapshots, game_name);
+			const std::string game_dir = Path::Combine(root, game_name);
 
 			// Make sure the per-game directory exists or that we can successfully create it.
 			if (FileSystem::DirectoryExists(game_dir.c_str()) || FileSystem::CreateDirectoryPath(game_dir.c_str(), false))
-				return Path::Combine(game_dir, GSGetBaseFilename());
+				return game_dir;
 		}
 	}
 
 	// PCSX2 run by another program doesn't make the folder at start.
-	FileSystem::CreateDirectoryPath(EmuFolders::Snapshots.c_str(), false);
-	return Path::Combine(EmuFolders::Snapshots, GSGetBaseFilename());
+	FileSystem::CreateDirectoryPath(root.c_str(), false);
+	return root;
+}
+
+std::string GSGetBaseSnapshotFilename()
+{
+	return Path::Combine(GSGetSnapshotDirectory(EmuFolders::Snapshots), GSGetBaseFilename());
 }
 
 std::string GSGetBaseVideoFilename()
@@ -1060,12 +1100,19 @@ std::string GSGetBaseVideoFilename()
 
 void GSRenderer::StopGSDump()
 {
+	if (m_snapshot_callback)
+		m_snapshot_callback(false);
+	m_snapshot_callback = {};
 	m_snapshot = {};
+	m_dump_filename.clear();
 	m_dump_frames = 0;
 }
 
 void GSRenderer::PresentCurrentFrame()
 {
+	if (!m_snapshot.empty() && m_dump_frames == 0 && VMManager::GetState() == VMState::Paused)
+		SaveScreenshot();
+
 	if (BeginPresentFrame(false))
 	{
 		GSTexture* current = g_gs_device->GetCurrent();
@@ -1126,22 +1173,31 @@ void GSSetDisplayAlignment(GSDisplayAlignment alignment)
 	s_display_alignment = alignment;
 }
 
-bool GSRenderer::BeginCapture(std::string filename, const GSVector2i& size)
+void GSRenderer::QueueReplayCapture(std::function<void()> callback)
 {
-	const GSVector2i capture_resolution = (size.x != 0 && size.y != 0) ?
-											  size :
-											  (GSConfig.VideoCaptureAutoResolution ?
-													  GetInternalResolution() :
-													  GSVector2i(GSConfig.VideoCaptureWidth, GSConfig.VideoCaptureHeight));
-
-	return GSCapture::BeginCapture(GetTvRefreshRate(), capture_resolution,
-		GetCurrentAspectRatioFloat(GetVideoMode() == GSVideoMode::SDTV_480P),
-		std::move(filename));
+	m_replay_capture_start = std::move(callback);
 }
 
-void GSRenderer::EndCapture()
+GSVector2i GSRenderer::GetCaptureResolution(const GSVector2i& size, bool recording_replay)
 {
-	GSCapture::EndCapture();
+	if (recording_replay)
+		return GetInternalResolution();
+	if (size.x != 0 && size.y != 0)
+		return size;
+	return GSConfig.VideoCaptureAutoResolution ? GetInternalResolution() :
+	                                             GSVector2i(GSConfig.VideoCaptureWidth, GSConfig.VideoCaptureHeight);
+}
+
+bool GSRenderer::BeginCapture(std::string filename, const GSVector2i& size, bool force_audio_video, bool recording_replay)
+{
+	return GSCapture::BeginCapture(GetTvRefreshRate(), GetCaptureResolution(size, recording_replay),
+		GetCurrentAspectRatioFloat(GetVideoMode() == GSVideoMode::SDTV_480P),
+		std::move(filename), force_audio_video, recording_replay);
+}
+
+bool GSRenderer::EndCapture()
+{
+	return GSCapture::EndCapture();
 }
 
 GSTexture* GSRenderer::LookupPaletteSource(u32 CBP, u32 CPSM, u32 CBW, GSVector2i& offset, float* scale, const GSVector2i& size)
@@ -1152,6 +1208,16 @@ GSTexture* GSRenderer::LookupPaletteSource(u32 CBP, u32 CPSM, u32 CBW, GSVector2
 bool GSRenderer::IsIdleFrame() const
 {
 	return (m_last_draw_n == s_n && m_last_transfer_n == s_transfer_n);
+}
+
+bool GSRenderer::SaveSnapshotToMemory(u32* width, u32* height, std::vector<u32>* pixels)
+{
+	const bool custom_resolution = (GSConfig.ScreenshotSize == GSScreenshotSize::CustomResolution);
+	const bool window_resolution = (GSConfig.ScreenshotSize == GSScreenshotSize::WindowResolution);
+	const bool apply_aspect = (GSConfig.ScreenshotSize != GSScreenshotSize::InternalResolutionUncorrected);
+	const u32 window_width = custom_resolution ? GSConfig.ScreenshotWidth : (window_resolution ? g_gs_device->GetWindowWidth() : 0);
+	const u32 window_height = custom_resolution ? GSConfig.ScreenshotHeight : (window_resolution ? g_gs_device->GetWindowHeight() : 0);
+	return SaveSnapshotToMemory(window_width, window_height, apply_aspect, !custom_resolution, width, height, pixels);
 }
 
 bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
@@ -1197,11 +1263,20 @@ bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool 
 	{
 		draw_rect = CalculateDrawDstRect(window_width, window_height, src_rect, current->GetSize(),
 			GSDisplayAlignment::LeftOrTop, false, is_progressive);
+		if (!crop_borders)
+		{
+			// Keep the entire aspect-corrected image inside the requested canvas, even with vertical stretch.
+			const float draw_width = std::max(1.0f, draw_rect.z - draw_rect.x);
+			const float draw_height = std::max(1.0f, draw_rect.w - draw_rect.y);
+			const float scale = std::min({1.0f, window_width / draw_width, window_height / draw_height});
+			draw_rect = GSVector4(0.0f, 0.0f, std::max(1.0f, std::floor(draw_width * scale)),
+				std::max(1.0f, std::floor(draw_height * scale)));
+		}
 	}
 	const u32 draw_width = static_cast<u32>(draw_rect.z - draw_rect.x);
 	const u32 draw_height = static_cast<u32>(draw_rect.w - draw_rect.y);
-	const u32 image_width = crop_borders ? draw_width : std::max(draw_width, window_width);
-	const u32 image_height = crop_borders ? draw_height : std::max(draw_height, window_height);
+	const u32 image_width = crop_borders ? draw_width : window_width;
+	const u32 image_height = crop_borders ? draw_height : window_height;
 
 	// We're not expecting screenshots to be fast, so just allocate a download texture on demand.
 	GSTexture* rt = g_gs_device->CreateRenderTarget(draw_width, draw_height, GSTexture::Format::Color, false);
@@ -1220,7 +1295,7 @@ bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool 
 				const u32 pad_x = (image_width - draw_width) / 2;
 				const u32 pad_y = (image_height - draw_height) / 2;
 				pixels->clear();
-				pixels->resize(image_width * image_height, 0);
+				pixels->resize(image_width * image_height, 0xFF000000u);
 				*width = image_width;
 				*height = image_height;
 				StringUtil::StrideMemCpy(pixels->data() + pad_y * image_width + pad_x, image_width * sizeof(u32), dl->GetMapPointer(),

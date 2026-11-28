@@ -14,6 +14,7 @@
 #include "common/Pcsx2Defs.h"
 
 #include "Config.h"
+#include "Recording/InputRecordingTypes.h"
 
 enum class CDVD_SourceType : uint8_t;
 
@@ -36,6 +37,13 @@ struct VMBootParameters
 	// reads a memory card: the console's clock comes from the PC once it loads, the memory cards stay in, and nothing
 	// says on screen that a state loaded.
 	bool state_as_boot = false;
+	std::string input_recording;
+	std::string input_recording_capture_directory;
+	std::optional<InputRecordingCaptureMode> input_recording_capture_mode;
+	InputRecordingCaptureMarkerRanges input_recording_capture_markers;
+	std::string input_recording_video;
+	std::optional<InputRecordingVideoFrameRange> input_recording_video_frames;
+	bool create_input_recording = false;
 	std::optional<s32> state_index;
 	std::optional<CDVD_SourceType> source_type;
 
@@ -43,6 +51,9 @@ struct VMBootParameters
 	std::optional<bool> fullscreen;
 	std::optional<bool> start_turbo;
 	std::optional<bool> start_unlimited;
+	std::optional<u64> start_unlimited_frame_count;
+	LimiterModeType unlimited_frame_fallback_mode = LimiterModeType::Nominal;
+	bool unlimited_on_reset = false;
 	bool disable_achievements_hardcore_mode = false;
 };
 
@@ -72,8 +83,11 @@ using VMBootDoneCallback = std::function<void(VMBootResult result, const Error& 
 
 namespace VMManager
 {
-	/// The number of usable save state slots.
-	static constexpr s32 NUM_SAVE_STATE_SLOTS = 10;
+	/// The most save state slots a run has.
+	static constexpr s32 NUM_SAVE_STATE_SLOTS = 100;
+
+	/// The save state slots this run has: PCSX2's 10 when the NA2.28 app runs it, NUM_SAVE_STATE_SLOTS otherwise.
+	s32 GetSaveStateSlotCount();
 
 	/// The stack size to use for threads running recompilers
 	static constexpr std::size_t EMU_THREAD_STACK_SIZE = 2 * 1024 * 1024; // µVU likes recursion
@@ -92,6 +106,9 @@ namespace VMManager
 
 	/// Returns the path of the disc currently running.
 	std::string GetDiscPath();
+
+	/// Returns true when the running disc is an NA228 build with the widescreen setting.
+	bool IsNA228Widescreen();
 
 	/// Returns the serial of the disc currently running.
 	std::string GetDiscSerial();
@@ -163,7 +180,7 @@ namespace VMManager
 	/// Can be forced to load even when there is not an active virtual machine.
 	void ReloadInputBindings(bool force = false);
 
-	/// Returns the save state filename for the given game serial/crc.
+	/// Returns the save state path for the given game serial/crc.
 	std::string GetSaveStateFileName(const char* game_serial, u32 game_crc, s32 slot, bool backup = false);
 
 	/// Returns the path to save state for the specified disc/elf.
@@ -179,14 +196,21 @@ namespace VMManager
 	bool LoadStateFromSlot(s32 slot, bool backup = false, Error* error = nullptr);
 
 	/// Saves state to the specified filename.
-	void SaveState(const char* filename, bool zip_on_thread, bool backup_old_state,
-		std::function<void(const std::string&)> error_callback);
+	void SaveState(const char* filename, bool save_on_thread, bool backup_old_state,
+		std::function<void(const std::string&)> error_callback, std::string screenshot_filename = {});
 
 	/// Saves state to the specified slot.
-	void SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void(const std::string&)> error_callback);
+	void SaveStateToSlot(s32 slot, bool save_on_thread, std::function<void(const std::string&)> error_callback);
 
-	/// Waits until all compressing save states have finished saving to disk.
+	/// Deletes the specified save slot, preserving its backup.
+	bool DeleteStateFromSlot(s32 slot, Error* error = nullptr);
+
+	/// Waits until all save states have finished writing to disk.
 	void WaitForSaveStateFlush();
+
+	/// Updates pending GS dump destinations after moving, copying, or deleting a savestate directory.
+	/// An empty destination removes the source destination. Call on the CPU thread.
+	void UpdateSaveStateGSDumpPaths(const std::string& source, const std::string& destination, bool copy = false);
 
 	/// Removes all save states for the specified serial and crc. Returns the number of files deleted.
 	u32 DeleteSaveStates(const char* game_serial, u32 game_crc, bool also_backups = true);
@@ -202,7 +226,7 @@ namespace VMManager
 
 	/// Ensures the target speed reflects the current configuration. Call if you change anything in
 	/// EmuConfig.EmulationSpeed without going through the usual config apply.
-	void UpdateTargetSpeed();
+	void UpdateTargetSpeed(bool force = false);
 
 	/// Returns true if the target speed is being synchronized with the host's refresh rate.
 	bool IsTargetSpeedAdjustedToHost();
@@ -243,7 +267,7 @@ namespace VMManager
 	bool IsGSDumpFileName(const std::string_view path);
 
 	/// Returns true if the specified path is a save state.
-	bool IsSaveStateFileName(const std::string_view path);
+	bool IsSaveStatePath(const std::string_view path);
 
 	/// Returns true if the specified path is a disc image.
 	bool IsDiscFileName(const std::string_view path);
@@ -257,11 +281,21 @@ namespace VMManager
 	/// Returns the path for the game settings ini file for the specified CRC.
 	std::string GetGameSettingsPath(const std::string_view game_serial, u32 game_crc);
 
+	/// Returns the CRC-specific section prefix when a serial-wide game settings file is selected.
+	std::string GetGameSettingsSectionPrefix(const std::string_view game_serial, u32 game_crc);
+
 	/// Returns the ISO override for an ELF via gamesettings.
 	std::string GetDiscOverrideFromGameSettings(const std::string& elf_path);
 
 	/// Returns the path for the input profile ini file with the specified name (may not exist).
 	std::string GetInputProfilePath(const std::string_view name);
+
+	/// Returns the name of the active input profile, or an empty string for the shared settings.
+	std::string GetInputProfileName();
+
+	/// Returns the existing input profile that PCSX2.ini names as the default, or an empty string when there is none.
+	/// While one is set, it replaces the shared settings.
+	std::string GetDefaultInputProfileName();
 
 	/// Returns the path for the debugger settings json file for the specified game serial and CRC.
 	std::string GetDebuggerSettingsFilePath(const std::string_view game_serial, u32 game_crc);
@@ -288,6 +322,9 @@ namespace VMManager
 	/// Internal callbacks, implemented in the emu core.
 	namespace Internal
 	{
+		/// Retain launch options, but start from power-on rather than loading a state or starting another recording.
+		VMBootParameters GetInputRecordingRestartParameters(const VMBootParameters& launch);
+
 		/// Checks settings version. Call once on startup. If it returns false, you should prompt the user to reset.
 		bool CheckSettingsVersion();
 
@@ -296,6 +333,21 @@ namespace VMManager
 
 		/// Overrides the filename used for the file log.
 		void SetFileLogPath(std::string path);
+
+		/// Overrides the PINE TCP port for this process without changing persistent settings.
+		void SetPINEPortOverride(int port);
+
+		/// Forces PINE enabled or disabled for this process without changing persistent settings.
+		void SetPINEEnabledOverride(bool enabled);
+
+		/// Overrides the slot 1 memory card for this process without changing persistent settings.
+		void SetMemoryCardOverride(std::string path);
+
+		/// Disconnects all memory card slots for this process without changing persistent settings.
+		void SetMemoryCardsDisconnected();
+
+		/// Forces audio output muted for this process without changing persistent settings.
+		void SetOutputMutedOverride(bool muted);
 
 		/// Prevents the system console from being displayed.
 		void SetBlockSystemConsole(bool block);
@@ -346,6 +398,8 @@ namespace VMManager
 		bool IsExecutionInterrupted();
 		void ELFLoadingOnCPUThread(std::string elf_path);
 		void EntryPointCompilingOnCPUThread();
+		void HandleFrameAdvanceHotkey(u32 num_frames, s32 pressed);
+		void CancelFrameAdvanceHotkeyHold();
 		void VSyncOnCPUThread();
 		void PollInputOnCPUThread();
 	} // namespace Internal
@@ -366,6 +420,9 @@ namespace Host
 	/// Called when the VM is created.
 	void OnVMStarted();
 
+	/// Called after a power-on recording has rebooted, to restart launch timers.
+	void OnVMRestarted();
+
 	/// Called when the VM is shut down or destroyed.
 	void OnVMDestroyed();
 
@@ -384,7 +441,7 @@ namespace Host
 	/// Called after a save state is successfully loaded. If the save state was invalid, was_successful will be false.
 	void OnSaveStateLoaded(const std::string_view filename, bool was_successful);
 
-	/// Called when a save state is being created/saved. The compression/write to disk is asynchronous, so this callback
+	/// Called when a save state is being created/saved. The write to disk is asynchronous, so this callback
 	/// just signifies that the save has started, not necessarily completed.
 	void OnSaveStateSaved(const std::string_view filename);
 

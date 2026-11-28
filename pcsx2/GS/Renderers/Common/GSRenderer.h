@@ -4,6 +4,7 @@
 #pragma once
 
 #include "GS/GSState.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -13,12 +14,17 @@ private:
 	bool Merge(int field);
 	bool BeginPresentFrame(bool frame_skip);
 	void EndPresentFrame();
+	void SaveScreenshot();
 
 	u64 m_shader_time_start = 0;
 
 	std::string m_snapshot;
 	// The snapshot goes to a path its caller gave.
 	bool m_snapshot_exact = false;
+	// Set for a screenshot written as PNG at exactly m_snapshot + ".png"; told whether it was written.
+	std::function<void(bool)> m_snapshot_callback;
+	std::function<void()> m_replay_capture_start;
+	std::string m_dump_filename;
 	u32 m_dump_frames = 0;
 	// A screenshot of the on-screen display too, the path it goes to without its extension, and the frames to present
 	// before it, so the on-screen display has laid itself out for its size.
@@ -59,18 +65,22 @@ public:
 
 	bool IsIdleFrame() const;
 
+	bool SaveSnapshotToMemory(u32* width, u32* height, std::vector<u32>* pixels);
 	bool SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
 		u32* width, u32* height, std::vector<u32>* pixels);
 
-	void QueueSnapshot(const std::string& path, const u32 gsdump_frames);
+	void QueueSnapshot(const std::string& path, const u32 gsdump_frames, std::function<void(bool)> callback = {});
 	/// For hidden runs: writes what a window `width` by `height` would show, on-screen display included, to `path`, a
 	/// PNG, a few frames from now. False where the device can't present without a window.
 	bool QueueOSDSnapshot(const std::string& path, u32 width, u32 height);
-	void StopGSDump();
 	void WriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback);
+	void StopGSDump();
 	void PresentCurrentFrame();
-	bool BeginCapture(std::string filename, const GSVector2i& size = GSVector2i(0, 0));
-	void EndCapture();
+	void QueueReplayCapture(std::function<void()> callback);
+	GSVector2i GetCaptureResolution(const GSVector2i& size, bool recording_replay);
+	bool BeginCapture(std::string filename, const GSVector2i& size = GSVector2i(0, 0), bool force_audio_video = false,
+		bool recording_replay = false);
+	bool EndCapture();
 };
 
 extern std::unique_ptr<GSRenderer> g_gs_renderer;

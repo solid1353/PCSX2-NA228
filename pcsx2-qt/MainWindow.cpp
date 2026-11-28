@@ -57,16 +57,26 @@
 
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QMimeData>
+#include <QtGui/QClipboard>
 #include <QtGui/QCloseEvent>
+#include <QtGui/QDrag>
+#include <QtGui/QDragEnterEvent>
+#include <QtGui/QDropEvent>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
 #include <QtGui/QScreen>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QInputDialog>
+#include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QProgressBar>
 #include <QtWidgets/QSlider>
 #include <QtWidgets/QStyle>
 #include <QtWidgets/QStyleFactory>
+#include <QtWidgets/QStyleOptionToolButton>
+#include <QtWidgets/QStylePainter>
 #include <QtWidgets/QToolBar>
 #include <QtWidgets/QWidgetAction>
 #include <QtWidgets/QHBoxLayout>
@@ -105,31 +115,6 @@ MainWindow* g_main_window = nullptr;
 
 namespace
 {
-	// A status bar label that, once given a width, asks for it whatever its text, so a number gaining or losing a digit
-	// moves nothing beside it; a window too narrow for the whole bar may still narrow it.
-	class StatusBarLabel final : public QLabel
-	{
-	public:
-		using QLabel::QLabel;
-
-		void setHintWidth(int width)
-		{
-			m_hint_width = width;
-			updateGeometry();
-		}
-
-		QSize sizeHint() const override
-		{
-			QSize size = QLabel::sizeHint();
-			if (m_hint_width > 0)
-				size.setWidth(m_hint_width);
-			return size;
-		}
-
-	private:
-		int m_hint_width = 0;
-	};
-
 	// A status bar button with a menu, the speed, renderer or resolution, as wide as its icon and text need with the
 	// padding even on both sides: Qt would leave room for the menu arrow, which these buttons don't draw. Once given
 	// its widest texts, it asks for the width the widest would take, whatever its text, so nothing beside it moves.
@@ -170,7 +155,25 @@ namespace
 			return size;
 		}
 
-		QSize minimumSizeHint() const override { return sizeHint(); }
+		// Short of room, it shrinks down to its icon and shortens its text with an ellipsis.
+		QSize minimumSizeHint() const override
+		{
+			QSize size = sizeHint();
+			const QFontMetrics metrics = fontMetrics();
+			size.setWidth(std::max(0, size.width() - std::max(metrics.horizontalAdvance(m_widest_text), metrics.horizontalAdvance(text()))));
+			return size;
+		}
+
+	protected:
+		void paintEvent(QPaintEvent*) override
+		{
+			QStyleOptionToolButton option;
+			initStyleOption(&option);
+			const int decoration_width = minimumSizeHint().width();
+			option.text = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, width() - decoration_width));
+			QStylePainter painter(this);
+			painter.drawComplexControl(QStyle::CC_ToolButton, option);
+		}
 
 	private:
 		QString m_widest_text;
@@ -230,7 +233,7 @@ namespace
 	StatusBarButton* CreateStatusBarButton(QWidget* parent, const QString& icon)
 	{
 		StatusBarButton* button = new StatusBarButton(parent);
-		button->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+		button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 		button->setContentsMargins(10, 0, 10, 0);
 		button->setAutoRaise(true);
 		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -313,17 +316,67 @@ static quint32 s_current_running_crc;
 static bool s_record_on_start = false;
 static QString s_path_to_recording_for_record_on_start;
 
+static constexpr const char* TOOLBAR_ACTION_MIME_TYPE = "application/x-pcsx2-toolbar-action";
+
 // The size of the picture, or of the game list without a game, in a window that Recenter sizes: the window, frame
 // included, takes the height RecenterSize.h sets on screen, and is as wide as the picture's shape needs.
 static QSize getCenteredContentSize(float aspect_ratio, const QScreen* screen, const QSize& frame_size,
 	const QSize& window_size, const QSize& chrome_size)
 {
-	const int frame_height = (RecenterSize::SCREEN_HEIGHT_SHARE > 0.0f && screen) ?
-								 static_cast<int>(std::lround(screen->availableGeometry().height() * RecenterSize::SCREEN_HEIGHT_SHARE)) :
+	const int frame_height = (RecenterSize::ScreenHeightShare() > 0.0f && screen) ?
+								 static_cast<int>(std::lround(screen->availableGeometry().height() * RecenterSize::ScreenHeightShare())) :
 								 RecenterSize::FIXED_HEIGHT;
 	const int height = std::max(frame_height - (frame_size.height() - window_size.height()) - chrome_size.height(), 1);
 	const int width = std::max(static_cast<int>(std::lroundf(static_cast<float>(height) * aspect_ratio)), 1);
 	return QSize(width, height);
+}
+
+namespace
+{
+	class StatusLabel final : public QLabel
+	{
+	public:
+		using QLabel::QLabel;
+
+		QSize minimumSizeHint() const override
+		{
+			QSize size = QLabel::minimumSizeHint();
+			size.setWidth(contentsMargins().left() + contentsMargins().right());
+			return size;
+		}
+
+	protected:
+		void paintEvent(QPaintEvent* event) override
+		{
+			const QRect text_rect = contentsRect();
+			if (fontMetrics().horizontalAdvance(text()) <= text_rect.width())
+			{
+				QLabel::paintEvent(event);
+				return;
+			}
+
+			QPainter painter(this);
+			painter.setClipRect(text_rect);
+			style()->drawItemText(&painter, text_rect, alignment(), palette(), isEnabled(),
+				fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, text_rect.width())), foregroundRole());
+		}
+	};
+
+	template <typename Field>
+	void SetStatusLabelText(Field* label, const QString& text)
+	{
+		label->setText(text);
+		label->setToolTip(text);
+	}
+} // namespace
+
+static bool isGameListFileInUse(const QString& path)
+{
+	if (!s_vm_valid)
+		return false;
+
+	const QFileInfo file(path);
+	return file == QFileInfo(s_current_disc_path) || file == QFileInfo(s_current_elf_override);
 }
 
 // DX cannot fullscreen when the display surface is in a container.
@@ -488,11 +541,11 @@ void MainWindow::setupAdditionalUi()
 	const bool toolbars_locked = na228_app || Host::GetBaseBoolSettingValue("UI", "LockToolbar", false);
 	m_ui.actionViewLockToolbar->setChecked(toolbars_locked);
 	m_ui.toolBar->setMovable(!toolbars_locked);
-	m_ui.toolBar->setContextMenuPolicy(Qt::PreventContextMenu);
-	EqualizeToolBarButtons(m_ui.toolBar);
-
 	if (na228_app)
 	{
+		m_ui.toolBar->setContextMenuPolicy(Qt::PreventContextMenu);
+		EqualizeToolBarButtons(m_ui.toolBar);
+
 		// How wide the labelled toolbar is, and how much wider a window gets once the toolbar shows icons only, which
 		// leaves the picture more height: up to twice the height the labels take, for pictures up to twice as wide
 		// as tall.
@@ -505,10 +558,11 @@ void MainWindow::setupAdditionalUi()
 		Console.WriteLnFmt("Toolbar: {}x{} with labels, {}x{} with icons only.", labelled.width(), labelled.height(),
 			icons_only.width(), icons_only.height());
 	}
-
-	m_settings_toolbar_menu = new QMenu(m_ui.toolBar);
-	m_settings_toolbar_menu->addAction(m_ui.actionSettings);
-	m_settings_toolbar_menu->addAction(m_ui.actionViewGameProperties);
+	else
+	{
+		// Outside the NA2.28 app, the toolbar's buttons can be chosen and reordered.
+		setupToolbarCustomization();
+	}
 
 	for (u32 scale = 0; scale <= 10; scale++)
 	{
@@ -522,6 +576,7 @@ void MainWindow::setupAdditionalUi()
 
 	m_game_list_widget = new GameListWidget(getContentParent());
 	m_game_list_widget->initialize();
+	m_ui.actionViewFilterBar->setChecked(m_game_list_widget->isFilterBarVisible());
 	m_ui.actionGridViewShowTitles->setChecked(m_game_list_widget->getShowGridCoverTitles());
 	m_ui.actionGridViewShowFullTitles->setChecked(m_game_list_widget->getShowGridFullCoverTitles());
 	m_ui.mainContainer->addWidget(m_game_list_widget);
@@ -573,6 +628,351 @@ void MainWindow::setupAdditionalUi()
 #endif
 }
 
+void MainWindow::setupToolbarCustomization()
+{
+	m_toolbar_actions = m_ui.toolBar->actions();
+	restoreToolbarActionOrder();
+	for (const std::string& action_name : Host::GetBaseStringListSetting("UI", "HiddenToolbarActions"))
+		m_hidden_toolbar_actions.push_back(QString::fromStdString(action_name));
+	m_ui.toolBar->setAcceptDrops(true);
+	m_ui.toolBar->installEventFilter(this);
+	m_toolbar_drop_indicator = new QWidget(m_ui.toolBar);
+	m_toolbar_drop_indicator->setAttribute(Qt::WA_TransparentForMouseEvents);
+	m_toolbar_drop_indicator->setStyleSheet(QStringLiteral("background-color: palette(highlight);"));
+	m_toolbar_drop_indicator->hide();
+	for (QAction* toolbar_action : m_toolbar_actions)
+	{
+		connect(toolbar_action, &QAction::changed, this, [this, toolbar_action]() {
+			if (QWidget* action_widget = m_ui.toolBar->widgetForAction(toolbar_action))
+				action_widget->setAttribute(Qt::WA_TransparentForMouseEvents, !toolbar_action->isEnabled());
+		});
+	}
+	rebuildToolbar();
+
+	m_toolbar_actions_menu = new QMenu(tr("Toolbar Buttons"), this);
+	m_ui.menuView->insertMenu(m_ui.actionViewStatusBar, m_toolbar_actions_menu);
+	connect(m_toolbar_actions_menu, &QMenu::aboutToShow, this, &MainWindow::populateToolbarActionsMenu);
+
+	m_ui.toolBar->setContextMenuPolicy(Qt::CustomContextMenu);
+	connect(m_ui.toolBar, &QToolBar::customContextMenuRequested, this, [this](const QPoint& position) {
+		QAction* toolbar_action = getToolbarActionAt(position);
+		if (!toolbar_action)
+			return;
+
+		QMenu menu(this);
+		QAction* hide_action = menu.addAction(toolbar_action->icon(), tr("Hide %1").arg(toolbar_action->text()));
+		if (menu.exec(m_ui.toolBar->mapToGlobal(position)) == hide_action)
+			setToolbarActionVisible(toolbar_action, false);
+	});
+}
+
+void MainWindow::populateToolbarActionsMenu()
+{
+	m_toolbar_actions_menu->clear();
+	for (QAction* toolbar_action : m_toolbar_actions)
+	{
+		QAction* visibility_action = m_toolbar_actions_menu->addAction(toolbar_action->icon(), toolbar_action->text());
+		visibility_action->setCheckable(true);
+		visibility_action->setChecked(!m_hidden_toolbar_actions.contains(toolbar_action->objectName()));
+		connect(visibility_action, &QAction::toggled, this, [this, toolbar_action](bool visible) {
+			setToolbarActionVisible(toolbar_action, visible);
+		});
+	}
+}
+
+void MainWindow::restoreToolbarActionOrder()
+{
+	QList<QAction*> ordered_actions;
+	for (const std::string& action_name : Host::GetBaseStringListSetting("UI", "ToolbarActionOrder"))
+	{
+		const QString name = QString::fromStdString(action_name);
+		for (QAction* toolbar_action : m_toolbar_actions)
+		{
+			if (toolbar_action->objectName() == name && !ordered_actions.contains(toolbar_action))
+			{
+				ordered_actions.push_back(toolbar_action);
+				break;
+			}
+		}
+	}
+
+	for (QAction* toolbar_action : m_toolbar_actions)
+	{
+		if (!ordered_actions.contains(toolbar_action))
+			ordered_actions.push_back(toolbar_action);
+	}
+	m_toolbar_actions = ordered_actions;
+}
+
+void MainWindow::saveToolbarActionOrder()
+{
+	std::vector<std::string> action_order;
+	action_order.reserve(m_toolbar_actions.size());
+	for (QAction* toolbar_action : m_toolbar_actions)
+		action_order.push_back(toolbar_action->objectName().toStdString());
+	Host::SetBaseStringListSettingValue("UI", "ToolbarActionOrder", action_order);
+	Host::CommitBaseSettingChanges();
+}
+
+void MainWindow::setToolbarActionVisible(QAction* action, bool visible)
+{
+	const QString action_name = action->objectName();
+	if (visible)
+		m_hidden_toolbar_actions.removeAll(action_name);
+	else if (!m_hidden_toolbar_actions.contains(action_name))
+		m_hidden_toolbar_actions.push_back(action_name);
+
+	std::vector<std::string> hidden_actions;
+	hidden_actions.reserve(m_hidden_toolbar_actions.size());
+	for (const QString& hidden_action : m_hidden_toolbar_actions)
+		hidden_actions.push_back(hidden_action.toStdString());
+	Host::SetBaseStringListSettingValue("UI", "HiddenToolbarActions", hidden_actions);
+	Host::CommitBaseSettingChanges();
+	rebuildToolbar();
+}
+
+void MainWindow::moveToolbarAction(QAction* action, QAction* before_action)
+{
+	m_toolbar_actions.removeAll(action);
+	const qsizetype insert_index = before_action ? m_toolbar_actions.indexOf(before_action) : m_toolbar_actions.size();
+	m_toolbar_actions.insert(insert_index < 0 ? m_toolbar_actions.size() : insert_index, action);
+
+	saveToolbarActionOrder();
+	rebuildToolbar();
+}
+
+QAction* MainWindow::getToolbarActionForWidget(QObject* widget) const
+{
+	for (QAction* toolbar_action : m_ui.toolBar->actions())
+	{
+		if (m_ui.toolBar->widgetForAction(toolbar_action) == widget)
+			return toolbar_action;
+	}
+	return nullptr;
+}
+
+QAction* MainWindow::getToolbarActionAt(const QPoint& position) const
+{
+	for (QAction* toolbar_action : m_ui.toolBar->actions())
+	{
+		QWidget* action_widget = m_ui.toolBar->widgetForAction(toolbar_action);
+		if (action_widget && action_widget->isVisible() && action_widget->geometry().contains(position))
+			return toolbar_action;
+	}
+	return nullptr;
+}
+
+QRect MainWindow::getToolbarActionIconRect(QAction* action) const
+{
+	const QToolButton* button = qobject_cast<QToolButton*>(m_ui.toolBar->widgetForAction(action));
+	if (!button)
+		return {};
+
+	const QIcon::Mode icon_mode = button->isEnabled() ? QIcon::Normal : QIcon::Disabled;
+	const QIcon::State icon_state = button->isChecked() ? QIcon::On : QIcon::Off;
+	const QSize icon_size = button->icon().actualSize(button->rect().size().boundedTo(button->iconSize()), icon_mode, icon_state);
+	if (icon_size.isEmpty())
+		return button->geometry();
+
+	QRect icon_area = button->rect();
+	if (button->toolButtonStyle() == Qt::ToolButtonTextUnderIcon)
+		icon_area.setHeight(icon_size.height() + 4);
+	QRect icon_rect(QPoint(), icon_size);
+	icon_rect.moveCenter(icon_area.center());
+	icon_rect.translate(button->geometry().topLeft());
+	return icon_rect;
+}
+
+QAction* MainWindow::getToolbarDropBeforeAction(const QPoint& position, QAction* dragged_action) const
+{
+	const bool horizontal = (m_ui.toolBar->orientation() == Qt::Horizontal);
+	const int drop_coordinate = horizontal ? position.x() : position.y();
+	for (QAction* toolbar_action : m_ui.toolBar->actions())
+	{
+		if (toolbar_action == dragged_action)
+			continue;
+		QWidget* action_widget = m_ui.toolBar->widgetForAction(toolbar_action);
+		if (!action_widget || !action_widget->isVisible())
+			continue;
+
+		const QRect icon_rect = getToolbarActionIconRect(toolbar_action);
+		const int icon_center = horizontal ? icon_rect.center().x() : icon_rect.center().y();
+		if (drop_coordinate < icon_center)
+			return toolbar_action;
+	}
+	return nullptr;
+}
+
+void MainWindow::updateToolbarDropIndicator(const QPoint& position, QAction* dragged_action)
+{
+	QAction* before_action = getToolbarDropBeforeAction(position, dragged_action);
+	QAction* adjacent_action = before_action;
+	bool after_action = false;
+	if (!adjacent_action)
+	{
+		const QList<QAction*> visible_actions = m_ui.toolBar->actions();
+		for (auto action = visible_actions.crbegin(); action != visible_actions.crend(); ++action)
+		{
+			QWidget* action_widget = m_ui.toolBar->widgetForAction(*action);
+			if (*action != dragged_action && action_widget && action_widget->isVisible())
+			{
+				adjacent_action = *action;
+				after_action = true;
+				break;
+			}
+		}
+	}
+	if (!adjacent_action)
+	{
+		m_toolbar_drop_indicator->hide();
+		return;
+	}
+
+	constexpr int thickness = 4;
+	const QRect icon_rect = getToolbarActionIconRect(adjacent_action);
+	const QRect action_rect = m_ui.toolBar->widgetForAction(adjacent_action)->geometry();
+	QRect indicator_rect;
+	if (m_ui.toolBar->orientation() == Qt::Horizontal)
+	{
+		const int x = after_action ? action_rect.right() + 1 : action_rect.left();
+		indicator_rect = QRect(x - (thickness / 2), icon_rect.top(), thickness, icon_rect.height());
+	}
+	else
+	{
+		const int y = after_action ? action_rect.bottom() + 1 : action_rect.top();
+		indicator_rect = QRect(icon_rect.left(), y - (thickness / 2), icon_rect.width(), thickness);
+	}
+
+	m_toolbar_drop_indicator->setGeometry(indicator_rect.intersected(m_ui.toolBar->rect()));
+	m_toolbar_drop_indicator->raise();
+	m_toolbar_drop_indicator->show();
+}
+
+void MainWindow::rebuildToolbar()
+{
+	if (m_toolbar_drop_indicator)
+		m_toolbar_drop_indicator->hide();
+	m_ui.toolBar->clear();
+	for (QAction* toolbar_action : m_toolbar_actions)
+	{
+		if (m_hidden_toolbar_actions.contains(toolbar_action->objectName()))
+			continue;
+
+		m_ui.toolBar->addAction(toolbar_action);
+		if (QWidget* action_widget = m_ui.toolBar->widgetForAction(toolbar_action))
+		{
+			action_widget->setAttribute(Qt::WA_TransparentForMouseEvents, !toolbar_action->isEnabled());
+			action_widget->removeEventFilter(this);
+			action_widget->installEventFilter(this);
+		}
+	}
+	EqualizeToolBarButtons(m_ui.toolBar);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+	QAction* toolbar_action = getToolbarActionForWidget(watched);
+	if (event->type() == QEvent::MouseButtonPress)
+	{
+		const QMouseEvent* mouse_event = static_cast<QMouseEvent*>(event);
+		if (watched == m_ui.toolBar)
+			toolbar_action = getToolbarActionAt(mouse_event->position().toPoint());
+		if (mouse_event->button() == Qt::LeftButton)
+		{
+			m_toolbar_drag_action = toolbar_action;
+			m_toolbar_drag_start_position = mouse_event->globalPosition().toPoint();
+			if (watched == m_ui.toolBar && toolbar_action)
+				return true;
+		}
+	}
+	else if (event->type() == QEvent::MouseMove)
+	{
+		const QMouseEvent* mouse_event = static_cast<QMouseEvent*>(event);
+		if (m_toolbar_drag_action && (mouse_event->buttons() & Qt::LeftButton) &&
+			(mouse_event->globalPosition().toPoint() - m_toolbar_drag_start_position).manhattanLength() >=
+				QApplication::startDragDistance())
+		{
+			QAction* dragged_action = m_toolbar_drag_action;
+			QDrag drag(m_ui.toolBar);
+			QMimeData* mime_data = new QMimeData();
+			mime_data->setData(TOOLBAR_ACTION_MIME_TYPE, dragged_action->objectName().toUtf8());
+			drag.setMimeData(mime_data);
+			if (QWidget* action_widget = m_ui.toolBar->widgetForAction(dragged_action))
+			{
+				const QRect icon_rect = getToolbarActionIconRect(dragged_action);
+				const QIcon::Mode icon_mode = dragged_action->isEnabled() ? QIcon::Normal : QIcon::Disabled;
+				const QIcon::State icon_state = dragged_action->isChecked() ? QIcon::On : QIcon::Off;
+				const QPixmap icon_pixmap = dragged_action->icon().pixmap(
+					icon_rect.size(), action_widget->devicePixelRatioF(), icon_mode, icon_state);
+				drag.setPixmap(icon_pixmap);
+				drag.setHotSpot(icon_pixmap.rect().center());
+			}
+			m_toolbar_drag_action = nullptr;
+			drag.exec(Qt::MoveAction);
+			m_toolbar_drop_indicator->hide();
+			return true;
+		}
+		if (watched == m_ui.toolBar && m_toolbar_drag_action)
+			return true;
+	}
+	else if (event->type() == QEvent::MouseButtonRelease)
+	{
+		const bool consume_event = (watched == m_ui.toolBar && m_toolbar_drag_action);
+		m_toolbar_drag_action = nullptr;
+		if (consume_event)
+			return true;
+	}
+	else if (watched == m_ui.toolBar && (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove))
+	{
+		QDropEvent* drag_event = static_cast<QDropEvent*>(event);
+		if (drag_event->mimeData()->hasFormat(TOOLBAR_ACTION_MIME_TYPE))
+		{
+			const QString action_name = QString::fromUtf8(drag_event->mimeData()->data(TOOLBAR_ACTION_MIME_TYPE));
+			for (QAction* action : m_toolbar_actions)
+			{
+				if (action->objectName() == action_name)
+				{
+					updateToolbarDropIndicator(drag_event->position().toPoint(), action);
+					break;
+				}
+			}
+			drag_event->acceptProposedAction();
+			return true;
+		}
+	}
+	else if (watched == m_ui.toolBar && event->type() == QEvent::DragLeave)
+	{
+		m_toolbar_drop_indicator->hide();
+	}
+	else if (watched == m_ui.toolBar && event->type() == QEvent::Drop)
+	{
+		QDropEvent* drop_event = static_cast<QDropEvent*>(event);
+		const QString action_name = QString::fromUtf8(drop_event->mimeData()->data(TOOLBAR_ACTION_MIME_TYPE));
+		QAction* dropped_action = nullptr;
+		for (QAction* action : m_toolbar_actions)
+		{
+			if (action->objectName() == action_name)
+			{
+				dropped_action = action;
+				break;
+			}
+		}
+
+		if (dropped_action)
+		{
+			const QPoint drop_position = drop_event->position().toPoint();
+			QAction* before_action = getToolbarDropBeforeAction(drop_position, dropped_action);
+			m_toolbar_drop_indicator->hide();
+			moveToolbarAction(dropped_action, before_action);
+			drop_event->acceptProposedAction();
+			return true;
+		}
+		m_toolbar_drop_indicator->hide();
+	}
+
+	return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::setupStatusBarWidgets()
 {
 	const bool status_bar_visible = Host::GetBaseBoolSettingValue("UI", "ShowStatusBar", true);
@@ -586,11 +986,15 @@ void MainWindow::setupStatusBarWidgets()
 	m_status_progress_widget->setMaximum(100);
 	m_status_progress_widget->hide();
 
-	m_status_verbose_widget = new QLabel(m_ui.statusBar);
+	m_status_verbose_widget = new StatusLabel(m_ui.statusBar);
 	m_status_verbose_widget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 	m_status_verbose_widget->setContentsMargins(10, 0, 10, 0);
 	m_status_verbose_widget->setFixedHeight(20);
 	m_status_verbose_widget->setMinimumWidth(20);
+	// Reserve the status row's game height even while all game fields are hidden.
+	m_ui.statusBar->addWidget(m_status_verbose_widget);
+	m_ui.statusBar->setMinimumHeight(m_ui.statusBar->sizeHint().height());
+	m_ui.statusBar->removeWidget(m_status_verbose_widget);
 	m_status_verbose_widget->hide();
 
 	m_status_renderer_widget = CreateStatusBarButton(m_ui.statusBar, QStringLiteral("brush-line"));
@@ -731,22 +1135,22 @@ void MainWindow::setupStatusBarWidgets()
 		updateStatusBarTooltips();
 	});
 
-	m_status_gpu_widget = new StatusBarLabel(m_ui.statusBar);
-	m_status_gpu_widget->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+	m_status_gpu_widget = new StatusLabel(m_ui.statusBar);
+	m_status_gpu_widget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 	m_status_gpu_widget->setContentsMargins(10, 0, 10, 0);
 	m_status_gpu_widget->setAlignment(Qt::AlignCenter);
 	m_status_gpu_widget->setFixedHeight(20);
 	m_status_gpu_widget->hide();
 
-	m_status_fps_widget = new QLabel(m_ui.statusBar);
-	m_status_fps_widget->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+	m_status_fps_widget = new StatusLabel(m_ui.statusBar);
+	m_status_fps_widget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 	m_status_fps_widget->setContentsMargins(10, 0, 10, 0);
 	m_status_fps_widget->setAlignment(Qt::AlignCenter);
 	m_status_fps_widget->setFixedHeight(20);
 	m_status_fps_widget->hide();
 
-	m_status_vps_widget = new QLabel(m_ui.statusBar);
-	m_status_vps_widget->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+	m_status_vps_widget = new StatusLabel(m_ui.statusBar);
+	m_status_vps_widget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 	m_status_vps_widget->setContentsMargins(10, 0, 10, 0);
 	m_status_vps_widget->setAlignment(Qt::AlignCenter);
 	m_status_vps_widget->setFixedHeight(20);
@@ -1009,12 +1413,13 @@ void MainWindow::connectSignals()
 	connect(m_ui.actionToolbarPowerOff, &QAction::triggered, this, [this]() { requestShutdown(true, true, EmuConfig.SaveStateOnShutdown); });
 	connect(m_ui.actionToolbarLoadState, &QAction::triggered, this, [this]() { m_ui.menuLoadState->exec(QCursor::pos()); });
 	connect(m_ui.actionToolbarSaveState, &QAction::triggered, this, [this]() { m_ui.menuSaveState->exec(QCursor::pos()); });
-	connect(m_ui.actionToolbarSettings, &QAction::triggered, this, &MainWindow::onSettingsTriggeredFromToolbar);
+	connect(m_ui.actionToolbarSettings, &QAction::triggered, [this]() { doSettings(); });
 	connect(m_ui.actionToolbarControllerSettings, &QAction::triggered,
 		[this]() { doControllerSettings(ControllerSettingsWindow::Category::GlobalSettings); });
 	connect(m_ui.actionToolbarHotkeySettings, &QAction::triggered,
 		[this]() { doControllerSettings(ControllerSettingsWindow::Category::HotkeySettings); });
 	connect(m_ui.actionToolbarScreenshot, &QAction::triggered, this, &MainWindow::onScreenshotActionTriggered);
+	connect(m_ui.actionToolbarRecenter, &QAction::triggered, this, &MainWindow::recenterWindow);
 	connect(m_ui.actionExit, &QAction::triggered, this, &MainWindow::close);
 	connect(m_ui.actionScreenshot, &QAction::triggered, this, &MainWindow::onScreenshotActionTriggered);
 	connect(m_ui.menuLoadState, &QMenu::aboutToShow, this, &MainWindow::onLoadStateMenuAboutToShow);
@@ -1040,6 +1445,8 @@ void MainWindow::connectSignals()
 	connect(m_ui.actionScanForNewGames, &QAction::triggered, [this]() { refreshGameList(false, true); });
 	connect(m_ui.actionRescanAllGames, &QAction::triggered, [this]() { refreshGameList(true, true); });
 	connect(m_ui.actionViewToolbar, &QAction::toggled, this, &MainWindow::onViewToolbarActionToggled);
+	connect(m_ui.actionViewFilterBar, &QAction::toggled, m_game_list_widget, &GameListWidget::setFilterBarVisible);
+	connect(m_game_list_widget, &GameListWidget::filterBarVisibilityChanged, m_ui.actionViewFilterBar, &QAction::setChecked);
 	connect(m_ui.actionViewLockToolbar, &QAction::toggled, this, &MainWindow::onViewLockToolbarActionToggled);
 	connect(m_ui.actionViewStatusBar, &QAction::toggled, this, &MainWindow::onViewStatusBarActionToggled);
 	connect(m_ui.actionViewGameList, &QAction::triggered, this, &MainWindow::onViewGameListActionTriggered);
@@ -1123,10 +1530,23 @@ void MainWindow::connectSignals()
 	// These need to be queued connections to stop crashing due to menus opening/closing and switching focus.
 	connect(m_game_list_widget, &GameListWidget::refreshProgress, this, &MainWindow::onGameListRefreshProgress);
 	connect(m_game_list_widget, &GameListWidget::refreshComplete, this, &MainWindow::onGameListRefreshComplete);
+	connect(m_game_list_widget, &GameListWidget::rescanRequested, this, [this]() {
+		if (m_ui.actionRescanAllGames->isEnabled())
+			m_ui.actionRescanAllGames->trigger(); }, Qt::QueuedConnection);
+	connect(m_game_list_widget, &GameListWidget::recenterRequested, this, [this]() {
+		if (m_game_list_widget->isVisible() && !isFullScreen())
+			recenterWindow(); }, Qt::QueuedConnection);
 	connect(m_game_list_widget, &GameListWidget::selectionChanged, this, &MainWindow::onGameListSelectionChanged, Qt::QueuedConnection);
 	connect(m_game_list_widget, &GameListWidget::entryActivated, this, &MainWindow::onGameListEntryActivated, Qt::QueuedConnection);
 	connect(m_game_list_widget, &GameListWidget::entryContextMenuRequested, this, &MainWindow::onGameListEntryContextMenuRequested,
 		Qt::QueuedConnection);
+	connect(m_game_list_widget, &GameListWidget::entryRenameRequested, this, [this](const QString& path) {
+		if (!isGameListFileInUse(path))
+			renameGameListEntryFile(path); }, Qt::QueuedConnection);
+	connect(m_game_list_widget, &GameListWidget::entryDeleteRequested, this, [this](const QString& path) {
+		if (!isGameListFileInUse(path))
+			deleteGameListEntryFile(path); }, Qt::QueuedConnection);
+	connect(m_game_list_widget, &GameListWidget::entryCopyFileNameRequested, this, &MainWindow::copyGameListEntryFileName);
 	connect(m_game_list_widget, &GameListWidget::addGameDirectoryRequested, this,
 		[this]() { getSettingsWindow()->getGameListSettingsWidget()->addSearchDirectory(this); });
 
@@ -1159,7 +1579,6 @@ void MainWindow::connectVMThreadSignals(EmuThread* thread)
 	connect(m_ui.actionToolbarReset, &QAction::triggered, this, &MainWindow::requestReset);
 	connect(m_ui.actionToolbarPause, &QAction::toggled, thread, &EmuThread::setVMPaused);
 	connect(m_ui.actionToolbarFullscreen, &QAction::triggered, thread, &EmuThread::toggleFullscreen);
-	connect(m_ui.actionToolbarRecenter, &QAction::triggered, this, &MainWindow::recenterWindow);
 	connect(m_ui.actionToggleSoftwareRendering, &QAction::triggered, thread, &EmuThread::toggleSoftwareRendering);
 	connect(m_ui.actionDebugger, &QAction::triggered, this, &MainWindow::openDebugger);
 	connect(m_ui.actionReloadPatches, &QAction::triggered, thread, &EmuThread::reloadPatches);
@@ -1541,18 +1960,6 @@ void MainWindow::onNetplayActiveChanged()
 	updateEmulationActions(s_vm_valid, s_vm_valid, false);
 }
 
-void MainWindow::onSettingsTriggeredFromToolbar()
-{
-	if (s_vm_valid)
-	{
-		m_settings_toolbar_menu->exec(QCursor::pos());
-	}
-	else
-	{
-		doSettings();
-	}
-}
-
 void MainWindow::saveStateToConfig()
 {
 	if (!isVisible())
@@ -1790,17 +2197,17 @@ void MainWindow::updateStatusBarWidgetVisibility()
 
 void MainWindow::setStatusVerboseText(const QString& text)
 {
-	m_status_verbose_widget->setText(text);
+	SetStatusLabelText(m_status_verbose_widget, text);
 }
 
 void MainWindow::setStatusRendererText(const QString& text)
 {
-	m_status_renderer_widget->setText(text);
+	SetStatusLabelText(m_status_renderer_widget, text);
 }
 
 void MainWindow::setStatusResolutionText(const QString& text)
 {
-	m_status_resolution_widget->setText(text);
+	SetStatusLabelText(m_status_resolution_widget, text);
 }
 
 void MainWindow::toggleMute()
@@ -1824,17 +2231,17 @@ void MainWindow::setStatusVolume(int volume, bool muted)
 
 void MainWindow::setStatusGPUText(const QString& text)
 {
-	m_status_gpu_widget->setText(text);
+	SetStatusLabelText(m_status_gpu_widget, text);
 }
 
 void MainWindow::setStatusFPSText(const QString& text)
 {
-	m_status_fps_widget->setText(text);
+	SetStatusLabelText(m_status_fps_widget, text);
 }
 
 void MainWindow::setStatusVPSText(const QString& text)
 {
-	m_status_vps_widget->setText(text);
+	SetStatusLabelText(m_status_vps_widget, text);
 }
 
 void MainWindow::setStatusSpeedText(const QString& text, bool live_match)
@@ -2417,12 +2824,18 @@ void MainWindow::requestExit(bool allow_confirm)
 
 void MainWindow::checkForSettingChanges()
 {
+	reloadHotkeyBindings();
 	if (m_display_surface)
 		updateDisplayWidgetCursor();
 
 	updateWindowState();
 
 	LogWindow::updateSettings();
+}
+
+void MainWindow::reloadHotkeyBindings()
+{
+	m_game_list_widget->reloadHotkeyBindings();
 }
 
 std::optional<WindowInfo> MainWindow::getWindowInfo()
@@ -2524,7 +2937,20 @@ void MainWindow::onGameListEntryContextMenuRequested(const QPoint& point)
 		connect(menu.addAction(tr("Exclude From List")), &QAction::triggered,
 			[this, entry]() { getSettingsWindow()->getGameListSettingsWidget()->addExcludedPath(entry->path); });
 
-		const time_t entry_played_time = GameList::GetCachedPlayedTimeForSerial(entry->serial);
+		const QString file_path = QString::fromStdString(entry->path);
+		const bool file_in_use = isGameListFileInUse(file_path);
+		action = menu.addAction(tr("Rename..."));
+		action->setEnabled(!file_in_use);
+		connect(action, &QAction::triggered, [this, file_path]() { renameGameListEntryFile(file_path); });
+
+		action = menu.addAction(tr("Delete..."));
+		action->setEnabled(!file_in_use);
+		connect(action, &QAction::triggered, [this, file_path]() { deleteGameListEntryFile(file_path); });
+
+		connect(menu.addAction(tr("Copy File Name")), &QAction::triggered,
+			[this, file_path]() { copyGameListEntryFileName(file_path); });
+
+		const time_t entry_played_time = GameList::GetCachedPlayedTimeForSerial(entry->serial, entry->crc);
 		// Best two options given zero play time are to grey this out or to not show it at all.
 		if (entry_played_time)
 			connect(menu.addAction(tr("Reset Play Time")), &QAction::triggered, [this, entry, entry_played_time]() { clearGameListEntryPlayTime(*entry, entry_played_time); });
@@ -2596,8 +3022,12 @@ void MainWindow::onGameListEntryContextMenuRequested(const QPoint& point)
 
 void MainWindow::onStartFileActionTriggered()
 {
+	const std::string start_file_directory = Host::GetBaseStringSettingValue("Folders", "StartFile");
+	const QString directory = (!start_file_directory.empty() && FileSystem::DirectoryExists(start_file_directory.c_str())) ?
+	                              QString::fromStdString(start_file_directory) :
+	                              QString();
 	const QString path(
-		QDir::toNativeSeparators(QFileDialog::getOpenFileName(this, tr("Start File"), QString(), tr(OPEN_FILE_FILTER), nullptr)));
+		QDir::toNativeSeparators(QFileDialog::getOpenFileName(this, tr("Start File"), directory, tr(OPEN_FILE_FILTER), nullptr)));
 	if (path.isEmpty())
 		return;
 
@@ -2856,6 +3286,12 @@ void MainWindow::onToolsEditCheatsPatchesTriggered(bool cheats)
 		return;
 
 	const std::string path = Patch::GetPnachFilename(s_current_disc_serial.toStdString(), s_current_running_crc, cheats);
+	if (path.empty())
+	{
+		QMessageBox::critical(this, tr("Registered Content Unavailable"),
+			tr("The registered content file is missing or duplicated in the configured additional content folders."));
+		return;
+	}
 	if (!FileSystem::FileExists(path.c_str()))
 	{
 		if (QMessageBox::question(this, tr("Confirm File Creation"),
@@ -2952,6 +3388,7 @@ void MainWindow::onInputRecNewActionTriggered()
 		Host::RunOnCPUThread(
 			[filePath = dlg.getFilePath(), fromSavestate = dlg.getInputRecType() == InputRecording::Type::FROM_SAVESTATE,
 				authorName = dlg.getAuthorName()]() {
+				g_InputRecording.setOSDMessagesEnabled(true);
 				if (g_InputRecording.create(filePath, fromSavestate, authorName))
 				{
 					QtHost::RunOnUIThread([]() {
@@ -2986,6 +3423,7 @@ void MainWindow::onInputRecPlayActionTriggered()
 	}
 
 	QFileDialog dialog(this);
+	dialog.setDirectory(QString::fromStdString(EmuFolders::InputRecordings));
 	dialog.setFileMode(QFileDialog::ExistingFile);
 	dialog.setWindowTitle(tr("Select a File"));
 	dialog.setNameFilter(tr("Input Recording Files (*.p2m2)"));
@@ -3011,6 +3449,7 @@ void MainWindow::onInputRecPlayActionTriggered()
 			m_ui.actionInputRecStop->setEnabled(false);
 		}
 		Host::RunOnCPUThread([filename = QDir::toNativeSeparators(fileNames.first()).toStdString()]() {
+			g_InputRecording.setOSDMessagesEnabled(true);
 			if (g_InputRecording.play(filename))
 			{
 				QtHost::RunOnUIThread([]() {
@@ -3080,6 +3519,7 @@ void MainWindow::onVMStarting()
 
 void MainWindow::onVMStarted()
 {
+	reloadHotkeyBindings();
 	s_vm_valid = true;
 	m_was_disc_change_request = false;
 	updateEmulationActions(true, true, false);
@@ -3117,6 +3557,10 @@ void MainWindow::onVMPaused()
 
 void MainWindow::onVMResumed()
 {
+	const bool input_recording_active = g_InputRecording.isActive();
+	m_ui.actionInputRecNew->setEnabled(!input_recording_active);
+	m_ui.actionInputRecStop->setEnabled(input_recording_active);
+
 	// update UI
 	{
 		QSignalBlocker sb(m_ui.actionPause);
@@ -3142,6 +3586,7 @@ void MainWindow::onVMResumed()
 
 void MainWindow::onVMStopped()
 {
+	reloadHotkeyBindings();
 	s_vm_valid = false;
 	s_vm_paused = false;
 
@@ -3203,6 +3648,10 @@ void MainWindow::showEvent(QShowEvent* event)
 	if (isShowingGameList())
 		m_game_list_widget->resizeTableViewColumnsToFit();
 
+#ifdef _WIN32
+	updateSideFrameMargins(true);
+#endif
+
 #ifdef ENABLE_RAINTEGRATION
 	if (Achievements::IsUsingRAIntegration())
 		Achievements::RAIntegration::MainWindowChanged((void*)winId());
@@ -3247,6 +3696,11 @@ void MainWindow::changeEvent(QEvent* event)
 
 	if (event->type() == QEvent::ActivationChange)
 		m_game_list_widget->updateCustomBackgroundState();
+
+#ifdef _WIN32
+	if (event->type() == QEvent::WindowStateChange && QtHost::ShouldHideSideFrames())
+		QTimer::singleShot(0, this, [this]() { updateSideFrameMargins(true); });
+#endif
 }
 
 static QString getFilenameFromMimeData(const QMimeData* md)
@@ -3268,7 +3722,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event)
 	const std::string filename(getFilenameFromMimeData(event->mimeData()).toStdString());
 
 	// allow save states being dragged in
-	if (!VMManager::IsLoadableFileName(filename) && !VMManager::IsSaveStateFileName(filename))
+	if (!VMManager::IsLoadableFileName(filename) && !VMManager::IsSaveStatePath(filename))
 		return;
 
 	event->acceptProposedAction();
@@ -3292,7 +3746,7 @@ bool MainWindow::startFile(const QString& filename)
 
 	std::string filename_str = filename.toStdString();
 
-	if (VMManager::IsSaveStateFileName(filename_str))
+	if (VMManager::IsSaveStatePath(filename_str))
 	{
 		// can't load a save state without a current VM
 		if (s_vm_valid)
@@ -3349,6 +3803,11 @@ void MainWindow::moveEvent(QMoveEvent* event)
 
 	if (g_log_window && g_log_window->isAttachedToMainWindow())
 		g_log_window->reattachToMainWindow();
+
+#ifdef _WIN32
+	if (QtHost::ShouldHideSideFrames() && !m_side_frame_margins_set)
+		QTimer::singleShot(0, this, [this]() { updateSideFrameMargins(false); });
+#endif
 }
 
 void MainWindow::setToolbarStyle(Qt::ToolButtonStyle style)
@@ -3380,6 +3839,11 @@ void MainWindow::resizeEvent(QResizeEvent* event)
 
 	if (g_log_window && g_log_window->isAttachedToMainWindow())
 		g_log_window->reattachToMainWindow();
+
+#ifdef _WIN32
+	if (QtHost::ShouldHideSideFrames() && !m_side_frame_margins_set)
+		QTimer::singleShot(0, this, [this]() { updateSideFrameMargins(false); });
+#endif
 }
 
 void MainWindow::registerForDeviceNotifications()
@@ -3414,12 +3878,112 @@ void MainWindow::unregisterForDeviceNotifications()
 
 #ifdef _WIN32
 
+// Qt's Windows window interface (qpa/qplatformwindow_p.h), declared here because the Windows build has no
+// private Qt include paths. Qt matches it by name and revision and returns null if either changes.
+namespace QNativeInterface::Private
+{
+	struct Q_GUI_EXPORT QWindowsWindow
+	{
+		QT_DECLARE_NATIVE_INTERFACE(QWindowsWindow, 1, QWindow)
+
+		virtual void setHasBorderInFullScreen(bool border) = 0;
+		virtual bool hasBorderInFullScreen() const = 0;
+
+		virtual QMargins customMargins() const = 0;
+		virtual void setCustomMargins(const QMargins& margins) = 0;
+	};
+} // namespace QNativeInterface::Private
+
+void MainWindow::updateSideFrameMargins(bool remeasure)
+{
+	// -no-side-frames: the window keeps its caption but has no left, right or bottom non-client area, so its client
+	// area, its window rect and the frame DWM reports are the same on those sides. DWM always draws the visible frame
+	// outside whatever non-client area remains, so all of it goes, invisible resize borders included. The amounts
+	// are measured from the standard frame at the current DPI; Qt's custom margins tell Qt the same, so its layout
+	// fills the client area.
+	if (!QtHost::ShouldHideSideFrames() || (m_side_frame_margins_set && !remeasure))
+		return;
+	QWindow* const window = windowHandle();
+	auto* const native = window ? window->nativeInterface<QNativeInterface::Private::QWindowsWindow>() : nullptr;
+	if (!native)
+	{
+		Console.Warning("-no-side-frames: Qt's Windows window interface is unavailable.");
+		return;
+	}
+
+	// Clear the margins and recalculate the standard frame before measuring it.
+	const HWND hwnd = reinterpret_cast<HWND>(winId());
+	static constexpr UINT FRAME_CHANGED = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+	m_side_frame_margins = QMargins();
+	m_side_frame_margins_set = false;
+	native->setCustomMargins(QMargins());
+	SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, FRAME_CHANGED);
+	if (isMaximized() || isFullScreen() || !isVisible())
+		return;
+
+	const auto client_on_screen = [hwnd](RECT* rect) {
+		if (!GetClientRect(hwnd, rect))
+			return false;
+		POINT top_left = {rect->left, rect->top};
+		POINT bottom_right = {rect->right, rect->bottom};
+		ClientToScreen(hwnd, &top_left);
+		ClientToScreen(hwnd, &bottom_right);
+		*rect = {top_left.x, top_left.y, bottom_right.x, bottom_right.y};
+		return true;
+	};
+	RECT outer, client;
+	if (!GetWindowRect(hwnd, &outer) || !client_on_screen(&client))
+		return;
+	const int left = client.left - outer.left;
+	const int right = outer.right - client.right;
+	const int bottom = outer.bottom - client.bottom;
+	if (left <= 0 || right <= 0 || bottom <= 0 || left > 64 || right > 64 || bottom > 64)
+	{
+		Console.Warning(fmt::format("-no-side-frames: unexpected standard frame {},{},{}.", left, right, bottom));
+		return;
+	}
+
+	// The WM_NCCALCSIZE handler below removes the side and bottom non-client area; Qt's custom margins tell Qt.
+	m_side_frame_margins = QMargins(left, 0, right, bottom);
+	m_side_frame_margins_set = true;
+	native->setCustomMargins(QMargins(-left, 0, -right, -bottom));
+	SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, FRAME_CHANGED);
+
+	// Report the outcome as measured: client area, window rect and DWM frame.
+	RECT applied_outer = {}, applied_client = {}, applied_frame = {};
+	GetWindowRect(hwnd, &applied_outer);
+	client_on_screen(&applied_client);
+	DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &applied_frame, sizeof(applied_frame));
+	const QMargins qt_margins = native->customMargins();
+	Console.WriteLn(fmt::format("-no-side-frames: removed {},{},{}; client ({},{},{},{}), window ({},{},{},{}), "
+								"frame ({},{},{},{}), Qt margins {},{},{},{}.",
+		left, right, bottom, applied_client.left, applied_client.top, applied_client.right, applied_client.bottom,
+		applied_outer.left, applied_outer.top, applied_outer.right, applied_outer.bottom, applied_frame.left,
+		applied_frame.top, applied_frame.right, applied_frame.bottom, qt_margins.left(), qt_margins.top(),
+		qt_margins.right(), qt_margins.bottom()));
+}
+
 bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
 {
 	static constexpr const char win_type[] = "windows_generic_MSG";
 	if (eventType == QByteArray(win_type, sizeof(win_type) - 1))
 	{
 		const MSG* msg = static_cast<const MSG*>(message);
+		if (msg->message == WM_DPICHANGED && QtHost::ShouldHideSideFrames())
+			QTimer::singleShot(0, this, [this]() { updateSideFrameMargins(true); });
+
+		// -no-side-frames: keep the standard caption but give the window no side or bottom non-client area.
+		if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE && !m_side_frame_margins.isNull())
+		{
+			RECT& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam)->rgrc[0];
+			const RECT window = client;
+			*result = DefWindowProcW(msg->hwnd, WM_NCCALCSIZE, msg->wParam, msg->lParam);
+			client.left = window.left;
+			client.right = window.right;
+			client.bottom = window.bottom;
+			return true;
+		}
+
 		if (msg->message == WM_DEVICECHANGE && msg->wParam == DBT_DEVNODES_CHANGED)
 		{
 			g_emu_thread->reloadInputDevices();
@@ -3724,11 +4288,12 @@ void MainWindow::centerMainWindow()
 	}
 }
 
-void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool center_window, bool game_list)
+void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_center, bool game_list)
 {
 	if (game_list ? !m_game_list_widget->isVisible() : !m_display_surface)
 		return;
 
+	const bool center_window = force_center || QtHost::ShouldCenterDisplayWindow();
 	layout()->activate();
 
 	width = std::max(width, 1);
@@ -4111,6 +4676,8 @@ void MainWindow::doControllerSettings(ControllerSettingsWindow::Category categor
 
 	if (!m_controller_settings_window->isVisible())
 	{
+		if (s_vm_valid || !VMManager::GetDefaultInputProfileName().empty())
+			m_controller_settings_window->selectActiveProfile();
 		m_controller_settings_window->show();
 	}
 	else
@@ -4220,7 +4787,8 @@ void MainWindow::startGameListEntry(const GameList::Entry& entry, std::optional<
 	if (save_slot.has_value() && !entry.serial.empty())
 	{
 		std::string state_filename = VMManager::GetSaveStateFileName(entry.serial.c_str(), entry.crc, save_slot.value(), load_backup);
-		if (!FileSystem::FileExists(state_filename.c_str()))
+		// A zip file under the NA2.28 app, a directory otherwise.
+		if (!FileSystem::FileExists(state_filename.c_str()) && !FileSystem::DirectoryExists(state_filename.c_str()))
 		{
 			QMessageBox::critical(this, tr("Error"), tr("This save state does not exist."));
 			return;
@@ -4281,6 +4849,68 @@ void MainWindow::setGameListEntryCoverImage(const GameList::Entry& entry)
 	m_game_list_widget->refreshGridCovers();
 }
 
+void MainWindow::copyGameListEntryFileName(const QString& path)
+{
+	QGuiApplication::clipboard()->setText(QFileInfo(path).fileName());
+}
+
+void MainWindow::renameGameListEntryFile(const QString& path)
+{
+	const QFileInfo info(path);
+	bool accepted = false;
+	const QString name = QInputDialog::getText(this, tr("Rename Game File"), tr("File name (including extension):"),
+		QLineEdit::Normal, info.fileName(), &accepted);
+	if (!accepted || name == info.fileName())
+		return;
+
+	if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") ||
+		name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\')) || QFileInfo(name).fileName() != name)
+	{
+		QMessageBox::critical(this, tr("Rename Game File"), tr("Enter a file name without a directory path."));
+		return;
+	}
+	if (isGameListFileInUse(path))
+	{
+		QMessageBox::critical(this, tr("Rename Game File"), tr("This file is currently in use by the running game."));
+		return;
+	}
+
+	QFile file(path);
+	if (!file.rename(info.dir().filePath(name)))
+	{
+		QMessageBox::critical(this, tr("Rename Game File"), tr("Failed to rename the file:\n\n%1").arg(file.errorString()));
+		return;
+	}
+
+	refreshGameList(false, false);
+}
+
+void MainWindow::deleteGameListEntryFile(const QString& path)
+{
+	QMessageBox confirmation(QMessageBox::Warning, tr("Delete Game File"),
+		tr("Move this game file to the trash?\n\n%1").arg(QDir::toNativeSeparators(path)),
+		QMessageBox::Yes | QMessageBox::No, this);
+	confirmation.setTextFormat(Qt::PlainText);
+	confirmation.setDefaultButton(QMessageBox::No);
+	if (confirmation.exec() != QMessageBox::Yes)
+		return;
+
+	if (isGameListFileInUse(path))
+	{
+		QMessageBox::critical(this, tr("Delete Game File"), tr("This file is currently in use by the running game."));
+		return;
+	}
+
+	QFile file(path);
+	if (!file.moveToTrash())
+	{
+		QMessageBox::critical(this, tr("Delete Game File"), tr("Failed to move the file to the trash:\n\n%1").arg(file.errorString()));
+		return;
+	}
+
+	refreshGameList(false, false);
+}
+
 void MainWindow::clearGameListEntryPlayTime(const GameList::Entry& entry, const time_t entry_played_time)
 {
 	if (QMessageBox::question(this, tr("Confirm Reset"),
@@ -4290,7 +4920,7 @@ void MainWindow::clearGameListEntryPlayTime(const GameList::Entry& entry, const 
 					QString::fromStdString(GameList::FormatTimespan(entry_played_time, true))),
 			(QMessageBox::Yes | QMessageBox::No), QMessageBox::No) == QMessageBox::Yes)
 	{
-		GameList::ClearPlayedTimeForSerial(entry.serial);
+		GameList::ClearPlayedTimeForSerial(entry.serial, entry.crc);
 		m_game_list_widget->refresh(false, false);
 	}
 }
@@ -4419,8 +5049,11 @@ std::optional<bool> MainWindow::promptForResumeState(const QString& save_state_p
 	}
 	else if (delboot == clicked)
 	{
-		if (!QFile::remove(save_state_path))
-			QMessageBox::critical(this, tr("Error"), tr("Failed to delete save state file '%1'.").arg(save_state_path));
+		const std::string path = save_state_path.toStdString();
+		const bool deleted = FileSystem::DirectoryExists(path.c_str()) ? FileSystem::RecursiveDeleteDirectory(path.c_str()) :
+																		  FileSystem::DeleteFilePath(path.c_str());
+		if (!deleted)
+			QMessageBox::critical(this, tr("Error"), tr("Failed to delete save state directory '%1'.").arg(save_state_path));
 
 		return false;
 	}
@@ -4478,10 +5111,10 @@ void MainWindow::populateLoadStateMenu(QMenu* menu, const QString& filename, con
 	const bool is_right_click_menu = (menu != m_ui.menuLoadState);
 	bool has_any_states = false;
 
-	QAction* action = menu->addAction(is_right_click_menu ? tr("Load State File...") : tr("Load From File..."));
+	QAction* action = menu->addAction(is_right_click_menu ? tr("Load State Directory...") : tr("Load From Directory..."));
 	connect(action, &QAction::triggered, [this, filename]() {
-		const QString path = QDir::toNativeSeparators(QFileDialog::getOpenFileName(this,
-			tr("Select Save State File"), QString(), tr("Save States (*.p2s *.p2s.backup)")));
+		const QString path = QDir::toNativeSeparators(
+			QFileDialog::getExistingDirectory(this, tr("Select Save State Directory")));
 		if (path.isEmpty())
 			return;
 
@@ -4507,7 +5140,7 @@ void MainWindow::populateLoadStateMenu(QMenu* menu, const QString& filename, con
 		}
 	}
 
-	for (s32 i = 1; i <= VMManager::NUM_SAVE_STATE_SLOTS; i++)
+	for (s32 i = 1; i <= VMManager::GetSaveStateSlotCount(); i++)
 	{
 		FILESYSTEM_STAT_DATA sd;
 		state_filename = VMManager::GetSaveStateFileName(game_serial_utf8.constData(), crc, i);
@@ -4519,7 +5152,7 @@ void MainWindow::populateLoadStateMenu(QMenu* menu, const QString& filename, con
 		has_any_states = true;
 	}
 
-	for (s32 i = 1; i <= VMManager::NUM_SAVE_STATE_SLOTS; i++)
+	for (s32 i = 1; i <= VMManager::GetSaveStateSlotCount(); i++)
 	{
 		FILESYSTEM_STAT_DATA sd;
 		state_filename = VMManager::GetSaveStateFileName(game_serial_utf8.constData(), crc, i, true);
@@ -4542,7 +5175,8 @@ void MainWindow::populateLoadStateMenu(QMenu* menu, const QString& filename, con
 				return;
 			}
 
-			const u32 deleted = VMManager::DeleteSaveStates(serial.toUtf8().constData(), crc, true);
+			u32 deleted = 0;
+			Host::RunOnCPUThread([&]() { deleted = VMManager::DeleteSaveStates(serial.toUtf8().constData(), crc, true); }, true);
 			QMessageBox::information(this, tr("Delete Save States"), tr("%n save states deleted.", "", deleted));
 		});
 	}
@@ -4553,9 +5187,9 @@ void MainWindow::populateSaveStateMenu(QMenu* menu, const QString& serial, quint
 	if (serial.isEmpty())
 		return;
 
-	connect(menu->addAction(tr("Save To File...")), &QAction::triggered, [this]() {
+	connect(menu->addAction(tr("Save To Directory...")), &QAction::triggered, [this]() {
 		const QString path = QDir::toNativeSeparators(QFileDialog::getSaveFileName(
-			this, tr("Select Save State File"), QString(), tr("Save States (*.p2s)")));
+			this, tr("Select Save State Directory"), QString(), tr("Save State Directory (*)")));
 		if (path.isEmpty())
 			return;
 
@@ -4565,7 +5199,7 @@ void MainWindow::populateSaveStateMenu(QMenu* menu, const QString& serial, quint
 	menu->addSeparator();
 
 	const QByteArray game_serial_utf8(serial.toUtf8());
-	for (s32 i = 1; i <= VMManager::NUM_SAVE_STATE_SLOTS; i++)
+	for (s32 i = 1; i <= VMManager::GetSaveStateSlotCount(); i++)
 	{
 		std::string filename(VMManager::GetSaveStateFileName(game_serial_utf8.constData(), crc, i));
 		FILESYSTEM_STAT_DATA sd;

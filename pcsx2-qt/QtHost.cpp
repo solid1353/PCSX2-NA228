@@ -33,7 +33,11 @@
 #include "pcsx2/Input/InputManager.h"
 #include "pcsx2/MTGS.h"
 #include "pcsx2/PerformanceMetrics.h"
+#include "pcsx2/Patch.h"
 #include "pcsx2/Recording/InputRecording.h"
+#include "pcsx2/Recording/CaptureScript.h"
+#include "pcsx2/SaveState.h"
+#include "pcsx2/SIO/Sio.h"
 #include "pcsx2/SPU2/spu2.h"
 #include "pcsx2/NA228Detection.h"
 #include "pcsx2/Netplay.h"
@@ -50,7 +54,10 @@
 #include "common/StringUtil.h"
 #include "common/Timer.h"
 
+#include <QtCore/QDir>
+#include <QtCore/QFile>
 #include <QtCore/QTimer>
+#include <QtCore/QFileInfo>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QFileDialog>
@@ -62,6 +69,17 @@
 #include <algorithm>
 #include <cmath>
 #include <csignal>
+#include <ctime>
+#include <limits>
+
+#ifdef _WIN32
+#include "common/RedtapeWindows.h"
+#include <tlhelp32.h>
+#elif defined(__APPLE__)
+#include <libproc.h>
+#include <strings.h>
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -126,6 +144,10 @@ static std::array<std::string, 2> s_netplay_players;
 // A PCSX2 input recording an offline game records into, or plays back, from power-on, once its VM starts.
 static std::string s_input_recording;
 static bool s_input_recording_plays = false;
+static bool s_agent_replay_mode = false;
+static bool s_input_recording_video_requested = false;
+static bool s_capture_script_requested = false;
+static bool s_pine_port_overridden = false;
 // Where Qt's messages go when PCSX2 doesn't take them.
 static QtMessageHandler s_qt_message_handler = nullptr;
 
@@ -174,13 +196,19 @@ static quint64 s_na228_owner = 0;
 static std::string s_audio_devices_file;
 static bool s_start_big_picture_mode = false;
 static bool s_start_fullscreen = false;
+static bool s_center_display_window = false;
+static bool s_no_recenter = false;
+static bool s_no_side_frames = false;
+static float s_center_display_window_aspect_ratio = 0.0f;
+static constexpr s32 CENTERED_DISPLAY_ASPECT_RATIO_HEIGHT = 10000;
 static bool s_test_config_and_exit = false;
 static bool s_run_setup_wizard = false;
 static bool s_cleanup_after_update = false;
 static bool s_boot_and_debug = false;
-static bool s_no_recenter = false;
-static float s_center_display_window_aspect_ratio = 0.0f;
-static constexpr s32 CENTERED_DISPLAY_ASPECT_RATIO_HEIGHT = 10000;
+static std::optional<LimiterModeType> s_timed_limiter_mode;
+static int s_timed_limiter_duration_ms = 0;
+static std::optional<u64> s_unlimited_frame_count;
+static LimiterModeType s_unlimited_frame_fallback_mode = LimiterModeType::Nominal;
 static std::atomic_int s_vm_locked_with_dialog = 0;
 static std::string s_clipboard_cache;
 static std::mutex s_clipboard_cache_mutex;
@@ -298,6 +326,31 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 		return;
 	}
 
+	if (s_agent_replay_mode)
+	{
+		boot_params->start_turbo = false;
+		boot_params->start_unlimited = false;
+	}
+	else if (s_timed_limiter_mode.has_value())
+	{
+		m_timed_limiter_timer->stop();
+		boot_params->start_turbo = (s_timed_limiter_mode.value() == LimiterModeType::Turbo);
+		boot_params->start_unlimited = (s_timed_limiter_mode.value() == LimiterModeType::Unlimited);
+	}
+	else if (s_unlimited_frame_count.has_value())
+	{
+		boot_params->start_turbo = false;
+		boot_params->start_unlimited = true;
+		boot_params->start_unlimited_frame_count = s_unlimited_frame_count;
+		boot_params->unlimited_frame_fallback_mode = s_unlimited_frame_fallback_mode;
+	}
+	else if (!boot_params->start_turbo.has_value() && !boot_params->start_unlimited.has_value() &&
+			 Host::GetBaseBoolSettingValue("Framerate", "StartInUnlimitedMode", false))
+	{
+		boot_params->start_unlimited = true;
+		boot_params->unlimited_on_reset = true;
+	}
+
 	// Determine whether to start fullscreen or not.
 	m_is_rendering_to_main = shouldRenderToMain();
 	if (boot_params->fullscreen.has_value())
@@ -314,14 +367,72 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 		});
 	};
 
-	auto done_callback = [](VMBootResult result, const Error& error) {
+	std::string input_recording;
+	if (!boot_params->input_recording.empty())
+		input_recording = EmuFolders::ResolveInputRecordingPath(boot_params->input_recording);
+	const std::string input_recording_capture_directory = boot_params->input_recording_capture_directory;
+	const bool capture_input_recording = boot_params->input_recording_capture_mode.has_value() ||
+		!input_recording_capture_directory.empty() || !boot_params->input_recording_capture_markers.empty();
+	const InputRecordingCaptureMode input_recording_capture_mode =
+		boot_params->input_recording_capture_mode.value_or(InputRecordingCaptureMode::Full);
+	const InputRecordingCaptureMarkerRanges input_recording_capture_markers =
+		boot_params->input_recording_capture_markers;
+	const bool create_input_recording = boot_params->create_input_recording;
+	const std::string input_recording_video = boot_params->input_recording_video;
+	const auto input_recording_video_frames = boot_params->input_recording_video_frames;
+	auto done_callback = [input_recording, input_recording_capture_directory, capture_input_recording, input_recording_capture_mode,
+							 input_recording_capture_markers, create_input_recording, input_recording_video,
+							 input_recording_video_frames](VMBootResult result, const Error& error) {
 		if (result != VMBootResult::StartupSuccess)
 		{
+			if (!input_recording_video.empty() || s_capture_script_requested)
+			{
+				Console.Error("Recording capture failed to boot: %s", error.GetDescription().c_str());
+				g_emu_thread->getEventLoop()->quit();
+				Host::RequestExitApplication(false);
+				return;
+			}
 			Host::ReportErrorAsync(TRANSLATE_STR("QtHost", "Startup Error"), error.GetDescription());
 			return;
 		}
+		// Launch-started recording, replay, and capture sessions stay console-only for their whole life.
+		g_InputRecording.setOSDMessagesEnabled(false);
+		if (!input_recording.empty())
+		{
+			const bool started = create_input_recording ? g_InputRecording.create(input_recording, false, std::string()) :
+			                                              g_InputRecording.play(input_recording, capture_input_recording,
+															  input_recording_capture_directory, input_recording_capture_mode,
+															  input_recording_capture_markers, input_recording_video, input_recording_video_frames);
+			if (!started)
+			{
+				if (!input_recording_video.empty())
+				{
+					Console.Error("Input recording video capture failed to start replay.");
+					VMManager::Shutdown(false);
+					g_emu_thread->getEventLoop()->quit();
+					Host::RequestExitApplication(false);
+					return;
+				}
+				Host::ReportErrorAsync(TRANSLATE_STR("QtHost", "Input Recording Error"),
+					create_input_recording ? TRANSLATE_STR("QtHost", "Failed to start power-on input recording.") :
+											 TRANSLATE_STR("QtHost", "Failed to start input recording replay."));
+				VMManager::Shutdown(false);
+				g_emu_thread->getEventLoop()->quit();
+				return;
+			}
+		}
 
-		if (!Host::GetBoolSettingValue("UI", "StartPaused", false))
+		if (s_capture_script_requested)
+		{
+			CaptureScript::Runtime::Start(s_batch_mode);
+			if (VMManager::GetState() == VMState::Stopping)
+			{
+				g_emu_thread->getEventLoop()->quit();
+				return;
+			}
+		}
+
+		if (s_capture_script_requested || !input_recording_video.empty() || (!s_agent_replay_mode && !Host::GetBoolSettingValue("UI", "StartPaused", false)))
 		{
 			// This will come back and call OnVMResumed().
 			VMManager::SetState(VMState::Running);
@@ -332,6 +443,8 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 			g_emu_thread->redrawDisplayWindow();
 			Host::OnVMPaused();
 		}
+
+		g_emu_thread->startTimedLimiterTimer();
 
 		g_emu_thread->getEventLoop()->quit();
 	};
@@ -483,6 +596,7 @@ void EmuThread::run()
 
 	// Start background polling because the VM won't do it for us.
 	createBackgroundControllerPollTimer();
+	createTimedLimiterTimer();
 	startBackgroundControllerPollTimer();
 
 	// Main CPU thread loop.
@@ -520,6 +634,7 @@ void EmuThread::run()
 	// Teardown in reverse order.
 	stopBackgroundControllerPollTimer();
 	destroyBackgroundControllerPollTimer();
+	destroyTimedLimiterTimer();
 	VMManager::Internal::CPUThreadShutdown();
 
 	// Move back to the UI thread, since we're no longer running.
@@ -529,6 +644,7 @@ void EmuThread::run()
 
 void EmuThread::destroyVM()
 {
+	m_timed_limiter_timer->stop();
 	m_last_speed = 0.0f;
 	m_last_live_match = false;
 	m_last_gpu_usage = 0.0f;
@@ -581,6 +697,33 @@ void EmuThread::stopBackgroundControllerPollTimer()
 void EmuThread::doBackgroundControllerPoll()
 {
 	VMManager::IdlePollUpdate();
+}
+
+void EmuThread::createTimedLimiterTimer()
+{
+	pxAssert(!m_timed_limiter_timer);
+	m_timed_limiter_timer = new QTimer(this);
+	m_timed_limiter_timer->setSingleShot(true);
+	m_timed_limiter_timer->setTimerType(Qt::PreciseTimer);
+	connect(m_timed_limiter_timer, &QTimer::timeout, this, []() {
+		if (VMManager::HasValidVM() && s_timed_limiter_mode.has_value() &&
+			VMManager::GetLimiterMode() == s_timed_limiter_mode.value())
+		{
+			VMManager::SetLimiterMode(LimiterModeType::Nominal);
+		}
+	});
+}
+
+void EmuThread::destroyTimedLimiterTimer()
+{
+	delete m_timed_limiter_timer;
+	m_timed_limiter_timer = nullptr;
+}
+
+void EmuThread::startTimedLimiterTimer()
+{
+	if (s_timed_limiter_mode.has_value())
+		m_timed_limiter_timer->start(s_timed_limiter_duration_ms);
 }
 
 void EmuThread::toggleFullscreen()
@@ -809,6 +952,8 @@ void EmuThread::reloadInputBindings()
 	}
 
 	VMManager::ReloadInputBindings();
+	if (g_main_window)
+		QMetaObject::invokeMethod(g_main_window, &MainWindow::reloadHotkeyBindings, Qt::QueuedConnection);
 }
 
 void EmuThread::reloadInputDevices()
@@ -931,6 +1076,7 @@ void EmuThread::onApplicationStateChanged(Qt::ApplicationState state)
 			m_was_paused_by_focus_loss = true;
 			VMManager::SetPaused(true);
 		}
+		VMManager::Internal::CancelFrameAdvanceHotkeyHold();
 
 		// Clear the state of all keyboard binds.
 		// That way, if we had a key held down, and lost focus, the bind won't be stuck enabled because we never
@@ -1081,6 +1227,11 @@ void Host::OnVMStarted()
 	}
 }
 
+void Host::OnVMRestarted()
+{
+	g_emu_thread->startTimedLimiterTimer();
+}
+
 void Host::OnVMDestroyed()
 {
 	s_center_display_window_aspect_ratio = 0.0f;
@@ -1176,7 +1327,7 @@ void EmuThread::updatePerformanceMetrics(bool force)
 	const float present_aspect_ratio = GSGetPresentAspectRatio();
 	// Sizes and recenters the window, like the recenter hotkey, on every game start and later aspect-ratio change.
 	// Waits for a running VM, since settings are applied during boot before its window exists.
-	if (!s_no_recenter && Host::GetBaseBoolSettingValue("UI", "RecenterGameWindow", true) &&
+	if ((s_center_display_window || (!s_no_recenter && Host::GetBaseBoolSettingValue("UI", "RecenterGameWindow", true))) &&
 		VMManager::HasValidVM() && !m_is_fullscreen && present_aspect_ratio > 0.0f &&
 		std::abs(present_aspect_ratio - s_center_display_window_aspect_ratio) > 0.0005f)
 	{
@@ -1473,6 +1624,11 @@ void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool def
 	}
 }
 
+bool Host::IsAgentReplayMode()
+{
+	return s_agent_replay_mode;
+}
+
 bool Host::IsFullscreen()
 {
 	return g_emu_thread->isFullscreen();
@@ -1581,7 +1737,7 @@ bool QtHost::InitializeConfig()
 	Host::Internal::SetSecretsSettingsLayer(s_secrets_settings_interface.get());
 	if (!secrets_settings_exists || !s_secrets_settings_interface->Load())
 	{
-		if (!s_base_settings_interface->Save(&error))
+		if (!s_secrets_settings_interface->Save(&error))
 		{
 			ReportStartupError(QStringLiteral("PCSX2"),
 				QStringLiteral(
@@ -1748,6 +1904,16 @@ bool QtHost::IsOnUIThread()
 bool QtHost::ShouldShowAdvancedSettings()
 {
 	return Host::GetBaseBoolSettingValue("UI", "ShowAdvancedSettings", false);
+}
+
+bool QtHost::ShouldCenterDisplayWindow()
+{
+	return s_center_display_window;
+}
+
+bool QtHost::ShouldHideSideFrames()
+{
+	return s_no_side_frames;
 }
 
 void QtHost::RunOnUIThread(const std::function<void()>& func, bool block /*= false*/)
@@ -1990,13 +2156,13 @@ std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 	return ret;
 }
 
-void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
+void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce)
 {
 	emit g_emu_thread->onInputDeviceConnected(identifier.empty() ? QString() : QString::fromUtf8(identifier.data(), identifier.size()),
 		device_name.empty() ? QString() : QString::fromUtf8(device_name.data(), device_name.size()));
 
 
-	if (VMManager::HasValidVM() || g_emu_thread->isRunningFullscreenUI())
+	if (announce && (VMManager::HasValidVM() || g_emu_thread->isRunningFullscreenUI()))
 	{
 		Host::AddIconOSDMessage(fmt::format("controller_connected_{}", identifier), ICON_FA_GAMEPAD,
 			fmt::format(TRANSLATE_FS("QtHost", "Controller {} connected."), identifier),
@@ -2296,18 +2462,30 @@ std::unique_ptr<ProgressCallback> Host::CreateHostProgressCallback()
 // Hotkeys
 //////////////////////////////////////////////////////////////////////////
 
+// clang-format off
 BEGIN_HOTKEY_LIST(g_host_hotkeys)
-DEFINE_HOTKEY("RecenterDisplay", TRANSLATE_NOOP("Hotkeys", "Navigation"), TRANSLATE_NOOP("Hotkeys", "Recenter Display"),
+{"RecenterDisplay", TRANSLATE_NOOP("Hotkeys", "Navigation"), TRANSLATE_NOOP("Hotkeys", "Recenter Display"),
 	[](s32 pressed) {
 		if (pressed == 0 && g_emu_thread && !g_emu_thread->isFullscreen())
 			QMetaObject::invokeMethod(g_main_window, "recenterWindow", Qt::QueuedConnection);
-	})
+	}, "Keyboard/Control & Keyboard/W"},
+#define DEFINE_GAME_LIST_HOTKEY(name, label, binding) \
+	{name, TRANSLATE_NOOP("Hotkeys", "Game List"), label, nullptr, binding},
+DEFINE_GAME_LIST_HOTKEY("GameListRescan", TRANSLATE_NOOP("Hotkeys", "Rescan All Games"), "Keyboard/Control & Keyboard/R")
+DEFINE_GAME_LIST_HOTKEY("GameListSearch", TRANSLATE_NOOP("Hotkeys", "Search"), "Keyboard/Control & Keyboard/F")
+DEFINE_GAME_LIST_HOTKEY("GameListRename", TRANSLATE_NOOP("Hotkeys", "Rename File"), "Keyboard/F2")
+DEFINE_GAME_LIST_HOTKEY("GameListDelete", TRANSLATE_NOOP("Hotkeys", "Delete File"), "Keyboard/Delete")
+DEFINE_GAME_LIST_HOTKEY("GameListCopyFileName", TRANSLATE_NOOP("Hotkeys", "Copy File Name"), "Keyboard/Control & Keyboard/C")
+DEFINE_GAME_LIST_HOTKEY("GameListZoomIn", TRANSLATE_NOOP("Hotkeys", "Zoom In (Grid View)"), "Keyboard/Control & Keyboard/Plus")
+DEFINE_GAME_LIST_HOTKEY("GameListZoomOut", TRANSLATE_NOOP("Hotkeys", "Zoom Out (Grid View)"), "Keyboard/Control & Keyboard/Minus")
+#undef DEFINE_GAME_LIST_HOTKEY
 DEFINE_HOTKEY("Mute", TRANSLATE_NOOP("Hotkeys", "Audio"), TRANSLATE_NOOP("Hotkeys", "Toggle Mute"), [](s32 pressed) {
 	// Mutes like the status bar mute button, so the choice is saved.
 	if (!pressed && VMManager::HasValidVM())
 		QMetaObject::invokeMethod(g_main_window, "toggleMute", Qt::QueuedConnection);
 })
 END_HOTKEY_LIST()
+// clang-format on
 
 
 //////////////////////////////////////////////////////////////////////////
@@ -2393,8 +2571,22 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -na228-app: Run by the NA2.28 app (implies batch mode): without -nogui, the game shows in the main window,\n"
 						 "    with its toolbar and status bar but no menu bar, once it runs; the windows and menus keep to what\n"
 						 "    NA228's players use.\n");
+	std::fprintf(stderr, "  -agent-replay: Starts a read-only input recording paused and surfaceless for PINE analysis.\n");
+	std::fprintf(stderr, "  -mute: Mutes audio output for this process without changing persistent settings.\n");
+	std::fprintf(stderr, "  -read-only-settings: Prevents settings INI writes for this process.\n");
+	std::fprintf(stderr, "  -setting <Section>/<Key>=<Value>: Overrides a setting for this process, ahead of game settings. May be repeated; the last value wins.\n");
+	std::fprintf(stderr, "  -discard-memory-card-writes: Reports memory card writes as successful without changing card contents.\n");
+	std::fprintf(stderr, "  -volatile-memory-card: Keeps file card changes in RAM for the life of the process; folder card changes stay in memory and are dropped when the card is closed or reindexed (game boot or emulation stop).\n");
+	std::fprintf(stderr, "  -memory-card <path|none>: Uses an existing card file as a file card or folder card as a folder card in port 1, or disconnects all slots with none for this process.\n");
+	std::fprintf(stderr, "                            Does not change persistent settings; none is case-insensitive.\n");
+	std::fprintf(stderr, "  -savestate-folder <path>: Saves and loads every savestate in this folder, created if missing, for this process.\n");
+	std::fprintf(stderr, "  -textures-folder <path>: Dumps and loads replacement textures in this folder, created if missing, for this process.\n");
+	std::fprintf(stderr, "  -input-recording-folder <path>: Uses this InputRecordings folder for this process; creates it only when writing a recording.\n");
+	std::fprintf(stderr, "  -pnach <path>: Uses supplied PNACH files in order instead of automatic CRC-PNACH loading. May be repeated.\n");
+	std::fprintf(stderr, "  -pnach-line <line>: Appends an executable PNACH line after file-based PNACHs. May be repeated.\n");
 	std::fprintf(stderr, "  -portable: Force enable portable mode to store data in local PCSX2 path instead of the default configuration path. Overrides '-datapath'.\n");
 	std::fprintf(stderr, "  -datapath <path>: Specify the directory to be used for all application data.\n");
+	std::fprintf(stderr, "  -pine-port <port>: Override the PINE TCP port for this process without changing persistent settings.\n");
 	std::fprintf(stderr, "  -elf <file>: Overrides the boot ELF with the specified filename.\n");
 	std::fprintf(stderr, "  -gameargs <string>: passes the specified quoted space-delimited string of launch arguments.\n");
 	std::fprintf(stderr, "  -disc <path>: Uses the specified host DVD drive as a source.\n");
@@ -2404,9 +2596,19 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -slowboot: Force slow boot for provided filename.\n");
 	std::fprintf(stderr, "  -state <index>: Loads specified save state by index.\n");
 	std::fprintf(stderr, "  -statefile <filename>: Loads state from the specified filename.\n");
+	std::fprintf(stderr, "  -input-recording <path>: Replays read-only without captures from an exact absolute path or a path relative to the primary InputRecordings folder.\n");
+	std::fprintf(stderr, "  -input-recording-capture-directory <path>: Sets the root directory for replay marker captures.\n");
+	std::fprintf(stderr, "  -input-recording-capture-mode <full|screenshots|savestates>: Enables L3+R3 marker capture with both outputs, screenshots only, or savestates only.\n");
+	std::fprintf(stderr, "  -input-recording-capture-markers <spec>: Captures only the specified 1-based marker numbers and ranges (for example, 1,3-5).\n");
+	std::fprintf(stderr, "  -input-recording-video <path.mkv>: Writes video and audio with the configured capture settings during power-on replay.\n");
+	std::fprintf(stderr, "  -input-recording-video-frames <first>-<last>: Selects an inclusive range of recording frame counters (0..total), then shuts down.\n");
+	std::fprintf(stderr, "  -capture-script <script>: Runs semicolon-separated wait/run/hold/capture/stop statements from power-on.\n");
+	std::fprintf(stderr, "  -input-recording-create <path>: Creates at an exact absolute path or a path relative to the primary InputRecordings folder.\n");
 	std::fprintf(stderr, "  -fullscreen: Enters fullscreen mode immediately after starting.\n");
 	std::fprintf(stderr, "  -nofullscreen: Prevents fullscreen mode from triggering if enabled.\n");
+	std::fprintf(stderr, "  -centered-window: Fits the window to the presented game image without borders and centers it at approximately 1024x768, independent of display scaling.\n");
 	std::fprintf(stderr, "  -no-recenter: Does not recenter the window on game start or aspect-ratio change, whatever the Recenter Window On Aspect Change setting says.\n");
+	std::fprintf(stderr, "  -no-side-frames: Draws the main window over its left, right and bottom frames, keeping the title bar (Windows), so tiled windows meet edge to edge.\n");
 	std::fprintf(stderr, "  -bigpicture: Forces PCSX2 to use the Big Picture mode (useful for controller-only and couch play).\n");
 	std::fprintf(stderr, "  -earlyconsolelog: Forces logging of early console messages to console.\n");
 	std::fprintf(stderr, "  -testconfig: Initializes configuration and checks version, then exits.\n");
@@ -2448,6 +2650,9 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    the controller window closes, so it gets the focus back.\n");
 	std::fprintf(stderr, "  -list-audio-devices <file>: Writes the audio output devices to this file, a line each,\n"
 						 "    the device's name and the name to show separated by a tab, and quits.\n");
+	std::fprintf(stderr, "  -turbo-for <seconds>: Uses turbo mode for the specified duration after each game starts.\n");
+	std::fprintf(stderr, "  -unlimited-for <seconds>: Uses unlimited mode for the specified duration after each game starts.\n");
+	std::fprintf(stderr, "  -unlimited-for-frames <frames>: Uses unlimited mode for the specified emulated frames after each game starts.\n");
 #ifdef ENABLE_RAINTEGRATION
 	std::fprintf(stderr, "  -raintegration: Use RAIntegration instead of built-in achievement support.\n");
 #endif
@@ -2468,6 +2673,7 @@ std::shared_ptr<VMBootParameters>& QtHost::AutoBoot(std::shared_ptr<VMBootParame
 bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VMBootParameters>& autoboot)
 {
 	bool no_more_args = false;
+	bool explicit_discard_memory_card_writes = false;
 
 	if (args.empty())
 	{
@@ -2525,6 +2731,118 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_na228_app = true;
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-agent-replay")))
+			{
+				s_agent_replay_mode = true;
+				s_batch_mode = true;
+				s_nogui_mode = true;
+				s_surfaceless_mode = true;
+				InputManager::SetPhysicalInputDisabled(true);
+				VMManager::Internal::SetOutputMutedOverride(true);
+				VMManager::Internal::SetPINEEnabledOverride(true);
+				INISettingsInterface::SetSaveSuppressed(true);
+				MemcardBusy::SetWriteDiscardMode(true);
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-mute")))
+			{
+				VMManager::Internal::SetOutputMutedOverride(true);
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-read-only-settings")))
+			{
+				INISettingsInterface::SetSaveSuppressed(true);
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-setting")))
+			{
+				Error error;
+				if (++it == args.end())
+				{
+					std::fprintf(stderr, "-setting requires <Section>/<Key>=<Value>.\n");
+					return false;
+				}
+				if (!Host::Internal::SetCommandLineSetting(it->toStdString(), &error))
+				{
+					fmt::print(stderr, "Invalid -setting argument '{}': {}\n", it->toStdString(), error.GetDescription());
+					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-discard-memory-card-writes")))
+			{
+				explicit_discard_memory_card_writes = true;
+				MemcardBusy::SetWriteDiscardMode(true);
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-volatile-memory-card")))
+			{
+				FileMcd_SetVolatileMode(true);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-memory-card")))
+			{
+				const QString value = *(++it);
+				if (value.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0)
+				{
+					VMManager::Internal::SetMemoryCardsDisconnected();
+					continue;
+				}
+
+				const QFileInfo path(value);
+				if (!path.isFile() && !path.isDir())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Memory card does not exist: %1").arg(path.absoluteFilePath()));
+					return false;
+				}
+
+				VMManager::Internal::SetMemoryCardOverride(
+					QDir::toNativeSeparators(path.absoluteFilePath()).toStdString());
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-pnach")))
+			{
+				if (++it == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("-pnach requires a file path."));
+					return false;
+				}
+				const QFileInfo path(*it);
+				if (!path.isFile())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("PNACH file does not exist: %1").arg(path.absoluteFilePath()));
+					return false;
+				}
+
+				const std::string absolute_path = QDir::toNativeSeparators(path.absoluteFilePath()).toStdString();
+				if (!Patch::AddPnachOverridePath(absolute_path))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Could not use PNACH file: %1").arg(path.absoluteFilePath()));
+					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-pnach-line")))
+			{
+				if (++it == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("-pnach-line requires an executable PNACH line."));
+					return false;
+				}
+
+				if (!Patch::AddPnachLine(it->toStdString()))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Invalid PNACH line: %1").arg(*it));
+					return false;
+				}
+				continue;
+			}
 			else if (CHECK_ARG(QStringLiteral("-portable")))
 			{
 				EmuConfig.IsPortableMode = true;
@@ -2534,6 +2852,65 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				std::string path = (++it)->toStdString();
 				EmuConfig.CustomDataPath = path;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-savestate-folder")))
+			{
+				const std::string path = QDir::toNativeSeparators(QFileInfo(*(++it)).absoluteFilePath()).toStdString();
+				Error error;
+				if (!FileSystem::CreateDirectoryPath(path.c_str(), true, &error))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Failed to create savestate folder %1: %2")
+							.arg(QString::fromStdString(path))
+							.arg(QString::fromStdString(error.GetDescription())));
+					return false;
+				}
+
+				EmuFolders::SetSavestatesOverride(path);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-textures-folder")))
+			{
+				const std::string path = QDir::toNativeSeparators(QFileInfo(*(++it)).absoluteFilePath()).toStdString();
+				Error error;
+				if (!FileSystem::CreateDirectoryPath(path.c_str(), true, &error))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Failed to create textures folder %1: %2")
+							.arg(QString::fromStdString(path))
+							.arg(QString::fromStdString(error.GetDescription())));
+					return false;
+				}
+
+				EmuFolders::SetTexturesOverride(path);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-folder")))
+			{
+				const QString path = *(++it);
+				if (path.isEmpty())
+				{
+					std::fprintf(stderr, "Input recording folder must not be empty.\n");
+					return false;
+				}
+				EmuFolders::SetInputRecordingsOverride(
+					QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdString());
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-pine-port")))
+			{
+				bool ok = false;
+				const int port = (++it)->toInt(&ok);
+				if (!ok || port < 1024 || port > 65535)
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("PINE port must be an integer between 1024 and 65535."));
+					return false;
+				}
+
+				VMManager::Internal::SetPINEPortOverride(port);
+				s_pine_port_overridden = true;
 				continue;
 			}
 			else if (CHECK_ARG(QStringLiteral("-fastboot")))
@@ -2554,6 +2931,101 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			else if (CHECK_ARG_PARAM(QStringLiteral("-statefile")))
 			{
 				AutoBoot(autoboot)->save_state = (++it)->toStdString();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording")))
+			{
+				const std::string filename = (++it)->toStdString();
+				if (!EmuFolders::IsInputRecordingPathValid(filename))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Input recording path must be absolute or a valid relative path inside the primary InputRecordings folder."));
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording = filename;
+				AutoBoot(autoboot)->create_input_recording = false;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-capture-directory")))
+			{
+				AutoBoot(autoboot)->input_recording_capture_directory = (++it)->toStdString();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-capture-mode")))
+			{
+				const std::optional<InputRecordingCaptureMode> mode =
+					ParseInputRecordingCaptureMode((++it)->toStdString());
+				if (!mode.has_value())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Input recording capture mode must be 'full', 'screenshots', or 'savestates'."));
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording_capture_mode = mode.value();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-capture-markers")))
+			{
+				std::optional<InputRecordingCaptureMarkerRanges> markers =
+					ParseInputRecordingCaptureMarkers((++it)->toStdString());
+				if (!markers.has_value())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Input recording capture markers must be a comma-separated list of positive marker numbers or ascending ranges (for example, '1,3-5')."));
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording_capture_markers = std::move(markers.value());
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-video")))
+			{
+				const std::string path = (++it)->toStdString();
+				if (path.empty() || !StringUtil::compareNoCase(Path::GetExtension(path), "mkv"))
+				{
+					std::fprintf(stderr, "Input recording video path must name an .mkv file.\n");
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording_video = path;
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-capture-script")))
+			{
+				if (std::next(it) == args.end())
+				{
+					std::fprintf(stderr, "Capture script requires a script argument.\n");
+					return false;
+				}
+				std::string error;
+				if (s_capture_script_requested || !CaptureScript::Runtime::Configure((++it)->toStdString(), &error))
+				{
+					std::fprintf(stderr, "Capture script parse error: %s\n", s_capture_script_requested ? "option specified twice" : error.c_str());
+					return false;
+				}
+				s_capture_script_requested = true;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-video-frames")))
+			{
+				const auto frames = ParseInputRecordingVideoFrames((++it)->toStdString());
+				if (!frames)
+				{
+					std::fprintf(stderr, "Input recording video frames must be an inclusive first-last range of nonnegative frame counters.\n");
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording_video_frames = frames;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-input-recording-create")))
+			{
+				const std::string filename = (++it)->toStdString();
+				if (!EmuFolders::IsInputRecordingPathValid(filename))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Input recording creation path must be absolute or a valid relative path inside the primary InputRecordings folder."));
+					return false;
+				}
+				AutoBoot(autoboot)->input_recording = filename;
+				AutoBoot(autoboot)->create_input_recording = true;
 				continue;
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-elf")))
@@ -2593,9 +3065,19 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				AutoBoot(autoboot)->fullscreen = false;
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-centered-window")))
+			{
+				s_center_display_window = true;
+				continue;
+			}
 			else if (CHECK_ARG(QStringLiteral("-no-recenter")))
 			{
 				s_no_recenter = true;
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-no-side-frames")))
+			{
+				s_no_side_frames = true;
 				continue;
 			}
 			else if (CHECK_ARG(QStringLiteral("-earlyconsolelog")))
@@ -2630,11 +3112,25 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			}
 			else if (CHECK_ARG(QStringLiteral("-turbo")))
 			{
+				if (s_timed_limiter_mode.has_value())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
+					return false;
+				}
 				AutoBoot(autoboot)->start_turbo = true;
+				if (s_unlimited_frame_count.has_value())
+					s_unlimited_frame_fallback_mode = LimiterModeType::Turbo;
 				continue;
 			}
 			else if (CHECK_ARG(QStringLiteral("-unlimited")))
 			{
+				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
+					return false;
+				}
 				AutoBoot(autoboot)->start_unlimited = true;
 				continue;
 			}
@@ -2760,6 +3256,70 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_netplay_held = *held;
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-turbo-for")) || CHECK_ARG(QStringLiteral("-unlimited-for")))
+			{
+				const QString option = *it;
+				if (++it == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("%1 requires a duration in seconds.").arg(option));
+					return false;
+				}
+
+				bool ok = false;
+				const qint64 duration_seconds = it->toLongLong(&ok);
+				constexpr qint64 max_duration_seconds = std::numeric_limits<int>::max() / 1000;
+				if (!ok || duration_seconds <= 0 || duration_seconds > max_duration_seconds)
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("%1 duration must be a positive integer no greater than %2 seconds.")
+							.arg(option)
+							.arg(max_duration_seconds));
+					return false;
+				}
+				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() ||
+					(autoboot && (autoboot->start_turbo.value_or(false) || autoboot->start_unlimited.value_or(false))))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Timed and permanent fast-forward options cannot be combined."));
+					return false;
+				}
+
+				s_timed_limiter_mode = (option == QStringLiteral("-turbo-for")) ? LimiterModeType::Turbo : LimiterModeType::Unlimited;
+				s_timed_limiter_duration_ms = static_cast<int>(duration_seconds * 1000);
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-unlimited-for-frames")))
+			{
+				const QString option = *it;
+				if (++it == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("%1 requires a frame count.").arg(option));
+					return false;
+				}
+
+				bool ok = false;
+				const qulonglong frame_count = it->toULongLong(&ok);
+				if (!ok || frame_count == 0)
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("%1 frame count must be a positive integer.").arg(option));
+					return false;
+				}
+				if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() ||
+					(autoboot && autoboot->start_unlimited.value_or(false)))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("Only one timed or permanent unlimited option may be used."));
+					return false;
+				}
+
+				s_unlimited_frame_count = static_cast<u64>(frame_count);
+				if (autoboot && autoboot->start_turbo.value_or(false))
+					s_unlimited_frame_fallback_mode = LimiterModeType::Turbo;
+				continue;
+			}
 #ifdef ENABLE_RAINTEGRATION
 			else if (CHECK_ARG(QStringLiteral("-raintegration")))
 			{
@@ -2786,6 +3346,74 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			AutoBoot(autoboot)->filename += ' ';
 
 		AutoBoot(autoboot)->filename += it->toStdString();
+	}
+	if (autoboot &&
+		(autoboot->input_recording_capture_mode.has_value() || !autoboot->input_recording_capture_markers.empty()) &&
+		(autoboot->input_recording.empty() || autoboot->create_input_recording))
+	{
+		ReportStartupError(QStringLiteral("Error"),
+			QStringLiteral("Input recording capture options require -input-recording playback."));
+		return false;
+	}
+	if (autoboot && (!autoboot->input_recording_video.empty() || autoboot->input_recording_video_frames))
+	{
+		if (autoboot->input_recording_video.empty() || !autoboot->input_recording_video_frames ||
+			autoboot->input_recording.empty() || autoboot->create_input_recording || s_agent_replay_mode)
+		{
+			std::fprintf(stderr, "Input recording video capture requires -input-recording, -input-recording-video, and -input-recording-video-frames, without -agent-replay.\n");
+			return false;
+		}
+		if (!autoboot->source_type.has_value() && autoboot->filename.empty() && autoboot->elf_override.empty())
+		{
+			std::fprintf(stderr, "Input recording video capture requires a boot filename or -bios.\n");
+			return false;
+		}
+		s_input_recording_video_requested = true;
+	}
+	if (s_capture_script_requested && (!autoboot || !VMManager::IsDiscFileName(autoboot->filename) ||
+										  !autoboot->elf_override.empty() || !autoboot->save_state.empty() || autoboot->state_index.has_value() ||
+										  (autoboot->source_type && autoboot->source_type != CDVD_SourceType::Iso) || !autoboot->input_recording.empty() || s_agent_replay_mode))
+	{
+		std::fprintf(stderr, "Capture script requires a boot ISO, without savestate loading or input recording options.\n");
+		return false;
+	}
+	if (FileMcd_IsVolatileMode() && explicit_discard_memory_card_writes)
+	{
+		ReportStartupError(QStringLiteral("Error"),
+			QStringLiteral("-volatile-memory-card cannot be combined with -discard-memory-card-writes."));
+		return false;
+	}
+	// The explicit volatile mode overrides agent replay's implicit discard default.
+	if (FileMcd_IsVolatileMode())
+		MemcardBusy::SetWriteDiscardMode(false);
+	if (s_agent_replay_mode)
+	{
+		if (!autoboot || autoboot->input_recording.empty() || autoboot->create_input_recording)
+		{
+			ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("Agent replay mode requires -input-recording playback."));
+			return false;
+		}
+		if (!s_pine_port_overridden)
+		{
+			ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("Agent replay mode requires -pine-port."));
+			return false;
+		}
+		if (!autoboot->input_recording_capture_directory.empty() || autoboot->input_recording_capture_mode.has_value() ||
+			!autoboot->input_recording_capture_markers.empty())
+		{
+			ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("Agent replay mode cannot be combined with marker capture options."));
+			return false;
+		}
+		if (s_timed_limiter_mode.has_value() || s_unlimited_frame_count.has_value() || autoboot->start_turbo.value_or(false) ||
+			autoboot->start_unlimited.value_or(false))
+		{
+			ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("Agent replay mode cannot be combined with fast-forward options."));
+			return false;
+		}
 	}
 
 	// check autoboot parameters, if we set something like fullscreen without a bios
@@ -2849,11 +3477,14 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		return false;
 	}
 
-	if(autoboot && autoboot->start_turbo.value_or(false) && autoboot->start_unlimited.value_or(false))
+	if (autoboot && autoboot->start_turbo.value_or(false) && autoboot->start_unlimited.value_or(false))
 	{
 		Console.Warning("Both turbo and unlimited frame limit modes requested. Using unlimited.");
 		autoboot->start_turbo.reset();
 	}
+
+	if (s_center_display_window && autoboot)
+		autoboot->fullscreen = false;
 
 	// if we don't have autoboot, we definitely don't want batch mode (because that'll skip
 	// scanning the game list). Opening only the controller window, setting up the configuration and listing the
@@ -2959,6 +3590,68 @@ public:
 	}
 };
 
+// Whether another PCSX2 process is running; true where that cannot be told.
+static bool IsAnotherPCSX2Running()
+{
+#ifdef _WIN32
+	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE)
+		return true;
+	const DWORD own_pid = GetCurrentProcessId();
+	PROCESSENTRY32W entry = {};
+	entry.dwSize = sizeof(entry);
+	bool found = false;
+	for (BOOL valid = Process32FirstW(snapshot, &entry); valid && !found; valid = Process32NextW(snapshot, &entry))
+		found = entry.th32ProcessID != own_pid && _wcsnicmp(entry.szExeFile, L"pcsx2", 5) == 0;
+	CloseHandle(snapshot);
+	return found;
+#elif defined(__APPLE__)
+	const int count = proc_listallpids(nullptr, 0);
+	if (count <= 0)
+		return true;
+	std::vector<pid_t> pids(static_cast<size_t>(count) * 2);
+	const int listed = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+	if (listed <= 0)
+		return true;
+	for (int i = 0; i < listed; i++)
+	{
+		char name[256] = {};
+		if (pids[i] != getpid() && proc_name(pids[i], name, sizeof(name)) > 0 && strncasecmp(name, "pcsx2", 5) == 0)
+			return true;
+	}
+	return false;
+#else
+	return true;
+#endif
+}
+
+// Moves savestate backups made over a week ago, with their screenshots, to the trash. It waits while another
+// PCSX2 runs, so no open session loses the backups it made.
+static void TrashOldSaveStateBackups()
+{
+	static constexpr std::time_t MAX_BACKUP_AGE = 7 * 24 * 60 * 60;
+	const std::string directory = Path::Combine(EmuFolders::Savestates, "backups");
+	if (!FileSystem::DirectoryExists(directory.c_str()) || IsAnotherPCSX2Running())
+		return;
+
+	FileSystem::FindResultsArray backups;
+	FileSystem::FindFiles(directory.c_str(), "*.backup", FILESYSTEM_FIND_FOLDERS | FILESYSTEM_FIND_HIDDEN_FILES, &backups);
+	const std::time_t cutoff = std::time(nullptr) - MAX_BACKUP_AGE;
+	for (const FILESYSTEM_FIND_DATA& backup : backups)
+	{
+		if (backup.ModificationTime >= cutoff)
+			continue;
+		const std::string screenshot = SaveState_GetScreenshotPath(backup.FileName);
+		if (!QFile::moveToTrash(QString::fromStdString(backup.FileName)))
+		{
+			Console.Warning(fmt::format("Could not move old savestate backup '{}' to the trash.", backup.FileName));
+			continue;
+		}
+		if (FileSystem::FileExists(screenshot.c_str()) && !QFile::moveToTrash(QString::fromStdString(screenshot)))
+			Console.Warning(fmt::format("Could not move old savestate backup screenshot '{}' to the trash.", screenshot));
+	}
+}
+
 int main(int argc, char* argv[])
 {
 	CrashHandler::Install();
@@ -3019,6 +3712,10 @@ int main(int argc, char* argv[])
 	// Remove any previous-version remanants.
 	if (s_cleanup_after_update)
 		AutoUpdaterDialog::cleanupAfterUpdate();
+
+	// Run by the NA2.28 app, savestate backups stay, as PCSX2 keeps them.
+	if (!s_na228_app)
+		TrashOldSaveStateBackups();
 
 	// Set theme before creating any windows.
 	QtHost::UpdateApplicationTheme();
@@ -3099,6 +3796,16 @@ shutdown_and_exit:
 	if (s_base_settings_interface->IsDirty())
 		s_base_settings_interface->Save();
 
+	if (s_input_recording_video_requested && !g_InputRecording.didVideoCaptureComplete())
+	{
+		Console.Error("Input recording video capture did not complete successfully.");
+		return EXIT_FAILURE;
+	}
+	if (s_capture_script_requested && !CaptureScript::Runtime::DidComplete())
+	{
+		Console.Error("Capture script did not complete successfully.");
+		return EXIT_FAILURE;
+	}
 	return result;
 }
 

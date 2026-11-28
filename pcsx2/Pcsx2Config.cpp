@@ -156,6 +156,8 @@ namespace EmuFolders
 	std::string DebuggerSettings;
 	std::string Bios;
 	std::string Snapshots;
+	std::string GSDumps;
+	std::string Prints;
 	std::string Savestates;
 	std::string MemoryCards;
 	std::string Logs;
@@ -168,10 +170,16 @@ namespace EmuFolders
 	std::string GameSettings;
 	std::string Textures;
 	std::string InputProfiles;
+	std::string InputRecordings;
+	std::vector<std::string> AdditionalContentFolders;
+	std::vector<std::pair<std::string, std::string>> ContentAliases;
 	std::string Videos;
 
 	static bool ShouldUsePortableMode();
 	static std::string GetPortableModePath();
+	static std::string s_savestates_override;
+	static std::string s_textures_override;
+	static std::string s_input_recordings_override;
 } // namespace EmuFolders
 
 TraceLogsEE::TraceLogsEE()
@@ -454,6 +462,7 @@ Pcsx2Config::RecompilerOptions::RecompilerOptions()
 	EnableVU1 = true;
 	EnableFastmem = true;
 	PauseOnTLBMiss = false;
+	PauseOnMisalignedAccess = false;
 
 	// vu and fpu clamping default to standard overflow.
 	vu0Overflow = true;
@@ -532,6 +541,7 @@ void Pcsx2Config::RecompilerOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(EnableVU1);
 	SettingsWrapBitBool(EnableFastmem);
 	SettingsWrapBitBool(PauseOnTLBMiss);
+	SettingsWrapBitBool(PauseOnMisalignedAccess);
 
 	SettingsWrapBitBool(vu0Overflow);
 	SettingsWrapBitBool(vu0ExtraOverflow);
@@ -744,6 +754,8 @@ Pcsx2Config::GSOptions::GSOptions()
 	OsdShowVideoCapture = true;
 	OsdShowInputRec = true;
 	OsdShowTextureReplacements = false;
+	OsdShowNA228ResourceMonitor = false;
+	OsdShowNA228UJFrame = false;
 
 	HWDownloadMode = GSHardwareDownloadMode::Enabled;
 	HWSpinGPUForReadbacks = false;
@@ -878,8 +890,12 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 
 		OpEqu(ExclusiveFullscreenControl) &&
 		OpEqu(ScreenshotSize) &&
+		OpEqu(ScreenshotWidth) &&
+		OpEqu(ScreenshotHeight) &&
 		OpEqu(ScreenshotFormat) &&
-		OpEqu(ScreenshotQuality) &&
+		OpEqu(ScreenshotPNGCompression) &&
+		OpEqu(ScreenshotJPEGQuality) &&
+		OpEqu(ScreenshotWebPQuality) &&
 
 		OpEqu(CaptureContainer) &&
 		OpEqu(VideoCaptureCodec) &&
@@ -937,9 +953,21 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 
 	SettingsWrapEnumEx(AspectRatio, "AspectRatio", AspectRatioNames);
 	SettingsWrapEnumEx(FMVAspectRatioSwitch, "FMVAspectRatioSwitch", FMVAspectRatioSwitchNames);
+	// Run by the NA2.28 app, a screenshot is the window's size unless a setting says otherwise, as in PCSX2.
+	if (wrap.IsLoading() && Host::RunByNA228App())
+		ScreenshotSize = GSScreenshotSize::WindowResolution;
 	SettingsWrapIntEnumEx(ScreenshotSize, "ScreenshotSize");
+	SettingsWrapEntry(ScreenshotWidth);
+	SettingsWrapEntry(ScreenshotHeight);
+	ScreenshotWidth = std::clamp(ScreenshotWidth, 1, MAX_SCREENSHOT_DIMENSION);
+	ScreenshotHeight = std::clamp(ScreenshotHeight, 1, MAX_SCREENSHOT_DIMENSION);
 	SettingsWrapIntEnumEx(ScreenshotFormat, "ScreenshotFormat");
-	SettingsWrapEntry(ScreenshotQuality);
+	SettingsWrapEntry(ScreenshotPNGCompression);
+	SettingsWrapEntry(ScreenshotJPEGQuality);
+	SettingsWrapEntry(ScreenshotWebPQuality);
+	ScreenshotPNGCompression = std::clamp(ScreenshotPNGCompression, 0, 9);
+	ScreenshotJPEGQuality = std::clamp(ScreenshotJPEGQuality, 1, 100);
+	ScreenshotWebPQuality = std::clamp(ScreenshotWebPQuality, 1, 100);
 	SettingsWrapBitBoolEx(OrganizeSnapshotsByGame, "OrganizeScreenshotsByGame");
 	SettingsWrapBitBoolEx(OrganizeVideoCaptureByGame, "OrganizeVideoCaptureByGame");
 	SettingsWrapEntry(StretchY);
@@ -980,6 +1008,8 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(OsdShowVideoCapture);
 	SettingsWrapBitBool(OsdShowInputRec);
 	SettingsWrapBitBool(OsdShowTextureReplacements);
+	SettingsWrapBitBool(OsdShowNA228ResourceMonitor);
+	SettingsWrapBitBool(OsdShowNA228UJFrame);
 	SettingsWrapBitBool(OsdBoldText);
 
 	SettingsWrapBitBool(HWSpinGPUForReadbacks);
@@ -2014,7 +2044,6 @@ void Pcsx2Config::LoadSaveCore(SettingsWrapper& wrap)
 	Gamefixes.LoadSave(wrap);
 	Profiler.LoadSave(wrap);
 	Savestate.LoadSave(wrap);
-
 	DebuggerAnalysis.LoadSave(wrap);
 	Trace.LoadSave(wrap);
 
@@ -2086,7 +2115,10 @@ std::string Pcsx2Config::FullpathToBios() const
 
 std::string Pcsx2Config::FullpathToMcd(uint slot) const
 {
-	return Path::Combine(EmuFolders::MemoryCards, Mcd[slot].Filename);
+	if (slot == 0 && !CurrentMemoryCardPath.empty())
+		return CurrentMemoryCardPath;
+
+	return EmuFolders::FindPathInContentFolders(EmuFolders::MemoryCards, Mcd[slot].Filename);
 }
 
 void Pcsx2Config::CopyRuntimeConfig(Pcsx2Config& cfg)
@@ -2094,6 +2126,7 @@ void Pcsx2Config::CopyRuntimeConfig(Pcsx2Config& cfg)
 	CurrentBlockdump = std::move(cfg.CurrentBlockdump);
 	CurrentIRX = std::move(cfg.CurrentIRX);
 	CurrentGameArgs = std::move(cfg.CurrentGameArgs);
+	CurrentMemoryCardPath = std::move(cfg.CurrentMemoryCardPath);
 	CurrentAspectRatio = cfg.CurrentAspectRatio;
 	CurrentCustomAspectRatio = cfg.CurrentCustomAspectRatio;
 	IsPortableMode = cfg.IsPortableMode;
@@ -2284,6 +2317,8 @@ void EmuFolders::SetDefaults(SettingsInterface& si)
 {
 	si.SetStringValue("Folders", "Bios", "bios");
 	si.SetStringValue("Folders", "Snapshots", "snaps");
+	si.SetStringValue("Folders", "GSDumps", "gs_dumps");
+	si.SetStringValue("Folders", "Prints", "prints");
 	si.SetStringValue("Folders", "Savestates", "sstates");
 	si.SetStringValue("Folders", "MemoryCards", "memcards");
 	si.SetStringValue("Folders", "Logs", "logs");
@@ -2293,6 +2328,7 @@ void EmuFolders::SetDefaults(SettingsInterface& si)
 	si.SetStringValue("Folders", "Cache", "cache");
 	si.SetStringValue("Folders", "Textures", "textures");
 	si.SetStringValue("Folders", "InputProfiles", "inputprofiles");
+	si.SetStringValue("Folders", "InputRecordings", "inputrecordings");
 	si.SetStringValue("Folders", "Videos", "videos");
 	si.SetStringValue("Folders", "DebuggerLayouts", "debuggerlayouts");
 	si.SetStringValue("Folders", "DebuggerSettings", "debuggersettings");
@@ -2306,11 +2342,132 @@ static std::string LoadPathFromSettings(SettingsInterface& si, const std::string
 	return value;
 }
 
+static bool PathsEqual(const std::string& lhs, const std::string& rhs)
+{
+#ifdef _WIN32
+	return StringUtil::Strcasecmp(lhs.c_str(), rhs.c_str()) == 0;
+#else
+	return lhs == rhs;
+#endif
+}
+
+void EmuFolders::LoadContentAliases(SettingsInterface& si)
+{
+	ContentAliases.clear();
+	for (std::pair<std::string, std::string> entry : si.GetKeyValueList("ContentAliases"))
+	{
+		StringUtil::StripWhitespace(&entry.first);
+		StringUtil::StripWhitespace(&entry.second);
+		if (entry.first.empty() || entry.second.empty())
+			continue;
+		if (Path::SanitizeFileName(entry.second) != entry.second)
+		{
+			Console.Warning("Ignoring invalid content alias '%s' for '%s'.", entry.second.c_str(), entry.first.c_str());
+			continue;
+		}
+		ContentAliases.push_back(std::move(entry));
+	}
+}
+
+// Returns the alias for a serial and CRC, preferring a serial-and-CRC key over a serial key, and whether the
+// serial-and-CRC key matched.
+static std::string FindContentAlias(const std::string_view serial, const u32 crc, bool* crc_matched)
+{
+	*crc_matched = false;
+	if (serial.empty())
+		return {};
+
+	const auto find_alias = [](const std::string_view key) -> std::string {
+		const std::string key_string(key);
+		for (auto it = EmuFolders::ContentAliases.rbegin(); it != EmuFolders::ContentAliases.rend(); ++it)
+		{
+			if (StringUtil::Strcasecmp(it->first.c_str(), key_string.c_str()) == 0)
+				return it->second;
+		}
+		return {};
+	};
+	if (crc != 0)
+	{
+		if (std::string alias = find_alias(fmt::format("{}_{:08X}", serial, crc)); !alias.empty())
+		{
+			*crc_matched = true;
+			return alias;
+		}
+	}
+	return find_alias(serial);
+}
+
+std::string EmuFolders::GetContentAlias(const std::string_view serial, const u32 crc)
+{
+	bool crc_matched;
+	return FindContentAlias(serial, crc, &crc_matched);
+}
+
+std::string EmuFolders::GetContentIdentitySerial(const std::string_view serial, const u32 crc)
+{
+	// An image matched by its serial alone is identified by the alias; a serial-and-CRC match keeps its serial.
+	bool crc_matched;
+	std::string alias = FindContentAlias(serial, crc, &crc_matched);
+	if (!alias.empty() && !crc_matched)
+		return alias;
+
+	return std::string(serial);
+}
+
+bool EmuFolders::IsContentAlias(const std::string_view alias)
+{
+	const std::string alias_string(alias);
+	return std::any_of(ContentAliases.begin(), ContentAliases.end(), [&alias_string](const auto& entry) {
+		return StringUtil::Strcasecmp(entry.second.c_str(), alias_string.c_str()) == 0;
+	});
+}
+
+std::string EmuFolders::FindContentAliasFile(const std::string_view alias, const std::string_view extension)
+{
+	if (!IsContentAlias(alias))
+		return {};
+
+	const std::string filename = fmt::format("{}{}", alias, extension);
+	std::string result;
+	for (const std::string& folder : AdditionalContentFolders)
+	{
+		const std::string path = Path::Combine(Path::Combine(folder, "games"), filename);
+		if (!FileSystem::FileExists(path.c_str()))
+			continue;
+		if (!result.empty() && !PathsEqual(result, path))
+		{
+			Console.Error("Content alias file '%s' exists in multiple additional content folders; refusing ambiguous content.",
+				filename.c_str());
+			return {};
+		}
+		result = path;
+	}
+	return result;
+}
+
+void EmuFolders::SetSavestatesOverride(std::string path)
+{
+	s_savestates_override = std::move(path);
+}
+
+void EmuFolders::SetTexturesOverride(std::string path)
+{
+	s_textures_override = std::move(path);
+}
+
+void EmuFolders::SetInputRecordingsOverride(std::string path)
+{
+	s_input_recordings_override = std::move(path);
+}
+
 void EmuFolders::LoadConfig(SettingsInterface& si)
 {
 	Bios = LoadPathFromSettings(si, DataRoot, "Bios", "bios");
 	Snapshots = LoadPathFromSettings(si, DataRoot, "Snapshots", "snaps");
-	Savestates = LoadPathFromSettings(si, DataRoot, "Savestates", "sstates");
+	GSDumps = LoadPathFromSettings(si, DataRoot, "GSDumps", "gs_dumps");
+	Prints = LoadPathFromSettings(si, DataRoot, "Prints", "prints");
+	Savestates = s_savestates_override.empty() ? LoadPathFromSettings(si, DataRoot, "Savestates", "sstates") :
+	                                             s_savestates_override;
 	MemoryCards = LoadPathFromSettings(si, DataRoot, "MemoryCards", "memcards");
 	Logs = LoadPathFromSettings(si, DataRoot, "Logs", "logs");
 	Cheats = LoadPathFromSettings(si, DataRoot, "Cheats", "cheats");
@@ -2319,14 +2476,35 @@ void EmuFolders::LoadConfig(SettingsInterface& si)
 	GameSettings = LoadPathFromSettings(si, DataRoot, "GameSettings", "gamesettings");
 	UserResources = LoadPathFromSettings(si, DataRoot, "UserResources", "resources");
 	Cache = LoadPathFromSettings(si, DataRoot, "Cache", "cache");
-	Textures = LoadPathFromSettings(si, DataRoot, "Textures", "textures");
+	Textures = s_textures_override.empty() ? LoadPathFromSettings(si, DataRoot, "Textures", "textures") :
+	                                         s_textures_override;
 	InputProfiles = LoadPathFromSettings(si, DataRoot, "InputProfiles", "inputprofiles");
+	InputRecordings = s_input_recordings_override.empty() ? LoadPathFromSettings(si, DataRoot, "InputRecordings", "inputrecordings") :
+	                                                        s_input_recordings_override;
+	AdditionalContentFolders.clear();
+	for (std::string path : si.GetStringList("Folders", "AdditionalContentFolders"))
+	{
+		if (path.empty())
+			continue;
+		if (!Path::IsAbsolute(path))
+			path = Path::Combine(DataRoot, path);
+		path = Path::Canonicalize(path);
+		if (std::none_of(AdditionalContentFolders.begin(), AdditionalContentFolders.end(), [&path](const std::string& existing) {
+				return PathsEqual(existing, path);
+			}))
+		{
+			AdditionalContentFolders.push_back(std::move(path));
+		}
+	}
+	LoadContentAliases(si);
 	Videos = LoadPathFromSettings(si, DataRoot, "Videos", "videos");
 	DebuggerLayouts = LoadPathFromSettings(si, Settings, "DebuggerLayouts", "debuggerlayouts");
 	DebuggerSettings = LoadPathFromSettings(si, Settings, "DebuggerSettings", "debuggersettings");
 
 	Console.WriteLn("BIOS Directory: %s", Bios.c_str());
 	Console.WriteLn("Snapshots Directory: %s", Snapshots.c_str());
+	Console.WriteLn("GS Dumps Directory: %s", GSDumps.c_str());
+	Console.WriteLn("Printer Output Directory: %s", Prints.c_str());
 	Console.WriteLn("Savestates Directory: %s", Savestates.c_str());
 	Console.WriteLn("MemoryCards Directory: %s", MemoryCards.c_str());
 	Console.WriteLn("Logs Directory: %s", Logs.c_str());
@@ -2339,6 +2517,9 @@ void EmuFolders::LoadConfig(SettingsInterface& si)
 	Console.WriteLn("Cache Directory: %s", Cache.c_str());
 	Console.WriteLn("Textures Directory: %s", Textures.c_str());
 	Console.WriteLn("Input Profile Directory: %s", InputProfiles.c_str());
+	Console.WriteLn("Input Recordings Directory: %s", InputRecordings.c_str());
+	for (const std::string& path : AdditionalContentFolders)
+		Console.WriteLn("Additional Content Directory: %s", path.c_str());
 	Console.WriteLn("Video Dumping Directory: %s", Videos.c_str());
 	Console.WriteLn("Debugger Layouts Directory: %s", DebuggerLayouts.c_str());
 	Console.WriteLn("Debugger Settings Directory: %s", DebuggerSettings.c_str());
@@ -2357,6 +2538,8 @@ bool EmuFolders::EnsureFoldersExist()
 	if (Host::RunByNA228App())
 		return result;
 	result = FileSystem::CreateDirectoryPath(Snapshots.c_str(), false) && result;
+	result = FileSystem::CreateDirectoryPath(GSDumps.c_str(), false) && result;
+	result = FileSystem::CreateDirectoryPath(Prints.c_str(), false) && result;
 	result = FileSystem::CreateDirectoryPath(Cheats.c_str(), false) && result;
 	result = FileSystem::CreateDirectoryPath(Patches.c_str(), false) && result;
 	result = FileSystem::CreateDirectoryPath(Covers.c_str(), false) && result;
@@ -2368,6 +2551,45 @@ bool EmuFolders::EnsureFoldersExist()
 	result = FileSystem::CreateDirectoryPath(DebuggerLayouts.c_str(), false) && result;
 	result = FileSystem::CreateDirectoryPath(DebuggerSettings.c_str(), false) && result;
 	return result;
+}
+
+std::vector<std::string> EmuFolders::GetContentSearchFolders(const std::string& primary_folder)
+{
+	std::vector<std::string> folders;
+	folders.reserve(AdditionalContentFolders.size() + 1);
+	folders.push_back(primary_folder);
+	for (const std::string& path : AdditionalContentFolders)
+	{
+		if (std::none_of(folders.begin(), folders.end(), [&path](const std::string& existing) {
+				return PathsEqual(existing, path);
+			}))
+		{
+			folders.push_back(path);
+		}
+	}
+	return folders;
+}
+
+std::string EmuFolders::FindPathInContentFolders(const std::string& primary_folder, const std::string_view relative_path)
+{
+	for (const std::string& folder : GetContentSearchFolders(primary_folder))
+	{
+		std::string path = Path::Combine(folder, relative_path);
+		if (FileSystem::FileExists(path.c_str()) || FileSystem::DirectoryExists(path.c_str()))
+			return path;
+	}
+	return Path::Combine(primary_folder, relative_path);
+}
+
+bool EmuFolders::IsInputRecordingPathValid(const std::string_view path)
+{
+	return !path.empty() && (Path::IsAbsolute(path) ||
+								(Path::IsValidFileName(path, true) && path.find("..") == std::string_view::npos));
+}
+
+std::string EmuFolders::ResolveInputRecordingPath(const std::string_view path)
+{
+	return Path::IsAbsolute(path) ? std::string(path) : Path::Combine(InputRecordings, path);
 }
 
 std::FILE* EmuFolders::OpenLogFile(std::string_view name, const char* mode)

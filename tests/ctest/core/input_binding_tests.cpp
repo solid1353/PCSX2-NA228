@@ -6,11 +6,47 @@
 #include "LayeredSettingsInterface.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadBase.h"
+#include "SIO/Pad/PadDualshock2.h"
 #include "common/MemorySettingsInterface.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <optional>
+
+TEST(HotkeyBindings, ActiveBindingsComeOnlyFromSettings)
+{
+	MemorySettingsInterface settings;
+	const HotkeyInfo hotkey{"Example", "Game List", "Example", nullptr, "Keyboard/Control & Keyboard/R"};
+	const std::string section = InputManager::GetHotkeyConfigSection(hotkey);
+	EXPECT_TRUE(InputManager::GetHotkeyBindings(settings, hotkey).empty());
+	EXPECT_EQ(section, "Hotkeys/Game List");
+	EXPECT_FALSE(settings.ContainsValue(section.c_str(), "Example"));
+
+	settings.SetStringValue(section.c_str(), "Example", "Keyboard/F7");
+	EXPECT_EQ(InputManager::GetHotkeyBindings(settings, hotkey), (std::vector<std::string>{"Keyboard/F7"}));
+
+	settings.SetStringValue(section.c_str(), "Example", "");
+	EXPECT_TRUE(InputManager::GetHotkeyBindings(settings, hotkey).empty());
+	settings.DeleteValue(section.c_str(), "Example");
+	EXPECT_TRUE(InputManager::GetHotkeyBindings(settings, hotkey).empty());
+}
+
+TEST(HotkeyBindings, DefaultsAndProfileCopyUseCategorySections)
+{
+	MemorySettingsInterface source;
+	MemorySettingsInterface destination;
+	Pad::SetDefaultHotkeyConfig(source);
+	const HotkeyInfo* pause = InputManager::GetHotkeyInfo("TogglePause");
+	ASSERT_NE(pause, nullptr);
+	const std::string section = InputManager::GetHotkeyConfigSection(*pause);
+	EXPECT_EQ(section, "Hotkeys/Speed");
+	EXPECT_EQ(InputManager::GetHotkeyBindings(source, *pause), (std::vector<std::string>{"Keyboard/Space"}));
+	const std::vector<std::string> bindings = {"Keyboard/Space", "SDL-0/Touchpad"};
+	source.SetStringList(section.c_str(), pause->name, bindings);
+	Pad::CopyConfiguration(&destination, source, false, false, true);
+	EXPECT_EQ(InputManager::GetHotkeyBindings(destination, *pause), bindings);
+}
 
 namespace
 {
@@ -80,7 +116,8 @@ namespace
 		void ConfigureBindings() override
 		{
 			m_settings.SetStringList("Pad1", "Up", {"Pointer-0/Button0"});
-			m_settings.SetStringList("Hotkeys", "HoldTurbo", {"Pointer-0/Button1 & Pointer-0/Button0"});
+			m_settings.SetStringList(InputManager::GetHotkeyConfigSection(*InputManager::GetHotkeyInfo("HoldTurbo")).c_str(),
+				"HoldTurbo", {"Pointer-0/Button1 & Pointer-0/Button0"});
 		}
 	};
 
@@ -91,10 +128,55 @@ namespace
 		void ConfigureBindings() override
 		{
 			m_settings.SetStringList("Pad1", "Up", {"Keyboard/W"});
-			m_settings.SetStringList("Hotkeys", "HoldTurbo", {"Keyboard/Alt & Keyboard/W"});
+			m_settings.SetStringList(InputManager::GetHotkeyConfigSection(*InputManager::GetHotkeyInfo("HoldTurbo")).c_str(),
+				"HoldTurbo", {"Keyboard/Alt & Keyboard/W"});
+		}
+	};
+
+	class SelectStartR1Test : public KeyboardPadChordTest
+	{
+	protected:
+		void ConfigureBindings() override
+		{
+			KeyboardPadChordTest::ConfigureBindings();
+			m_settings.SetStringList("Pad1", "Select", {"Keyboard/Backspace"});
+			m_settings.SetStringList("Pad1", "Start", {"Keyboard/Return"});
+			m_settings.SetStringList("Pad1", "R1", {"Keyboard/E"});
+			m_settings.SetStringList("Pad2", "Select", {"Keyboard/Shift & Keyboard/Backspace"});
+			m_settings.SetStringList("Pad2", "Start", {"Keyboard/Shift & Keyboard/Return"});
+			m_settings.SetStringList("Pad2", "R1", {"Keyboard/Shift & Keyboard/E"});
 		}
 	};
 } // namespace
+
+TEST_F(SelectStartR1Test, EveryPressOrderPreservesAllThreePadInputs)
+{
+	const char* keys[] = {"Keyboard/Backspace", "Keyboard/Return", "Keyboard/E"};
+	const u32 inputs[] = {PadDualshock2::PAD_SELECT, PadDualshock2::PAD_START, PadDualshock2::PAD_R1};
+	unsigned order[] = {0, 1, 2};
+	do
+	{
+		bool held[3] = {};
+		for (const unsigned step : order)
+		{
+			Press(keys[step], 1.0f);
+			held[step] = true;
+			for (unsigned i = 0; i < 3; i++)
+			{
+				EXPECT_FLOAT_EQ(Pad::GetPad(0)->GetEffectiveInput(inputs[i]), held[i] ? 255.0f : 0.0f)
+					<< keys[step] << " -> " << keys[i];
+				EXPECT_FLOAT_EQ(Pad::GetPad(1)->GetEffectiveInput(inputs[i]), 0.0f);
+			}
+		}
+		for (const unsigned step : order)
+		{
+			Press(keys[step], 0.0f);
+			held[step] = false;
+			for (unsigned i = 0; i < 3; i++)
+				EXPECT_FLOAT_EQ(Pad::GetPad(0)->GetEffectiveInput(inputs[i]), held[i] ? 255.0f : 0.0f);
+		}
+	} while (std::next_permutation(std::begin(order), std::end(order)));
+}
 
 TEST_F(KeyboardPadChordTest, ShiftAloneDoesNotPressPadTwoAndCompletedChordSuppressesPadOne)
 {
@@ -163,6 +245,7 @@ TEST_F(ControllerHotkeyChordTest, CompletedHotkeyChordReleasesAnAlreadyHeldPadIn
 	Press("Pointer-0/Button0", 0.0f);
 	EXPECT_FLOAT_EQ(PadUp(0), 0.0f);
 }
+
 TEST_F(KeyboardHotkeyChordTest, HotkeyKeyPressesNoPadInputUntilReleasedWhenTheModifierLiftsFirst)
 {
 	Key(18, 1.0f);
@@ -205,4 +288,41 @@ TEST_F(KeyboardHotkeyChordTest, HotkeyTakesAnAlreadyHeldPadKeyUntilItIsReleased)
 	Key(87, 1.0f);
 	EXPECT_FLOAT_EQ(PadUp(0), 255.0f);
 	Key(87, 0.0f);
+}
+
+// A stick deflection inside the analog deadzone centers the stick in every direction,
+// including straight left, up and down, where the other axis is exactly zero.
+TEST(DualShock2Deadzone, CentersAxisAlignedDeflectionsInsideTheDeadzone)
+{
+	constexpr float deflection = 10.0f / 255.0f;
+	for (const u32 input : {PadDualshock2::Inputs::PAD_L_LEFT, PadDualshock2::Inputs::PAD_L_RIGHT,
+			 PadDualshock2::Inputs::PAD_L_UP, PadDualshock2::Inputs::PAD_L_DOWN,
+			 PadDualshock2::Inputs::PAD_R_LEFT, PadDualshock2::Inputs::PAD_R_RIGHT,
+			 PadDualshock2::Inputs::PAD_R_UP, PadDualshock2::Inputs::PAD_R_DOWN})
+	{
+		PadDualshock2 pad(0, 0);
+		pad.SetAxisScale(0.2f, 1.0f);
+		pad.Set(input, deflection);
+		EXPECT_FLOAT_EQ(pad.GetEffectiveInput(input), 0.0f) << "input " << input;
+	}
+}
+
+TEST(DualShock2Deadzone, KeepsDeflectionsPastTheDeadzone)
+{
+	PadDualshock2 pad(0, 0);
+	pad.SetAxisScale(0.2f, 1.0f);
+	pad.Set(PadDualshock2::Inputs::PAD_L_LEFT, 0.5f);
+	EXPECT_LT(pad.GetEffectiveInput(PadDualshock2::Inputs::PAD_L_LEFT), 0.0f);
+}
+
+TEST(InputSources, PhysicalInputDisabledOverridesSettings)
+{
+	MemorySettingsInterface si;
+	si.SetBoolValue("InputSources", "SDL", true);
+	EXPECT_TRUE(InputManager::IsInputSourceEnabled(si, InputSourceType::SDL));
+
+	InputManager::SetPhysicalInputDisabled(true);
+	EXPECT_FALSE(InputManager::IsInputSourceEnabled(si, InputSourceType::SDL));
+	InputManager::SetPhysicalInputDisabled(false);
+	EXPECT_TRUE(InputManager::IsInputSourceEnabled(si, InputSourceType::SDL));
 }

@@ -77,12 +77,17 @@ std::string GSGetBaseSnapshotFilename();
 std::string GSGetBaseVideoFilename();
 void GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0);
 bool GSQueueOSDSnapshot(const std::string& path, u32 width, u32 height);
-void GSStopGSDump();
+// Writes the next presented frame, or the current one while paused, as PNG at an exact path ending in .png,
+// then calls back with whether it was written.
+void GSQueueSnapshotToFile(const std::string& path, std::function<void(bool)> callback);
 // GS thread: the last few frames up to the one presented last, as a Zstandard GS dump, which the callback gets,
 // empty while fewer than two frames are kept.
 void GSWriteSavestateGSDump(std::function<void(std::vector<u8>)> data_callback);
-bool GSBeginCapture(std::string filename);
-void GSEndCapture();
+void GSStopGSDump();
+bool GSBeginCapture(std::string filename, bool force_audio_video = false);
+bool GSBeginReplayCapture(std::string filename);
+void GSQueueReplayCapture(std::function<void()> callback);
+bool GSEndCapture();
 void GSPresentCurrentFrame();
 void GSThrottlePresentation();
 void GSGameChanged();

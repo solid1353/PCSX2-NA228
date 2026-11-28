@@ -49,6 +49,8 @@ private Q_SLOTS:
 	void onEnableVideoCaptureChanged();
 	void onEnableVideoCaptureArgumentsChanged();
 	void onVideoCaptureAutoResolutionChanged();
+	void onScreenshotSizeChanged();
+	void onScreenshotFormatChanged();
 	void onEnableAudioCaptureChanged();
 	void onEnableAudioCaptureArgumentsChanged();
 

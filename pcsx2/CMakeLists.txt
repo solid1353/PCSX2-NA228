@@ -87,6 +87,8 @@ set(pcsx2Sources
 	IopIrq.cpp
 	IopMem.cpp
 	PINE.cpp
+	NA228ResourceMonitor.cpp
+	NA228UJFrame.cpp
 	NA228Detection.cpp
 	NA228Widescreen.cpp
 	Netplay.cpp
@@ -172,6 +174,8 @@ set(pcsx2Headers
 	IopMem.h
 	LayeredSettingsInterface.h
 	PINE.h
+	NA228ResourceMonitor.h
+	NA228UJFrame.h
 	NA228Detection.h
 	NA228Widescreen.h
 	Netplay.h
@@ -964,6 +968,8 @@ set(pcsx2RDebugHeaders
 set(rec_src "Recording")
 set(rec_vp_src "${rec_src}/VirtualPad")
 set(pcsx2RecordingSources
+	${rec_src}/CaptureScript.cpp
+	${rec_src}/CaptureScriptRuntime.cpp
 	${rec_src}/InputRecording.cpp
 	${rec_src}/InputRecordingControls.cpp
 	${rec_src}/InputRecordingFile.cpp
@@ -973,9 +979,11 @@ set(pcsx2RecordingSources
 
 # Recording headers
 set(pcsx2RecordingHeaders
+	${rec_src}/CaptureScript.h
 	${rec_src}/InputRecording.h
 	${rec_src}/InputRecordingControls.h
 	${rec_src}/InputRecordingFile.h
+	${rec_src}/InputRecordingTypes.h
 	${rec_src}/PadData.h
 	${rec_src}/Utilities/InputRecordingLogger.h
 )

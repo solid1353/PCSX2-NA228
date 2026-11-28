@@ -1124,6 +1124,12 @@
     <ClCompile Include="Recording\InputRecording.cpp">
       <Filter>Tools\Input Recording</Filter>
     </ClCompile>
+    <ClCompile Include="Recording\CaptureScript.cpp">
+      <Filter>Tools\Input Recording</Filter>
+    </ClCompile>
+    <ClCompile Include="Recording\CaptureScriptRuntime.cpp">
+      <Filter>Tools\Input Recording</Filter>
+    </ClCompile>
     <ClCompile Include="Recording\InputRecordingControls.cpp">
       <Filter>Tools\Input Recording</Filter>
     </ClCompile>
@@ -1348,6 +1354,12 @@
     </ClCompile>
     <ClCompile Include="ImGui\ImGuiOverlays.cpp">
       <Filter>Misc\ImGui</Filter>
+    </ClCompile>
+    <ClCompile Include="NA228ResourceMonitor.cpp">
+      <Filter>Misc</Filter>
+    </ClCompile>
+    <ClCompile Include="NA228UJFrame.cpp">
+      <Filter>Misc</Filter>
     </ClCompile>
     <ClCompile Include="NA228Detection.cpp">
       <Filter>Misc</Filter>
@@ -2088,10 +2100,16 @@
     <ClInclude Include="Recording\InputRecording.h">
       <Filter>Tools\Input Recording</Filter>
     </ClInclude>
+    <ClInclude Include="Recording\CaptureScript.h">
+      <Filter>Tools\Input Recording</Filter>
+    </ClInclude>
     <ClInclude Include="Recording\InputRecordingControls.h">
       <Filter>Tools\Input Recording</Filter>
     </ClInclude>
     <ClInclude Include="Recording\InputRecordingFile.h">
+      <Filter>Tools\Input Recording</Filter>
+    </ClInclude>
+    <ClInclude Include="Recording\InputRecordingTypes.h">
       <Filter>Tools\Input Recording</Filter>
     </ClInclude>
     <ClInclude Include="Recording\PadData.h">
@@ -2318,6 +2336,12 @@
     </ClInclude>
     <ClInclude Include="ImGui\ImGuiOverlays.h">
       <Filter>Misc\ImGui</Filter>
+    </ClInclude>
+    <ClInclude Include="NA228ResourceMonitor.h">
+      <Filter>Misc</Filter>
+    </ClInclude>
+    <ClInclude Include="NA228UJFrame.h">
+      <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="NA228Detection.h">
       <Filter>Misc</Filter>

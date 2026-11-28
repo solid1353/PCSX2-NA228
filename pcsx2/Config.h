@@ -364,6 +364,7 @@ enum class GSScreenshotSize : u8
 	WindowResolution,
 	InternalResolution,
 	InternalResolutionUncorrected,
+	CustomResolution,
 };
 
 enum class GSScreenshotFormat : u8
@@ -381,6 +382,7 @@ enum class GSDumpCompressionMethod : u8
 	Zstandard,
 };
 
+// How a zip state, the NA2.28 app's and netplay's, is compressed.
 enum class SavestateCompressionMethod : u8
 {
 	Uncompressed = 0,
@@ -656,6 +658,8 @@ struct Pcsx2Config
 			EnableFastmem : 1;
 		bool
 			PauseOnTLBMiss : 1;
+		bool
+			PauseOnMisalignedAccess : 1;
 		BITFIELD_END
 
 		RecompilerOptions();
@@ -733,6 +737,11 @@ struct Pcsx2Config
 		static constexpr OsdOverlayPos DEFAULT_OSD_PERFORMANCE_POS = OsdOverlayPos::TopRight;
 
 		static constexpr int DEFAULT_VIDEO_CAPTURE_BITRATE = 6000;
+		static constexpr int DEFAULT_SCREENSHOT_WIDTH = 1000;
+		static constexpr int DEFAULT_SCREENSHOT_HEIGHT = 750;
+		static constexpr int MAX_SCREENSHOT_DIMENSION = 16384;
+		static constexpr int DEFAULT_SCREENSHOT_PNG_COMPRESSION = 9;
+		static constexpr int DEFAULT_SCREENSHOT_QUALITY = 100;
 		static constexpr int DEFAULT_VIDEO_CAPTURE_WIDTH = 640;
 		static constexpr int DEFAULT_VIDEO_CAPTURE_HEIGHT = 480;
 		static constexpr int DEFAULT_AUDIO_CAPTURE_BITRATE = 192;
@@ -785,6 +794,8 @@ struct Pcsx2Config
 					OsdShowVideoCapture : 1,
 					OsdShowInputRec : 1,
 					OsdShowTextureReplacements : 1,
+					OsdShowNA228ResourceMonitor : 1,
+					OsdShowNA228UJFrame : 1,
 					OsdBoldText : 1,
 					HWSpinGPUForReadbacks : 1,
 					HWSpinCPUForReadbacks : 1,
@@ -914,9 +925,13 @@ struct Pcsx2Config
 		int SaveFrameBy = 1;
 
 		s8 ExclusiveFullscreenControl = -1;
-		GSScreenshotSize ScreenshotSize = GSScreenshotSize::WindowResolution;
+		GSScreenshotSize ScreenshotSize = GSScreenshotSize::CustomResolution;
+		int ScreenshotWidth = DEFAULT_SCREENSHOT_WIDTH;
+		int ScreenshotHeight = DEFAULT_SCREENSHOT_HEIGHT;
 		GSScreenshotFormat ScreenshotFormat = GSScreenshotFormat::PNG;
-		int ScreenshotQuality = 90;
+		int ScreenshotPNGCompression = DEFAULT_SCREENSHOT_PNG_COMPRESSION;
+		int ScreenshotJPEGQuality = DEFAULT_SCREENSHOT_QUALITY;
+		int ScreenshotWebPQuality = DEFAULT_SCREENSHOT_QUALITY;
 
 		std::string CaptureContainer = DEFAULT_CAPTURE_CONTAINER;
 		std::string VideoCaptureCodec;
@@ -1339,8 +1354,6 @@ struct Pcsx2Config
 		bool operator!=(const SavestateOptions& right) const;
 	};
 
-	// ------------------------------------------------------------------------
-
 	BITFIELD32()
 	bool
 		CdvdVerboseReads : 1, // enables cdvd read activity verbosely dumped to the console
@@ -1408,6 +1421,7 @@ struct Pcsx2Config
 	std::string CurrentBlockdump;
 	std::string CurrentIRX;
 	std::string CurrentGameArgs;
+	std::string CurrentMemoryCardPath;
 	std::string CustomDataPath;
 	AspectRatioType CurrentAspectRatio = AspectRatioType::RAuto4_3_3_2;
 	// Fall back aspect ratio for games that have patches (when AspectRatioType::RAuto4_3_3_2) is active.
@@ -1450,6 +1464,8 @@ namespace EmuFolders
 	extern std::string Settings;
 	extern std::string Bios;
 	extern std::string Snapshots;
+	extern std::string GSDumps;
+	extern std::string Prints;
 	extern std::string Savestates;
 	extern std::string MemoryCards;
 	extern std::string Logs;
@@ -1462,6 +1478,9 @@ namespace EmuFolders
 	extern std::string GameSettings;
 	extern std::string Textures;
 	extern std::string InputProfiles;
+	extern std::string InputRecordings;
+	extern std::vector<std::string> AdditionalContentFolders;
+	extern std::vector<std::pair<std::string, std::string>> ContentAliases;
 	extern std::string Videos;
 	extern std::string DebuggerLayouts;
 	extern std::string DebuggerSettings;
@@ -1474,7 +1493,22 @@ namespace EmuFolders
 	// Assumes that AppRoot and DataRoot have been initialized.
 	void SetDefaults(SettingsInterface& si);
 	void LoadConfig(SettingsInterface& si);
+	// Replaces the configured Savestates folder for this process without changing settings; empty restores it.
+	void SetSavestatesOverride(std::string path);
+	// Replaces the configured Textures folder for this process without changing settings; empty restores it.
+	void SetTexturesOverride(std::string path);
+	// Replaces the InputRecordings folder for this process without changing settings or creating it.
+	void SetInputRecordingsOverride(std::string path);
+	void LoadContentAliases(SettingsInterface& si);
 	bool EnsureFoldersExist();
+	std::string GetContentAlias(std::string_view serial, u32 crc);
+	std::string GetContentIdentitySerial(std::string_view serial, u32 crc);
+	bool IsContentAlias(std::string_view alias);
+	std::string FindContentAliasFile(std::string_view alias, std::string_view extension);
+	std::vector<std::string> GetContentSearchFolders(const std::string& primary_folder);
+	std::string FindPathInContentFolders(const std::string& primary_folder, std::string_view relative_path);
+	bool IsInputRecordingPathValid(std::string_view path);
+	std::string ResolveInputRecordingPath(std::string_view path);
 
 	/// Opens the specified log file for writing.
 	std::FILE* OpenLogFile(std::string_view name, const char* mode);

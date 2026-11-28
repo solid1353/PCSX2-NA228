@@ -132,7 +132,9 @@ struct HotkeyInfo
 	const char* name;
 	const char* category;
 	const char* display_name;
+	// A null handler is a keyboard shortcut handled by the desktop interface.
 	void (*handler)(s32 pressed);
+	const char* default_binding = nullptr;
 };
 #define DECLARE_HOTKEY_LIST(name) extern const HotkeyInfo name[]
 #define BEGIN_HOTKEY_LIST(name) const HotkeyInfo name[] = {
@@ -233,6 +235,10 @@ namespace InputManager
 	/// Returns a list of all hotkeys. Run by the NA2.28 app, only the hotkeys it gives a player, in the order its
 	/// Hotkeys window lists them and under the names it gives them; no other hotkey is bound there.
 	std::vector<const HotkeyInfo*> GetHotkeyList();
+	const HotkeyInfo* GetHotkeyInfo(std::string_view name);
+	std::string GetHotkeyConfigSection(const HotkeyInfo& hotkey);
+	bool IsHotkeyConfigSection(std::string_view section);
+	std::vector<std::string> GetHotkeyBindings(SettingsInterface& si, const HotkeyInfo& hotkey);
 
 	/// Run by the NA2.28 app, binds its hotkeys to the inputs a new settings file or Restore Defaults gives them, and
 	/// no other.
@@ -318,8 +324,9 @@ namespace InputManager
 	/// Updates host mouse mode (relative/cursor hiding).
 	void UpdateHostMouseMode();
 
-	/// Called when a new input device is connected.
-	void OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name);
+	/// Called when a new input device is connected. A device that was already present when its source started is not
+	/// announced.
+	void OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce = true);
 
 	/// Called when an input device is disconnected.
 	void OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier);
@@ -330,8 +337,8 @@ namespace Host
 	/// Return the current window handle. Needed for DInput.
 	std::optional<WindowInfo> GetTopLevelWindowInfo();
 
-	/// Called when a new input device is connected.
-	void OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name);
+	/// Called when a new input device is connected; announce shows that it connected.
+	void OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name, bool announce);
 
 	/// Called when an input device is disconnected.
 	void OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier);

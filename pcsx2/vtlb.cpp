@@ -515,6 +515,19 @@ void GoemonUnloadTlb(u32 key)
 	}
 }
 
+void vtlb_MisalignedAccess(u32 pc, u32 addr, u32 size, u32 store)
+{
+	const std::string message(fmt::format("Misaligned {}-byte {}, pc=0x{:x} addr=0x{:x}", size, store ? "store" : "load", pc, addr));
+	Console.Error(message);
+	if (!EmuConfig.Cpu.Recompiler.PauseOnMisalignedAccess)
+		return;
+
+	// Pause, let the user try to figure out what went wrong in the debugger.
+	Host::ReportErrorAsync("R5900 Exception", message);
+	VMManager::SetPaused(true);
+	Cpu->ExitExecution();
+}
+
 // Generates a tlbMiss Exception
 static __ri void vtlb_Miss(u32 addr, u32 mode)
 {

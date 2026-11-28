@@ -1,8 +1,35 @@
+add_pcsx2_test(na228_resource_monitor_test
+	na228_resource_monitor_tests.cpp
+	../../../pcsx2/NA228Detection.cpp
+	../../../pcsx2/NA228ResourceMonitor.cpp
+)
+target_compile_features(na228_resource_monitor_test PRIVATE cxx_std_20)
+target_include_directories(na228_resource_monitor_test PRIVATE ../../../pcsx2)
+target_link_libraries(na228_resource_monitor_test PRIVATE fmt::fmt)
+
+add_pcsx2_test(na228_uj_frame_test
+	na228_uj_frame_tests.cpp
+	../../../pcsx2/NA228Detection.cpp
+	../../../pcsx2/NA228UJFrame.cpp
+)
+target_compile_features(na228_uj_frame_test PRIVATE cxx_std_20)
+target_include_directories(na228_uj_frame_test PRIVATE ../../../pcsx2)
+target_link_libraries(na228_uj_frame_test PRIVATE fmt::fmt)
+
 add_pcsx2_test(core_test
+	capture_script_tests.cpp
+	emu_folders_tests.cpp
+	na228_widescreen_tests.cpp
 	gs_dump_tests.cpp
 	input_binding_tests.cpp
 	na228_header_tests.cpp
+	input_recording_tests.cpp
+	launch_setting_tests.cpp
+	memory_card_tests.cpp
+	pine_agent_control_tests.cpp
+	pine_replay_analysis_tests.cpp
 	patch_tests.cpp
+	screenshot_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )

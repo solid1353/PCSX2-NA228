@@ -259,6 +259,8 @@
     <ClCompile Include="ImGui\ImGuiFullscreen.cpp" />
     <ClCompile Include="ImGui\ImGuiManager.cpp" />
     <ClCompile Include="ImGui\ImGuiOverlays.cpp" />
+    <ClCompile Include="NA228ResourceMonitor.cpp" />
+    <ClCompile Include="NA228UJFrame.cpp" />
     <ClCompile Include="NA228Detection.cpp" />
     <ClCompile Include="NA228Widescreen.cpp" />
     <ClCompile Include="Netplay.cpp" />
@@ -291,6 +293,8 @@
     <ClCompile Include="FW.cpp" />
     <ClCompile Include="PerformanceMetrics.cpp" />
     <ClCompile Include="Recording\InputRecording.cpp" />
+    <ClCompile Include="Recording\CaptureScript.cpp" />
+    <ClCompile Include="Recording\CaptureScriptRuntime.cpp" />
     <ClCompile Include="Recording\InputRecordingControls.cpp" />
     <ClCompile Include="Recording\InputRecordingFile.cpp" />
     <ClCompile Include="Recording\PadData.cpp" />
@@ -711,6 +715,8 @@
     <ClInclude Include="ImGui\ImGuiFullscreen.h" />
     <ClInclude Include="ImGui\ImGuiManager.h" />
     <ClInclude Include="ImGui\ImGuiOverlays.h" />
+    <ClInclude Include="NA228ResourceMonitor.h" />
+    <ClInclude Include="NA228UJFrame.h" />
     <ClInclude Include="NA228Detection.h" />
     <ClInclude Include="NA228Widescreen.h" />
     <ClInclude Include="Netplay.h" />
@@ -742,8 +748,10 @@
     <ClInclude Include="FW.h" />
     <ClInclude Include="PerformanceMetrics.h" />
     <ClInclude Include="Recording\InputRecording.h" />
+    <ClInclude Include="Recording\CaptureScript.h" />
     <ClInclude Include="Recording\InputRecordingControls.h" />
     <ClInclude Include="Recording\InputRecordingFile.h" />
+    <ClInclude Include="Recording\InputRecordingTypes.h" />
     <ClInclude Include="Recording\PadData.h" />
     <ClInclude Include="Recording\Utilities\InputRecordingLogger.h" />
     <ClInclude Include="ShaderCacheVersion.h" />

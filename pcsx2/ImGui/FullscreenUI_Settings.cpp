@@ -331,7 +331,10 @@ void FullscreenUI::DrawInputBindingButton(
 	}
 	else if (hovered && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || ImGui::Shortcut(ImGuiKey_NavGamepadMenu)))
 	{
-		bsi->DeleteValue(section, name);
+		if (InputManager::IsHotkeyConfigSection(section))
+			bsi->SetStringValue(section, name, "");
+		else
+			bsi->DeleteValue(section, name);
 		SetSettingsChanged(bsi);
 	}
 	else
@@ -1425,6 +1428,85 @@ void FullscreenUI::DrawFolderSetting(SettingsInterface* bsi, const char* title, 
 	}
 }
 
+static void SaveAdditionalContentFolders(SettingsInterface* bsi, const std::vector<std::string>& folders)
+{
+	std::vector<std::string> stored_folders;
+	stored_folders.reserve(folders.size());
+	for (const std::string& folder : folders)
+		stored_folders.push_back(Path::MakeRelative(folder, EmuFolders::DataRoot));
+	bsi->SetStringList("Folders", "AdditionalContentFolders", stored_folders);
+	FullscreenUI::SetSettingsChanged(bsi);
+	Host::RunOnCPUThread(&VMManager::Internal::UpdateEmuFolders);
+}
+
+static void DrawAdditionalContentFoldersSetting(SettingsInterface* bsi)
+{
+	const std::vector<std::string> folders = EmuFolders::AdditionalContentFolders;
+	if (ImGuiFullscreen::MenuButtonWithValue(FSUI_ICONSTR(ICON_FA_FOLDER_PLUS, "Add Additional Content Folder"),
+			FSUI_CSTR("Adds a folder searched for cheats, game settings, and memory cards."),
+			folders.empty() ? FSUI_CSTR("None configured") : fmt::format(FSUI_FSTR("{} configured"), folders.size()).c_str(), true))
+	{
+		ImGuiFullscreen::OpenFileSelector(FSUI_CSTR("Select Additional Content Folder"), true,
+			[bsi](const std::string& directory) {
+				if (directory.empty())
+					return;
+				std::vector<std::string> folders = EmuFolders::AdditionalContentFolders;
+				const std::string canonical_directory = Path::Canonicalize(directory);
+				const bool duplicate = std::any_of(folders.begin(), folders.end(), [&canonical_directory](const std::string& existing) {
+#ifdef _WIN32
+					return StringUtil::Strcasecmp(existing.c_str(), canonical_directory.c_str()) == 0;
+#else
+					return existing == canonical_directory;
+#endif
+				});
+				if (!duplicate)
+				{
+					auto lock = Host::GetSettingsLock();
+					folders.push_back(canonical_directory);
+					SaveAdditionalContentFolders(bsi, folders);
+				}
+				ImGuiFullscreen::CloseFileSelector();
+			});
+	}
+
+	for (size_t i = 0; i < folders.size(); i++)
+	{
+		const std::string title = fmt::format(FSUI_FSTR("Additional Content Folder {}"), i + 1);
+		if (!ImGuiFullscreen::MenuButton(title.c_str(), folders[i].c_str()))
+			continue;
+
+		ImGuiFullscreen::ChoiceDialogOptions options;
+		if (i > 0)
+			options.emplace_back(FSUI_STR("Move Up"), false);
+		if (i + 1 < folders.size())
+			options.emplace_back(FSUI_STR("Move Down"), false);
+		options.emplace_back(FSUI_STR("Remove"), false);
+		ImGuiFullscreen::OpenChoiceDialog(title.c_str(), false, std::move(options), [bsi, i](s32 index, const std::string& action, bool checked) {
+			if (index < 0)
+			{
+				ImGuiFullscreen::CloseChoiceDialog();
+				return;
+			}
+
+			auto lock = Host::GetSettingsLock();
+			std::vector<std::string> folders = EmuFolders::AdditionalContentFolders;
+			if (i >= folders.size())
+			{
+				ImGuiFullscreen::CloseChoiceDialog();
+				return;
+			}
+			if (action == FSUI_STR("Move Up") && i > 0)
+				std::swap(folders[i], folders[i - 1]);
+			else if (action == FSUI_STR("Move Down") && i + 1 < folders.size())
+				std::swap(folders[i], folders[i + 1]);
+			else if (action == FSUI_STR("Remove"))
+				folders.erase(folders.begin() + i);
+			SaveAdditionalContentFolders(bsi, folders);
+			ImGuiFullscreen::CloseChoiceDialog();
+		});
+	}
+}
+
 void FullscreenUI::DrawPathSetting(SettingsInterface* bsi, const char* title, const char* section, const char* key,
 	const char* default_value, bool enabled /* = true */, float height /* = ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT */,
 	std::pair<ImFont*, float> font /* = g_large_font */, std::pair<ImFont*, float> summary_font /* = g_medium_font */)
@@ -1669,7 +1751,15 @@ void FullscreenUI::SwitchToControllerSettings()
 void FullscreenUI::SwitchToGameSettings(const std::string_view serial, u32 crc)
 {
 	s_game_settings_entry.reset();
-	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::GetGameSettingsPath(serial, crc));
+	const std::string filename = VMManager::GetGameSettingsPath(serial, crc);
+	if (filename.empty())
+	{
+		ShowToast(ICON_FA_TRIANGLE_EXCLAMATION,
+			FSUI_STR("The registered game settings file is missing or duplicated in the configured additional content folders."));
+		return;
+	}
+	s_game_settings_interface = std::make_unique<INISettingsInterface>(filename,
+		VMManager::GetGameSettingsSectionPrefix(serial, crc));
 	s_game_settings_interface->Load();
 	PopulatePatchesAndCheatsList(serial, crc);
 	s_current_main_window = MainWindowType::Settings;
@@ -2935,6 +3025,7 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 		FSUI_NSTR("Display Resolution (Aspect Corrected)"),
 		FSUI_NSTR("Internal Resolution (Aspect Corrected)"),
 		FSUI_NSTR("Internal Resolution (No Aspect Correction)"),
+		FSUI_NSTR("Custom Resolution"),
 	};
 	static constexpr const char* s_screenshot_formats[] = {
 		FSUI_NSTR("PNG"),
@@ -3041,14 +3132,42 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Disable Interlace Offset"),
 		FSUI_CSTR("Disables interlacing offset which may reduce blurring in some situations."), "EmuCore/GS",
 		"disable_interlace_offset", false);
-	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "Screenshot Resolution"), FSUI_CSTR("Determines the resolution at which screenshots will be saved."),
-		"EmuCore/GS", "ScreenshotSize", static_cast<int>(GSScreenshotSize::WindowResolution), s_screenshot_sizes,
+	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "Screenshot Resolution"), FSUI_CSTR("Sets the resolution of all screenshots, including save states and GS dump previews."),
+		"EmuCore/GS", "ScreenshotSize", static_cast<int>(GSScreenshotSize::CustomResolution), s_screenshot_sizes,
 		std::size(s_screenshot_sizes), true);
+	const bool custom_screenshot_resolution = GetEffectiveIntSetting(bsi, "EmuCore/GS", "ScreenshotSize",
+												  static_cast<int>(GSScreenshotSize::CustomResolution)) == static_cast<int>(GSScreenshotSize::CustomResolution);
+	DrawIntSpinBoxSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_LEFT_RIGHT, "Screenshot Width"),
+		FSUI_CSTR("Width in pixels of every screenshot when Custom Resolution is selected."), "EmuCore/GS", "ScreenshotWidth",
+		Pcsx2Config::GSOptions::DEFAULT_SCREENSHOT_WIDTH, 1, Pcsx2Config::GSOptions::MAX_SCREENSHOT_DIMENSION, 1,
+		FSUI_CSTR("%dpx"), custom_screenshot_resolution);
+	DrawIntSpinBoxSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_UP_DOWN, "Screenshot Height"),
+		FSUI_CSTR("Height in pixels of every screenshot when Custom Resolution is selected."), "EmuCore/GS", "ScreenshotHeight",
+		Pcsx2Config::GSOptions::DEFAULT_SCREENSHOT_HEIGHT, 1, Pcsx2Config::GSOptions::MAX_SCREENSHOT_DIMENSION, 1,
+		FSUI_CSTR("%dpx"), custom_screenshot_resolution);
 	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_PHOTO_FILM, "Screenshot Format"), FSUI_CSTR("Selects the format which will be used to save screenshots."),
 		"EmuCore/GS", "ScreenshotFormat", static_cast<int>(GSScreenshotFormat::PNG), s_screenshot_formats, std::size(s_screenshot_formats),
 		true);
-	DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE, "Screenshot Quality"), FSUI_CSTR("Selects the quality at which screenshots will be compressed."),
-		"EmuCore/GS", "ScreenshotQuality", 90, 1, 100, FSUI_CSTR("%d%%"));
+	const auto screenshot_format = static_cast<GSScreenshotFormat>(GetEffectiveIntSetting(bsi, "EmuCore/GS", "ScreenshotFormat",
+		static_cast<int>(GSScreenshotFormat::PNG)));
+	if (screenshot_format == GSScreenshotFormat::PNG)
+	{
+		DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE, "PNG Compression"),
+			FSUI_CSTR("PNG is always lossless. Level 0 disables compression; higher levels generally produce smaller files and take longer to encode."),
+			"EmuCore/GS", "ScreenshotPNGCompression", Pcsx2Config::GSOptions::DEFAULT_SCREENSHOT_PNG_COMPRESSION, 0, 9);
+	}
+	else if (screenshot_format == GSScreenshotFormat::JPEG)
+	{
+		DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE, "JPEG Quality"),
+			FSUI_CSTR("Higher quality preserves more detail and generally produces larger files. JPEG remains lossy at 100%."),
+			"EmuCore/GS", "ScreenshotJPEGQuality", Pcsx2Config::GSOptions::DEFAULT_SCREENSHOT_QUALITY, 1, 100, FSUI_CSTR("%d%%"));
+	}
+	else
+	{
+		DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE, "WebP Quality"),
+			FSUI_CSTR("Higher quality preserves more detail and generally produces larger files. WebP remains lossy at 100%."),
+			"EmuCore/GS", "ScreenshotWebPQuality", Pcsx2Config::GSOptions::DEFAULT_SCREENSHOT_QUALITY, 1, 100, FSUI_CSTR("%d%%"));
+	}
 	DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROW_RIGHT_ARROW_LEFT, "Vertical Stretch"), FSUI_CSTR("Increases or decreases the virtual picture size vertically."),
 		"EmuCore/GS", "StretchY", 100, 10, 300, FSUI_CSTR("%d%%"));
 	DrawIntRectSetting(bsi, FSUI_ICONSTR(ICON_FA_CROP, "Crop"), FSUI_CSTR("Crops the image, while respecting aspect ratio."), "EmuCore/GS", "CropLeft", 0,
@@ -5479,6 +5598,9 @@ void FullscreenUI::DrawHotkeySettingsPage()
 	const HotkeyInfo* last_category = nullptr;
 	for (const HotkeyInfo* hotkey : s_hotkey_list_cache)
 	{
+		if (!hotkey->handler)
+			continue;
+
 		if (!last_category || std::strcmp(hotkey->category, last_category->category) != 0)
 		{
 			MenuHeading(Host::TranslateToCString("Hotkeys", hotkey->category));
@@ -5486,7 +5608,8 @@ void FullscreenUI::DrawHotkeySettingsPage()
 		}
 
 		DrawInputBindingButton(
-			bsi, InputBindingInfo::Type::Button, "Hotkeys", hotkey->name, Host::TranslateToCString("Hotkeys", hotkey->display_name), nullptr, false);
+			bsi, InputBindingInfo::Type::Button, InputManager::GetHotkeyConfigSection(*hotkey).c_str(), hotkey->name,
+			Host::TranslateToCString("Hotkeys", hotkey->display_name), nullptr, false);
 	}
 
 	EndMenuButtons();
@@ -5510,6 +5633,9 @@ void FullscreenUI::DrawFoldersSettingsPage()
 	DrawFolderSetting(bsi, FSUI_ICONSTR(ICON_FA_BANDAGE, "Patches Directory"), "Folders", "Patches", EmuFolders::Patches);
 	DrawFolderSetting(bsi, FSUI_ICONSTR(ICON_FA_SHIRT, "Texture Replacements Directory"), "Folders", "Textures", EmuFolders::Textures);
 	DrawFolderSetting(bsi, FSUI_ICONSTR(ICON_FA_VIDEO, "Video Recording Directory"), "Folders", "Videos", EmuFolders::Videos);
+
+	MenuHeading(FSUI_CSTR("Additional Content"));
+	DrawAdditionalContentFoldersSetting(bsi);
 
 	MenuHeading(FSUI_CSTR("Organization"));
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_FOLDER_OPEN, "Save Snapshots in Game-Specific Folders"),
@@ -5571,19 +5697,6 @@ void FullscreenUI::DrawAdvancedSettingsPage()
 			bsi, FSUI_ICONSTR(ICON_FA_COMPACT_DISC, "CDVD Verbose Reads"), FSUI_CSTR("Logs disc reads from games."), "EmuCore", "CdvdVerboseReads", false);
 	}
 
-	static constexpr const char* s_savestate_compression_type[] = {
-		FSUI_NSTR("Uncompressed"),
-		FSUI_NSTR("Deflate"),
-		FSUI_NSTR("Zstandard"),
-	};
-
-	static constexpr const char* s_savestate_compression_ratio[] = {
-		FSUI_NSTR("Low (Fast)"),
-		FSUI_NSTR("Medium (Recommended)"),
-		FSUI_NSTR("High"),
-		FSUI_NSTR("Very High (Slow, Not Recommended)"),
-	};
-
 	if (show_advanced_settings)
 	{
 		MenuHeading(FSUI_CSTR("Emotion Engine"));
@@ -5614,6 +5727,9 @@ void FullscreenUI::DrawAdvancedSettingsPage()
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_PAUSE, "Pause On TLB Miss"),
 			FSUI_CSTR("Pauses the virtual machine when a TLB miss occurs, instead of ignoring it and continuing."),
 			"EmuCore/CPU/Recompiler", "PauseOnTLBMiss", false);
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_PAUSE, "Pause On Misaligned Access"),
+			FSUI_CSTR("Pauses the virtual machine when an EE load or store's address is not a multiple of its size."),
+			"EmuCore/CPU/Recompiler", "PauseOnMisalignedAccess", false);
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_MEMORY, "Enable Extended RAM (Dev Console)"),
 			FSUI_CSTR("Exposes additional memory to the virtual machine, expanding the EE and IOP memory to 128MB and 8MB respectively."),
 			"EmuCore/CPU", "ExtraMemory", false);
@@ -5655,12 +5771,6 @@ void FullscreenUI::DrawAdvancedSettingsPage()
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_BANDAGE, "Enable Compatibility Patches"),
 			FSUI_CSTR("Automatically loads and applies compatibility patches to known problematic games."), "EmuCore", "EnablePatches",
 			true);
-
-		MenuHeading(FSUI_CSTR("Save State Management"));
-		DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_BOX_OPEN, "Compression Method"), FSUI_CSTR("Sets the compression algorithm for savestate."), "EmuCore",
-			"SavestateCompressionType", static_cast<int>(SavestateCompressionMethod::Zstandard), s_savestate_compression_type, std::size(s_savestate_compression_type), true);
-		DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_COMPRESS, "Compression Level"), FSUI_CSTR("Sets the compression level for savestate."), "EmuCore",
-			"SavestateCompressionRatio", static_cast<int>(SavestateCompressionLevel::Medium), s_savestate_compression_ratio, std::size(s_savestate_compression_ratio), true);
 
 		MenuHeading(FSUI_CSTR("Graphics"));
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_BUG, "Use Debug Device"), FSUI_CSTR("Enables API-level validation of graphics commands."), "EmuCore/GS",
@@ -5977,9 +6087,10 @@ TRANSLATE_NOOP("FullscreenUI", "Selects the aspect ratio to display the game con
 TRANSLATE_NOOP("FullscreenUI", "Selects the aspect ratio for display when a FMV is detected as playing.");
 TRANSLATE_NOOP("FullscreenUI", "Selects the algorithm used to convert the PS2's interlaced output to progressive for display.");
 TRANSLATE_NOOP("FullscreenUI", "Disables interlacing offset which may reduce blurring in some situations.");
-TRANSLATE_NOOP("FullscreenUI", "Determines the resolution at which screenshots will be saved.");
 TRANSLATE_NOOP("FullscreenUI", "Selects the format which will be used to save screenshots.");
-TRANSLATE_NOOP("FullscreenUI", "Selects the quality at which screenshots will be compressed.");
+TRANSLATE_NOOP("FullscreenUI", "PNG is always lossless. Level 0 disables compression; higher levels generally produce smaller files and take longer to encode.");
+TRANSLATE_NOOP("FullscreenUI", "Higher quality preserves more detail and generally produces larger files. JPEG remains lossy at 100%.");
+TRANSLATE_NOOP("FullscreenUI", "Higher quality preserves more detail and generally produces larger files. WebP remains lossy at 100%.");
 TRANSLATE_NOOP("FullscreenUI", "%d%%");
 TRANSLATE_NOOP("FullscreenUI", "Increases or decreases the virtual picture size vertically.");
 TRANSLATE_NOOP("FullscreenUI", "Crops the image, while respecting aspect ratio.");
@@ -6220,9 +6331,6 @@ TRANSLATE_NOOP("FullscreenUI", "Performs just-in-time binary translation of 32-b
 TRANSLATE_NOOP("FullscreenUI", "Compatibility");
 TRANSLATE_NOOP("FullscreenUI", "Automatically loads and applies fixes to known problematic games on game start.");
 TRANSLATE_NOOP("FullscreenUI", "Automatically loads and applies compatibility patches to known problematic games.");
-TRANSLATE_NOOP("FullscreenUI", "Save State Management");
-TRANSLATE_NOOP("FullscreenUI", "Sets the compression algorithm for savestate.");
-TRANSLATE_NOOP("FullscreenUI", "Sets the compression level for savestate.");
 TRANSLATE_NOOP("FullscreenUI", "Graphics");
 TRANSLATE_NOOP("FullscreenUI", "Enables API-level validation of graphics commands.");
 TRANSLATE_NOOP("FullscreenUI", "Forces SW blending and disables several optimizations.");
@@ -6594,8 +6702,16 @@ TRANSLATE_NOOP("FullscreenUI", "FMV Aspect Ratio Override");
 TRANSLATE_NOOP("FullscreenUI", "Deinterlacing");
 TRANSLATE_NOOP("FullscreenUI", "Disable Interlace Offset");
 TRANSLATE_NOOP("FullscreenUI", "Screenshot Resolution");
+TRANSLATE_NOOP("FullscreenUI", "Custom Resolution");
+TRANSLATE_NOOP("FullscreenUI", "Screenshot Width");
+TRANSLATE_NOOP("FullscreenUI", "Screenshot Height");
+TRANSLATE_NOOP("FullscreenUI", "Sets the resolution of all screenshots, including save states and GS dump previews.");
+TRANSLATE_NOOP("FullscreenUI", "Width in pixels of every screenshot when Custom Resolution is selected.");
+TRANSLATE_NOOP("FullscreenUI", "Height in pixels of every screenshot when Custom Resolution is selected.");
 TRANSLATE_NOOP("FullscreenUI", "Screenshot Format");
-TRANSLATE_NOOP("FullscreenUI", "Screenshot Quality");
+TRANSLATE_NOOP("FullscreenUI", "PNG Compression");
+TRANSLATE_NOOP("FullscreenUI", "JPEG Quality");
+TRANSLATE_NOOP("FullscreenUI", "WebP Quality");
 TRANSLATE_NOOP("FullscreenUI", "Vertical Stretch");
 TRANSLATE_NOOP("FullscreenUI", "Crop");
 TRANSLATE_NOOP("FullscreenUI", "Apply Widescreen Patches");

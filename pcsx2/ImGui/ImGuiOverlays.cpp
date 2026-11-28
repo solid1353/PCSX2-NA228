@@ -23,6 +23,10 @@
 #include "ImGui/ImGuiOverlays.h"
 #include "Input/InputManager.h"
 #include "MTGS.h"
+#include "MemoryTypes.h"
+#include "NA228Detection.h"
+#include "NA228ResourceMonitor.h"
+#include "NA228UJFrame.h"
 #include "Netplay.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
@@ -78,6 +82,24 @@ SmallString s_gpu_stats_line;
 SmallString s_speed_icon;
 
 constexpr ImU32 white_color = IM_COL32(255, 255, 255, 255);
+
+static NA228ResourceMonitor::History s_na228_monitor_history;
+static ImVec4 s_performance_overlay_bounds;
+// Top of the next NA228 panel; the panels stack down the left edge.
+static float s_na228_panel_y = 0.0f;
+// Below the last NA228 panel drawn this frame, 0 when none were; top-left OSD messages start there.
+static float s_na228_panels_bottom = 0.0f;
+
+static void IncludePerformanceOverlayBounds(const ImVec2& position, const ImVec2& size)
+{
+	if (!GSConfig.OsdShowNA228ResourceMonitor && !GSConfig.OsdShowNA228UJFrame)
+		return;
+
+	s_performance_overlay_bounds.x = std::min(s_performance_overlay_bounds.x, position.x);
+	s_performance_overlay_bounds.y = std::min(s_performance_overlay_bounds.y, position.y);
+	s_performance_overlay_bounds.z = std::max(s_performance_overlay_bounds.z, position.x + size.x);
+	s_performance_overlay_bounds.w = std::max(s_performance_overlay_bounds.w, position.y + size.y);
+}
 
 // OSD positioning funcs
 ImVec2 CalculateOSDPosition(OsdOverlayPos position, float margin, const ImVec2& text_size, float window_width, float window_height)
@@ -148,6 +170,9 @@ namespace ImGuiManager
 {
 	static void FormatProcessorStat(SmallStringBase& text, double usage, double time);
 	static void DrawPerformanceOverlay(float& position_y, float scale, float margin, float spacing);
+	static void DrawNA228Panel(const char* id, std::span<const NA228ResourceMonitor::Line> lines, float scale, float margin, float spacing);
+	static void DrawNA228ResourceMonitor(float scale, float margin, float spacing);
+	static void DrawNA228UJFrame(float scale, float margin, float spacing);
 	static void DrawShaderCompileIndicator(float scale, float margin, float spacing);
 	static void DrawSettingsOverlay(float scale, float margin, float spacing);
 	static void DrawInputsOverlay(float scale, float margin, float spacing);
@@ -237,6 +262,7 @@ __ri void ImGuiManager::DrawPerformanceOverlay(float& position_y, float scale, f
 	{ \
 		text_size = font->CalcTextSizeA(size, std::numeric_limits<float>::max(), -1.0f, (text), nullptr, nullptr); \
 		const ImVec2 text_pos = CalculatePerformanceOverlayTextPosition(GSConfig.OsdPerformancePos, margin, text_size, GetWindowWidth(), position_y); \
+		IncludePerformanceOverlayBounds(text_pos, text_size); \
 		const bool __bold_osd = GSConfig.OsdBoldText; \
 		dl->AddText(font, size, ImVec2(text_pos.x + shadow_offset, text_pos.y + shadow_offset), IM_COL32(0, 0, 0, 100), (text)); \
 		dl->AddText(font, size, text_pos, color, (text)); \
@@ -727,7 +753,9 @@ __ri void ImGuiManager::DrawPerformanceOverlay(float& position_y, float scale, f
 			const ImVec2 total_size(y_label_w + graph_size.x + right_label_w + 2.0f * pad, graph_size.y + legend_h + 2.0f * pad);
 
 			ImGui::SetNextWindowSize(total_size);
-			ImGui::SetNextWindowPos(CalculatePerformanceOverlayTextPosition(GSConfig.OsdPerformancePos, margin, total_size, GetWindowWidth(), position_y));
+			const ImVec2 graph_position = CalculatePerformanceOverlayTextPosition(GSConfig.OsdPerformancePos, margin, total_size, GetWindowWidth(), position_y);
+			IncludePerformanceOverlayBounds(graph_position, total_size);
+			ImGui::SetNextWindowPos(graph_position);
 			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.45f));
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f * scale);
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -1217,7 +1245,7 @@ __ri void ImGuiManager::DrawInputsOverlay(float scale, float margin, float spaci
 
 __ri void ImGuiManager::DrawInputRecordingOverlay(float& position_y, float scale, float margin, float spacing)
 {
-	if (!GSConfig.OsdShowInputRec ||
+	if ((!GSConfig.OsdShowInputRec && !g_InputRecordingData.is_input_only) ||
 		!g_InputRecording.isActive() ||
 		FullscreenUI::HasActiveWindow())
 		return;
@@ -1242,6 +1270,12 @@ __ri void ImGuiManager::DrawInputRecordingOverlay(float& position_y, float scale
 		dl->AddText(font, size, ImVec2(GetWindowWidth() - margin - text_size.x, position_y), color, (text)); \
 		position_y += text_size.y + spacing; \
 	} while (0)
+
+	if (g_InputRecordingData.is_input_only)
+	{
+		DRAW_LINE(osd_font, font_size, TRANSLATE("ImGuiOverlays", "Recording input"), IM_COL32(255, 0, 0, 255));
+		return;
+	}
 
 	// Status Indicators
 	if (g_InputRecordingData.is_recording)
@@ -1515,6 +1549,7 @@ namespace SaveStateSelectorUI
 	static std::shared_ptr<GSTexture> s_placeholder_texture;
 	static std::string s_load_legend;
 	static std::string s_save_legend;
+	static std::string s_delete_legend;
 	static std::string s_prev_legend;
 	static std::string s_next_legend;
 	static std::string s_close_legend;
@@ -1568,6 +1603,7 @@ void SaveStateSelectorUI::Close()
 	s_open = false;
 	s_load_legend = {};
 	s_save_legend = {};
+	s_delete_legend = {};
 	s_prev_legend = {};
 	s_next_legend = {};
 	s_close_legend = {};
@@ -1581,7 +1617,7 @@ void SaveStateSelectorUI::RefreshList(const std::string& serial, u32 crc)
 			g_gs_device->Recycle(entry.preview_texture.release());
 	}
 
-	for (u32 i = 0; i < VMManager::NUM_SAVE_STATE_SLOTS; i++)
+	for (u32 i = 0; i < static_cast<u32>(VMManager::GetSaveStateSlotCount()); i++)
 		InitializeListEntry(serial, crc, &s_slots[i], static_cast<s32>(i + 1));
 }
 
@@ -1619,6 +1655,10 @@ void SaveStateSelectorUI::DestroyTextures()
 
 void SaveStateSelectorUI::RefreshHotkeyLegend()
 {
+	auto get_binding = [](const char* name) {
+		const HotkeyInfo* hotkey = InputManager::GetHotkeyInfo(name);
+		return Host::GetSmallStringSettingValue(InputManager::GetHotkeyConfigSection(*hotkey).c_str(), name);
+	};
 	auto format_legend_entry = [](SmallString binding, std::string_view caption) {
 		InputManager::PrettifyInputBinding(binding);
 		if (binding.empty())
@@ -1626,22 +1666,24 @@ void SaveStateSelectorUI::RefreshHotkeyLegend()
 		return fmt::format("{} - {}", binding, caption);
 	};
 
-	s_load_legend = format_legend_entry(Host::GetSmallStringSettingValue("Hotkeys", "LoadStateFromSlot"),
+	s_load_legend = format_legend_entry(get_binding("LoadStateFromSlot"),
 		TRANSLATE_STR("ImGuiOverlays", "Load"));
-	s_save_legend = format_legend_entry(Host::GetSmallStringSettingValue("Hotkeys", "SaveStateToSlot"),
+	s_save_legend = format_legend_entry(get_binding("SaveStateToSlot"),
 		TRANSLATE_STR("ImGuiOverlays", "Save"));
-	s_prev_legend = format_legend_entry(Host::GetSmallStringSettingValue("Hotkeys", "PreviousSaveStateSlot"),
+	s_delete_legend = format_legend_entry(get_binding("DeleteStateFromSlot"),
+		TRANSLATE_STR("ImGuiOverlays", "Delete"));
+	s_prev_legend = format_legend_entry(get_binding("PreviousSaveStateSlot"),
 		TRANSLATE_STR("ImGuiOverlays", "Select Previous"));
-	s_next_legend = format_legend_entry(Host::GetSmallStringSettingValue("Hotkeys", "NextSaveStateSlot"),
+	s_next_legend = format_legend_entry(get_binding("NextSaveStateSlot"),
 		TRANSLATE_STR("ImGuiOverlays", "Select Next"));
-	s_close_legend = format_legend_entry(Host::GetSmallStringSettingValue("Hotkeys", "OpenPauseMenu"),
+	s_close_legend = format_legend_entry(get_binding("OpenPauseMenu"),
 		TRANSLATE_STR("ImGuiOverlays", "Close Menu"));
 }
 
 void SaveStateSelectorUI::SelectNextSlot(bool open_selector)
 {
 	const s32 current_slot = s_current_slot.load(std::memory_order_acquire);
-	s_current_slot.store((current_slot == (VMManager::NUM_SAVE_STATE_SLOTS - 1)) ? 0 : (current_slot + 1), std::memory_order_release);
+	s_current_slot.store((current_slot >= (VMManager::GetSaveStateSlotCount() - 1)) ? 0 : (current_slot + 1), std::memory_order_release);
 
 	if (open_selector)
 	{
@@ -1661,7 +1703,7 @@ void SaveStateSelectorUI::SelectNextSlot(bool open_selector)
 void SaveStateSelectorUI::SelectPreviousSlot(bool open_selector)
 {
 	const s32 current_slot = s_current_slot.load(std::memory_order_acquire);
-	s_current_slot.store((current_slot == 0) ? (VMManager::NUM_SAVE_STATE_SLOTS - 1) : (current_slot - 1), std::memory_order_release);
+	s_current_slot.store((current_slot <= 0) ? (VMManager::GetSaveStateSlotCount() - 1) : (current_slot - 1), std::memory_order_release);
 
 	if (open_selector)
 	{
@@ -1751,7 +1793,7 @@ void SaveStateSelectorUI::Draw()
 			const float item_height = std::floor(image_size.y + padding * 2.0f);
 			const float text_indent = image_size.x + padding + padding;
 
-			for (size_t i = 0; i < s_slots.size(); i++)
+			for (size_t i = 0; i < static_cast<size_t>(VMManager::GetSaveStateSlotCount()); i++)
 			{
 				const ListEntry& entry = s_slots[i];
 				const float y_start = item_height * static_cast<float>(i);
@@ -1833,6 +1875,8 @@ void SaveStateSelectorUI::Draw()
 				ImGui::TableNextColumn();
 				ImGui::TextUnformatted(s_next_legend.c_str());
 				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(s_delete_legend.c_str());
+				ImGui::TableNextColumn();
 				ImGui::TextUnformatted(s_close_legend.c_str());
 
 				ImGui::EndTable();
@@ -1885,6 +1929,20 @@ void SaveStateSelectorUI::SaveCurrentSlot()
 	Close();
 }
 
+void SaveStateSelectorUI::DeleteCurrentSlot()
+{
+	Host::RunOnCPUThread([slot = GetCurrentSlot()]() {
+		Error error;
+		if (!VMManager::DeleteStateFromSlot(slot, &error))
+		{
+			Host::AddIconOSDMessage("DeleteStateFromSlot", ICON_FA_TRIANGLE_EXCLAMATION,
+				fmt::format(TRANSLATE_FS("ImGuiOverlays", "Failed to delete state from slot {}: {}"),
+					slot, error.GetDescription()), Host::OSD_ERROR_DURATION);
+		}
+	});
+	Close();
+}
+
 void SaveStateSelectorUI::ShowSlotOSDMessage()
 {
 	const s32 slot = GetCurrentSlot();
@@ -1904,6 +1962,113 @@ void SaveStateSelectorUI::ShowSlotOSDMessage()
 		Host::OSD_QUICK_DURATION);
 }
 
+static std::span<const uint8_t> GetNA228Memory()
+{
+	// VM shutdown waits for the GS thread before releasing EE RAM.
+	const VMState state = VMManager::GetState();
+	if ((state != VMState::Running && state != VMState::Paused) || !eeMem)
+		return {};
+
+	static_assert(NA228Detection::EE_RAM_SIZE == Ps2MemSize::MainRam);
+	return {eeMem->Main, NA228Detection::EE_RAM_SIZE};
+}
+
+void ImGuiManager::SetNA228ResourceMonitor(bool enabled)
+{
+	GSConfig.OsdShowNA228ResourceMonitor = enabled;
+	if (enabled)
+		s_na228_monitor_history = {};
+
+	if (NA228Detection::Detect(GetNA228Memory()))
+		return;
+
+	const char* message = enabled ? "NA228 Resource Monitor on: not an NA228 build" : "NA228 Resource Monitor off";
+	Host::AddKeyedOSDMessage("NA228ResourceMonitor", message, Host::OSD_QUICK_DURATION);
+}
+
+void ImGuiManager::SetNA228UJFrame(bool enabled)
+{
+	GSConfig.OsdShowNA228UJFrame = enabled;
+	const u32 disc_crc = VMManager::GetDiscCRC();
+	if (NA228Detection::Detect(GetNA228Memory()) || disc_crc == NA228UJFrame::UN3_DISC_CRC ||
+		disc_crc == NA228UJFrame::UN4_DISC_CRC)
+	{
+		return;
+	}
+
+	const char* message = enabled ? "NA228 UJ Frame on: not NA2.28, UN3 or UN4" : "NA228 UJ Frame off";
+	Host::AddKeyedOSDMessage("NA228UJFrame", message, Host::OSD_QUICK_DURATION);
+}
+
+void ImGuiManager::DrawNA228Panel(const char* id, std::span<const NA228ResourceMonitor::Line> lines, float scale, float margin, float spacing)
+{
+	ImFont* const font = GetOSDFont();
+	const float font_size = GetFontSizeStandard();
+	const float line_height = ImGuiFullscreen::GetLineHeight({font, font_size}) + spacing;
+	const float padding = 4.0f * scale;
+	float text_width = 0.0f;
+	for (const auto& line : lines)
+		text_width = std::max(text_width, font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, line.text.c_str()).x);
+
+	const ImVec2 size(text_width + 2.0f * padding, line_height * static_cast<float>(lines.size()) - spacing + 2.0f * padding);
+	ImGui::SetNextWindowPos(ImVec2(margin, s_na228_panel_y));
+	ImGui::SetNextWindowSize(size);
+	s_na228_panel_y += size.y + spacing;
+	s_na228_panels_bottom = s_na228_panel_y;
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.45f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	if (ImGui::Begin(id, nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing))
+	{
+		ImDrawList* const dl = ImGui::GetWindowDrawList();
+		const ImVec2 text_position = ImGui::GetCursorScreenPos();
+		float y = text_position.y;
+		const float shadow = std::ceil(scale);
+		for (const auto& line : lines)
+		{
+			const ImU32 color = line.pressure == NA228ResourceMonitor::Pressure::Critical ? IM_COL32(255, 100, 100, 255) :
+			                    line.pressure == NA228ResourceMonitor::Pressure::Warning  ? IM_COL32(255, 220, 80, 255) :
+			                                                                                white_color;
+			dl->AddText(font, font_size, ImVec2(text_position.x + shadow, y + shadow), IM_COL32(0, 0, 0, 180), line.text.c_str());
+			dl->AddText(font, font_size, ImVec2(text_position.x, y), color, line.text.c_str());
+			y += line_height;
+		}
+	}
+	ImGui::End();
+	ImGui::PopStyleVar(3);
+	ImGui::PopStyleColor();
+}
+
+void ImGuiManager::DrawNA228ResourceMonitor(float scale, float margin, float spacing)
+{
+	if (!GSConfig.OsdShowNA228ResourceMonitor)
+		return;
+
+	// Sampling needs proper testing with live NA228 gameplay; it can miss frame-end pool peaks.
+	const auto lines = NA228ResourceMonitor::Format(NA228ResourceMonitor::Sample(GetNA228Memory(), s_na228_monitor_history));
+	if (!lines.empty())
+		DrawNA228Panel("##na228_resource_monitor", lines, scale, margin, spacing);
+}
+
+void ImGuiManager::DrawNA228UJFrame(float scale, float margin, float spacing)
+{
+	if (!GSConfig.OsdShowNA228UJFrame)
+		return;
+
+	std::string text = NA228UJFrame::Format(GetNA228Memory(), VMManager::GetDiscCRC());
+	if (text.empty())
+		return;
+
+	const NA228ResourceMonitor::Line line{std::move(text)};
+	DrawNA228Panel("##na228_uj_frame", {&line, 1}, scale, margin, spacing);
+}
+
+float ImGuiManager::GetNA228PanelsBottom()
+{
+	return s_na228_panels_bottom;
+}
+
 void ImGuiManager::RenderOverlays()
 {
 	const float scale = ImGuiManager::GetGlobalScale();
@@ -1917,8 +2082,15 @@ void ImGuiManager::RenderOverlays()
 	DrawNetplayOverlay(position_y, scale, margin, spacing);
 	DrawJoinedNotice();
 	DrawTextureReplacementsOverlay(position_y, scale, margin, spacing);
+	s_performance_overlay_bounds = ImVec4(GetWindowWidth(), GetWindowHeight(), 0.0f, 0.0f);
 	if (GSConfig.OsdPerformancePos != OsdOverlayPos::None)
 		DrawPerformanceOverlay(position_y, scale, margin, spacing);
+	s_na228_panel_y = (GSConfig.OsdPerformancePos == OsdOverlayPos::TopLeft && s_performance_overlay_bounds.w > s_performance_overlay_bounds.y) ?
+	                      s_performance_overlay_bounds.w + spacing :
+	                      margin;
+	s_na228_panels_bottom = 0.0f;
+	DrawNA228ResourceMonitor(scale, margin, spacing);
+	DrawNA228UJFrame(scale, margin, spacing);
 	DrawSettingsOverlay(scale, margin, spacing);
 	DrawShaderCompileIndicator(scale, margin, spacing);
 	DrawInputsOverlay(scale, margin, spacing);

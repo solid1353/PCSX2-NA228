@@ -164,6 +164,7 @@
     </widget>
     <addaction name="actionViewToolbar"/>
     <addaction name="actionViewLockToolbar"/>
+    <addaction name="actionViewFilterBar"/>
     <addaction name="actionViewStatusBar"/>
     <addaction name="actionViewStatusBarVerbose"/>
     <addaction name="separator"/>
@@ -253,21 +254,17 @@
    <addaction name="actionToolbarStartDisc"/>
    <addaction name="actionToolbarStartBios"/>
    <addaction name="actionToolbarStartFullscreenUI"/>
-   <addaction name="separator"/>
+   <addaction name="actionRescanAllGames"/>
    <addaction name="actionToolbarPowerOff"/>
    <addaction name="actionToolbarReset"/>
    <addaction name="actionToolbarPause"/>
    <addaction name="actionToolbarChangeDisc"/>
-   <addaction name="separator"/>
    <addaction name="actionToolbarScreenshot"/>
    <addaction name="actionVideoCapture"/>
-   <addaction name="separator"/>
    <addaction name="actionToolbarLoadState"/>
    <addaction name="actionToolbarSaveState"/>
-   <addaction name="separator"/>
    <addaction name="actionToolbarFullscreen"/>
    <addaction name="actionToolbarRecenter"/>
-   <addaction name="separator"/>
    <addaction name="actionToolbarSettings"/>
    <addaction name="actionToolbarControllerSettings"/>
    <addaction name="actionToolbarHotkeySettings"/>
@@ -335,6 +332,9 @@
    </property>
    <property name="text">
     <string>&amp;Rescan All Games</string>
+   </property>
+   <property name="iconText">
+    <string comment="In Toolbar">Rescan</string>
    </property>
   </action>
   <action name="actionPowerOff">
@@ -733,6 +733,17 @@
     <string>&amp;Toolbar</string>
    </property>
   </action>
+  <action name="actionViewFilterBar">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Filter Bar</string>
+   </property>
+  </action>
   <action name="actionViewLockToolbar">
    <property name="checkable">
     <bool>true</bool>
@@ -839,9 +850,6 @@
    <property name="text">
     <string>Zoom &amp;In (Grid View)</string>
    </property>
-   <property name="shortcut">
-    <string>Ctrl++</string>
-   </property>
   </action>
   <action name="actionGridViewZoomOut">
    <property name="icon">
@@ -849,9 +857,6 @@
    </property>
    <property name="text">
     <string>Zoom &amp;Out (Grid View)</string>
-   </property>
-   <property name="shortcut">
-    <string>Ctrl+-</string>
    </property>
   </action>
   <action name="actionGridViewRefreshCovers">
