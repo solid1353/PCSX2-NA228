@@ -38,11 +38,11 @@ InputRecording g_InputRecording;
 
 bool InputRecording::create(const std::string& fileName, const bool fromSaveState, const std::string& authorName)
 {
+	m_controls.setRecordModeEnabled(true);
 	if (!m_file.openNew(fileName, fromSaveState))
 	{
 		return false;
 	}
-	m_view_only = false;
 
 	m_controls.setRecordMode();
 	if (fromSaveState)
@@ -81,13 +81,13 @@ bool InputRecording::create(const std::string& fileName, const bool fromSaveStat
 	return true;
 }
 
-bool InputRecording::play(const std::string& filename, bool view_only)
+bool InputRecording::play(const std::string& filename)
 {
-	if (!m_file.openExisting(filename, view_only))
+	m_controls.setRecordModeEnabled(false);
+	if (!m_file.openExisting(filename))
 	{
 		return false;
 	}
-	m_view_only = view_only;
 
 	// Either load the savestate, or restart the game
 	if (m_file.fromSaveState())
@@ -283,19 +283,45 @@ bool InputRecording::isActive() const
 
 void InputRecording::handleExceededFrameCounter()
 {
-	// if we go past the end, switch to recording mode so nothing is lost, unless the recording is only played: then
-	// the playback ends and the game plays on
+	// Writable recordings continue past the end in record mode. Read-only playback stops there.
 	if (m_frame_counter >= m_file.getTotalFrames() && m_controls.isReplaying())
 	{
-		if (m_view_only)
-			closeActiveFile();
-		else
+		if (m_controls.isRecordModeEnabled())
 			m_controls.setRecordMode(false);
+		else
+			VMManager::SetPaused(true);
+	}
+}
+
+void InputRecording::stopReadOnlyReplayAtEndOnResume()
+{
+	if (m_is_active && m_controls.isReplaying() && !m_controls.isRecordModeEnabled() &&
+		m_frame_counter >= m_file.getTotalFrames())
+	{
+		stop();
 	}
 }
 
 void InputRecording::handleReset()
 {
+	// A power-on recording reset while it records starts over: what it recorded is discarded, and it records again
+	// from this power-on, as it did from the first.
+	if (m_initial_load_complete && m_type == Type::POWER_ON && m_controls.isRecording())
+	{
+		m_recordingQueue = {};
+		m_controls.clearControlQueue();
+		if (!m_file.restartPowerOnRecording())
+		{
+			closeActiveFile();
+			InputRec::log(TRANSLATE_STR("InputRecording", "Failed to restart input recording; recording stopped."), Host::OSD_ERROR_DURATION);
+			return;
+		}
+		m_starting_frame = 0;
+		m_frame_counter_stateless = 0;
+		initializeState();
+		InputRec::log(TRANSLATE_STR("InputRecording", "Input recording restarted from power-on."), Host::OSD_INFO_DURATION);
+		return;
+	}
 	if (m_initial_load_complete)
 	{
 		adjustFrameCounterOnReRecord(0);
@@ -375,7 +401,8 @@ void InputRecording::adjustFrameCounterOnReRecord(u32 newFrameCounter)
 	}
 	m_frame_counter = newFrameCounter - m_starting_frame;
 	m_frame_counter_stateless--;
-	m_file.setTotalFrames(m_frame_counter);
+	if (m_controls.isRecording())
+		m_file.setTotalFrames(m_frame_counter);
 	InformGSThread();
 }
 

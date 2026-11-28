@@ -1901,7 +1901,8 @@ void VMManager::Restart()
 		return;
 	}
 
-	if (s_boot_state.empty())
+	// A recording that starts at power-on plays or records again from power-on.
+	if (s_boot_state.empty() || (g_InputRecording.isActive() && !g_InputRecording.isTypeSavestate()))
 	{
 		Reset();
 		return;
@@ -2925,6 +2926,9 @@ void VMManager::SetPaused(bool paused)
 	// A live netplay match never pauses, whatever asks: the other PC would wait, and end the match after 10 seconds.
 	if (paused && !Netplay::CanPause())
 		return;
+
+	if (!paused && GetState() == VMState::Paused)
+		g_InputRecording.stopReadOnlyReplayAtEndOnResume();
 
 	Console.WriteLn(paused ? "(VMManager) Pausing..." : "(VMManager) Resuming...");
 	SetState(paused ? VMState::Paused : VMState::Running);

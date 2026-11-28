@@ -108,6 +108,7 @@ bool InputRecordingFile::openNew(const std::string& path, bool fromSavestate)
 	}
 
 	m_filename = path;
+	m_writable = true;
 	m_totalFrames = 0;
 	m_undoCount = 0;
 	m_header.init();
@@ -116,9 +117,30 @@ bool InputRecordingFile::openNew(const std::string& path, bool fromSavestate)
 	return true;
 }
 
-bool InputRecordingFile::openExisting(const std::string& path, bool read_only)
+bool InputRecordingFile::restartPowerOnRecording()
 {
-	if ((m_recordingFile = FileSystem::OpenCFile(path.data(), read_only ? "rb" : "rb+")) == nullptr)
+	if (!m_recordingFile || !m_writable || m_savestate || fflush(m_recordingFile) != 0)
+	{
+		return false;
+	}
+
+	const std::string filename = m_filename;
+	if (!close())
+		return false;
+	m_recordingFile = FileSystem::OpenCFile(filename.c_str(), "wb+");
+	if (!m_recordingFile)
+		return false;
+	m_filename = filename;
+	m_writable = true;
+	m_totalFrames = 0;
+	m_undoCount = 0;
+	return writeHeader() && fflush(m_recordingFile) == 0;
+}
+
+bool InputRecordingFile::openExisting(const std::string& path)
+{
+	if ((m_recordingFile = FileSystem::OpenSharedCFile(
+			 path.data(), "rb", FileSystem::FileShareMode::DenyWrite)) == nullptr)
 	{
 		InputRec::consoleLog(fmt::format("Input recording file opening failed. Error - {}", strerror(errno)));
 		return false;
@@ -132,6 +154,7 @@ bool InputRecordingFile::openExisting(const std::string& path, bool read_only)
 	}
 
 	m_filename = path;
+	m_writable = false;
 	InputRecording::InformGSThread();
 	return true;
 }
@@ -157,7 +180,7 @@ std::optional<PadData> InputRecordingFile::readPadData(const uint frame, const u
 
 void InputRecordingFile::setTotalFrames(u32 frame)
 {
-	if (m_recordingFile == nullptr)
+	if (m_recordingFile == nullptr || !m_writable)
 	{
 		return;
 	}
@@ -169,7 +192,7 @@ void InputRecordingFile::setTotalFrames(u32 frame)
 
 bool InputRecordingFile::writeHeader() const
 {
-	if (m_recordingFile == nullptr)
+	if (m_recordingFile == nullptr || !m_writable)
 	{
 		return false;
 	}
@@ -186,7 +209,7 @@ bool InputRecordingFile::writeHeader() const
 
 bool InputRecordingFile::writePadData(const uint frame, const PadData data) const
 {
-	if (m_recordingFile == nullptr)
+	if (m_recordingFile == nullptr || !m_writable)
 	{
 		return false;
 	}
