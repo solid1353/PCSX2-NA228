@@ -169,8 +169,13 @@ namespace
 		{
 			QStyleOptionToolButton option;
 			initStyleOption(&option);
-			const int decoration_width = minimumSizeHint().width();
-			option.text = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, width() - decoration_width));
+			// Only short of the width it asks for: the text's width in whole pixels can be a fraction of a pixel
+			// narrower than the text, as at display scaling, which would cut a text that fits.
+			if (width() < sizeHint().width())
+			{
+				const int decoration_width = minimumSizeHint().width();
+				option.text = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, width() - decoration_width));
+			}
 			QStylePainter painter(this);
 			painter.drawComplexControl(QStyle::CC_ToolButton, option);
 		}
