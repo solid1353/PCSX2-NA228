@@ -74,6 +74,11 @@
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
+#include "common/RedtapeWilCom.h"
+#include "pcsx2/windows/PCSX2Resources.h"
+#include <propkey.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #elif defined(__APPLE__)
 #include <libproc.h>
@@ -1958,8 +1963,43 @@ QString QtHost::GetAppConfigSuffix()
 
 QIcon QtHost::GetAppIcon()
 {
-	return QIcon(QStringLiteral(":/icons/AppIcon64.png"));
+	return QIcon(Host::RunByNA228App() ? QStringLiteral(":/icons/AppIcon64.png") :
+									   QStringLiteral(":/icons/PCSX2AppIcon64.png"));
 }
+
+#ifdef _WIN32
+static constexpr wchar_t STANDALONE_APP_USER_MODEL_ID[] = L"PCSX2Team.PCSX2.Standalone";
+
+void QtHost::SetStandaloneTaskbarProperties(WId window_id)
+{
+	if (Host::RunByNA228App() || s_surfaceless_mode)
+		return;
+
+	wil::com_ptr_nothrow<IPropertyStore> properties;
+	if (FAILED(SHGetPropertyStoreForWindow(reinterpret_cast<HWND>(window_id), IID_PPV_ARGS(properties.put()))))
+		return;
+
+	const auto set_property = [&properties](const PROPERTYKEY& key, std::wstring value) {
+		PROPVARIANT property = {};
+		property.vt = VT_LPWSTR;
+		property.pwszVal = value.data();
+		return SUCCEEDED(properties->SetValue(key, property));
+	};
+
+	const std::wstring executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
+	static constexpr PROPERTYKEY relaunch_command = INIT_PKEY_AppUserModel_RelaunchCommand;
+	static constexpr PROPERTYKEY relaunch_display_name = INIT_PKEY_AppUserModel_RelaunchDisplayNameResource;
+	static constexpr PROPERTYKEY relaunch_icon = INIT_PKEY_AppUserModel_RelaunchIconResource;
+	static constexpr PROPERTYKEY app_id = INIT_PKEY_AppUserModel_ID;
+	// Setting the ID refreshes the taskbar, so set the pin's relaunch details first.
+	if (set_property(relaunch_command, L"\"" + executable + L"\"") && set_property(relaunch_display_name, L"PCSX2") &&
+		set_property(relaunch_icon, executable + L",-" + std::to_wstring(IDI_PCSX2_STANDALONE)) &&
+		set_property(app_id, STANDALONE_APP_USER_MODEL_ID))
+	{
+		properties->Commit();
+	}
+}
+#endif
 
 QString QtHost::GetResourcesBasePath()
 {
@@ -3689,6 +3729,12 @@ int main(int argc, char* argv[])
 	std::shared_ptr<VMBootParameters> autoboot;
 	if (!QtHost::ParseCommandLineOptions(app.arguments(), autoboot))
 		return EXIT_FAILURE;
+
+	app.setWindowIcon(QtHost::GetAppIcon());
+#ifdef _WIN32
+	if (!Host::RunByNA228App() && !s_surfaceless_mode)
+		SetCurrentProcessExplicitAppUserModelID(STANDALONE_APP_USER_MODEL_ID);
+#endif
 
 	// Bail out if we can't find any config.
 	if (!QtHost::InitializeConfig())

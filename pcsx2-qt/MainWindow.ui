@@ -16,11 +16,6 @@
   <property name="windowTitle">
    <string>PCSX2</string>
   </property>
-  <property name="windowIcon">
-   <iconset>
-    <normalon>:/icons/AppIcon64.png</normalon>
-   </iconset>
-  </property>
   <property name="unifiedTitleAndToolBarOnMac">
    <bool>true</bool>
   </property>
@@ -579,10 +574,6 @@
    </property>
   </action>
   <action name="actionAbout">
-   <property name="icon">
-    <iconset resource="resources/resources.qrc">
-     <normaloff>:/icons/AppIcon64.png</normaloff>:/icons/AppIcon64.png</iconset>
-   </property>
    <property name="text">
     <string>&amp;About PCSX2...</string>
    </property>

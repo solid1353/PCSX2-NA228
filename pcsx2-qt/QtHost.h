@@ -25,6 +25,9 @@
 #include <QtCore/QThread>
 
 #include <QtGui/QIcon>
+#ifdef _WIN32
+#include <QtGui/qwindowdefs.h>
+#endif
 
 class SettingsInterface;
 
@@ -286,6 +289,9 @@ namespace QtHost
 
 	/// Returns the main application icon.
 	QIcon GetAppIcon();
+#ifdef _WIN32
+	void SetStandaloneTaskbarProperties(WId window_id);
+#endif
 
 	/// Returns the base path for resources. This may be : prefixed, if we're using embedded resources.
 	QString GetResourcesBasePath();

@@ -28,6 +28,10 @@ players get; started any other way, it behaves as these documents describe.
 - Other programs may only read a folder card's files while PCSX2 has them
   open (`pcsx2/SIO/Memcard/MemoryCardFolder.cpp`).
 
+Standalone PCSX2 uses its original icon in its windows. On Windows, its
+taskbar button and new pins use that artwork through a standalone application
+ID. The shared executable's default file icon is the NA2.28 artwork.
+
 Start File Directory (`StartFile` in `[Folders]`) sets the Start File folder; when empty or missing, it uses the last folder used.
 
 `InputProfileName` in `PCSX2.ini`'s `[EmuCore]` names a default input profile

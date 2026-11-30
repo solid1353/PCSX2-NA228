@@ -19,11 +19,6 @@
   <property name="windowTitle">
    <string>PCSX2 Settings</string>
   </property>
-  <property name="windowIcon">
-   <iconset>
-    <normalon>:/icons/AppIcon64.png</normalon>
-   </iconset>
-  </property>
   <layout class="QGridLayout" name="gridLayout" columnstretch="0,1">
    <item row="0" column="0">
     <widget class="QListWidget" name="settingsCategory">

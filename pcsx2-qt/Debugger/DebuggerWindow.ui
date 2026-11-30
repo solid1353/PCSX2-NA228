@@ -13,11 +13,6 @@
   <property name="windowTitle">
    <string>PCSX2 Debugger</string>
   </property>
-  <property name="windowIcon">
-   <iconset>
-    <normalon>:/icons/AppIcon64.png</normalon>
-   </iconset>
-  </property>
   <widget class="QMenuBar" name="menuBar">
    <property name="geometry">
     <rect>

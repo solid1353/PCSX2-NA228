@@ -1,6 +1,7 @@
 // Microsoft Visual C++ generated resource script.
 //
 #include "svnrev.h"
+#include "PCSX2Resources.h"
 
 #define STRINGIZE2(s) #s
 #define STRINGIZE(s) STRINGIZE2(s)
@@ -116,7 +117,8 @@ END
 
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
-IDI_ICON2               ICON                    "AppIcon.ico"
+IDI_NA228_APPLICATION   ICON                    "AppIcon.ico"
+IDI_PCSX2_STANDALONE    ICON                    "PCSX2Standalone.ico"
 /////////////////////////////////////////////////////////////////////////////
 
 

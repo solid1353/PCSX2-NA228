@@ -448,6 +448,7 @@ void MainWindow::initialize()
 
 #ifdef _WIN32
 	registerForDeviceNotifications();
+	QtHost::SetStandaloneTaskbarProperties(winId());
 #endif
 
 	if (Host::GetBoolSettingValue("EmuCore", "EnableMouseLock", false))
@@ -481,6 +482,7 @@ QWidget* MainWindow::getContentParent()
 
 void MainWindow::setupAdditionalUi()
 {
+	m_ui.actionAbout->setIcon(QtHost::GetAppIcon());
 	makeIconsMasks(menuBar());
 	updateAdvancedSettingsVisibility();
 	setupStatusBarWidgets();
@@ -4156,6 +4158,8 @@ void MainWindow::createDisplayWidget(bool fullscreen, bool render_to_main)
 #ifdef DISPLAY_SURFACE_WINDOW
 		m_display_surface->setTitle(windowTitle());
 		m_display_surface->setIcon(windowIcon());
+		if (!Host::RunByNA228App() && !Host::InSurfacelessMode())
+			QtHost::SetStandaloneTaskbarProperties(m_display_surface->winId());
 #else
 		m_display_container = m_display_surface->createWindowContainer();
 		m_display_container->setWindowTitle(windowTitle());
