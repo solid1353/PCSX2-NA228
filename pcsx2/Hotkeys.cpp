@@ -209,6 +209,14 @@ DEFINE_HOTKEY("ResetVM", TRANSLATE_NOOP("Hotkeys", "System"), TRANSLATE_NOOP("Ho
 		if (!pressed && VMManager::HasValidVM())
 			VMManager::RequestReset();
 	})
+DEFINE_HOTKEY("SkipTLBMissPauses", TRANSLATE_NOOP("Hotkeys", "System"),
+	TRANSLATE_NOOP("Hotkeys", "Skip TLB Miss Pauses for This Session"), [](s32 pressed) {
+		if (!pressed && VMManager::HasValidVM())
+		{
+			VMManager::SkipTLBMissPauses();
+			Host::AddKeyedOSDMessage("SkipTLBMissPauses", TRANSLATE_STR("Hotkeys", "TLB miss pauses disabled for this session."));
+		}
+	})
 DEFINE_HOTKEY("ReloadPatches", TRANSLATE_NOOP("Hotkeys", "System"), TRANSLATE_NOOP("Hotkeys", "Reload Patches"),
 	[](s32 pressed) {
 		if (!pressed && VMManager::HasValidVM())

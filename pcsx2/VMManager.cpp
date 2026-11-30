@@ -231,6 +231,7 @@ static std::pair<u32, u32> s_elf_text_range;
 static bool s_elf_executed = false;
 static std::string s_elf_override;
 static std::string s_input_profile_name;
+static bool s_skip_tlb_miss_pauses = false;
 static u32 s_frame_advance_count = 0;
 static u32 s_frame_advance_hotkey_held_count = 0;
 static u64 s_frame_advance_hotkey_start_ticks = 0;
@@ -1606,6 +1607,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	Host::CancelGameListRefresh();
 
 	s_state.store(VMState::Initializing, std::memory_order_release);
+	s_skip_tlb_miss_pauses = false;
 	ResetFrameAdvanceHotkeyState();
 	s_vm_thread_handle = Threading::ThreadHandle::GetForCallingThread();
 	Host::OnVMStarting();
@@ -3627,6 +3629,16 @@ void VMManager::IdlePollUpdate()
 			FrameAdvance(1);
 		}
 	}
+}
+
+void VMManager::SkipTLBMissPauses()
+{
+	s_skip_tlb_miss_pauses = true;
+}
+
+bool VMManager::ShouldPauseOnTLBMiss()
+{
+	return EmuConfig.Cpu.Recompiler.PauseOnTLBMiss && !s_skip_tlb_miss_pauses;
 }
 
 void VMManager::SetPaused(bool paused)

@@ -548,7 +548,7 @@ static __ri void vtlb_Miss(u32 addr, u32 mode)
 	}
 
 	const std::string message(fmt::format("TLB Miss, pc=0x{:x} addr=0x{:x} [{}]", cpuRegs.pc, addr, mode ? "store" : "load"));
-	if (EmuConfig.Cpu.Recompiler.PauseOnTLBMiss)
+	if (VMManager::ShouldPauseOnTLBMiss())
 	{
 		// Pause, let the user try to figure out what went wrong in the debugger.
 		Host::ReportErrorAsync("R5900 Exception", message);

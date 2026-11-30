@@ -91,6 +91,10 @@ block, as with Pause On TLB Miss. The recompiler checks only while the setting
 is on; the interpreter always logs such accesses (`pcsx2/vtlb.cpp`,
 `pcsx2/x86/ix86-32/iR5900LoadStore.cpp`).
 
+The System hotkey Skip TLB Miss Pauses for This Session lets the recompiler log
+TLB misses and continue until the next VM boot. Its binding is available in
+standalone PCSX2. The saved setting applies again on the next boot.
+
 The toolbar's Settings button always opens Settings, without a menu while a
 game runs (`pcsx2-qt/MainWindow.cpp`).
 

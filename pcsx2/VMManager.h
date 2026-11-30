@@ -163,6 +163,9 @@ namespace VMManager
 
 	/// Changes the pause state of the VM, resetting anything needed when unpausing.
 	void SetPaused(bool paused);
+	/// Suppresses TLB miss pauses until the next VM boot.
+	void SkipTLBMissPauses();
+	bool ShouldPauseOnTLBMiss();
 
 	/// Reloads settings, and applies any changes present.
 	void ApplySettings();
