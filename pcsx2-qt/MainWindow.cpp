@@ -552,23 +552,14 @@ void MainWindow::setupAdditionalUi()
 	{
 		m_ui.toolBar->setContextMenuPolicy(Qt::PreventContextMenu);
 		EqualizeToolBarButtons(m_ui.toolBar);
-
-		// How wide the labelled toolbar is, and how much wider a window gets once the toolbar shows icons only, which
-		// leaves the picture more height: up to twice the height the labels take, for pictures up to twice as wide
-		// as tall.
-		setToolbarStyle(Qt::ToolButtonIconOnly);
-		const QSize icons_only = m_ui.toolBar->sizeHint();
-		setToolbarStyle(Qt::ToolButtonTextUnderIcon);
-		const QSize labelled = m_ui.toolBar->sizeHint();
-		m_labelled_toolbar_width = labelled.width();
-		m_icons_only_toolbar_slack = 2 * std::max(labelled.height() - icons_only.height(), 0);
-		Console.WriteLnFmt("Toolbar: {}x{} with labels, {}x{} with icons only.", labelled.width(), labelled.height(),
-			icons_only.width(), icons_only.height());
+		measureToolbar();
 	}
 	else
 	{
-		// Outside the NA2.28 app, the toolbar's buttons can be chosen and reordered.
+		// Outside the NA2.28 app, the toolbar's buttons can be chosen and reordered, and the toolbar moved.
 		setupToolbarCustomization();
+		connect(m_ui.toolBar, &QToolBar::orientationChanged, this, &MainWindow::refitToolbarLabels);
+		connect(m_ui.toolBar, &QToolBar::topLevelChanged, this, &MainWindow::refitToolbarLabels);
 	}
 
 	for (u32 scale = 0; scale <= 10; scale++)
@@ -874,6 +865,7 @@ void MainWindow::rebuildToolbar()
 		}
 	}
 	EqualizeToolBarButtons(m_ui.toolBar);
+	refitToolbarLabels();
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
@@ -3825,12 +3817,43 @@ void MainWindow::setToolbarStyle(Qt::ToolButtonStyle style)
 	m_ui.toolBar->layout()->invalidate();
 }
 
+void MainWindow::measureToolbar()
+{
+	// How wide the labelled toolbar is, and how much wider a window gets once the toolbar shows icons only, which
+	// leaves the picture more height: up to twice the height the labels take, for pictures up to twice as wide
+	// as tall.
+	setToolbarStyle(Qt::ToolButtonIconOnly);
+	const QSize icons_only = m_ui.toolBar->sizeHint();
+	setToolbarStyle(Qt::ToolButtonTextUnderIcon);
+	const QSize labelled = m_ui.toolBar->sizeHint();
+	m_labelled_toolbar_width = labelled.width();
+	m_icons_only_toolbar_slack = 2 * std::max(labelled.height() - icons_only.height(), 0);
+	Console.WriteLnFmt("Toolbar: {}x{} with labels, {}x{} with icons only.", labelled.width(), labelled.height(),
+		icons_only.width(), icons_only.height());
+}
+
+void MainWindow::refitToolbarLabels()
+{
+	// Outside the NA2.28 app the toolbar's buttons and place change: across the window it is measured again for
+	// them, and docked at a side or floating it keeps its labels.
+	if (m_ui.toolBar->orientation() == Qt::Horizontal && !m_ui.toolBar->isFloating())
+	{
+		measureToolbar();
+		updateToolbarLabels(width());
+	}
+	else
+	{
+		m_labelled_toolbar_width = 0;
+		setToolbarStyle(Qt::ToolButtonTextUnderIcon);
+	}
+}
+
 void MainWindow::updateToolbarLabels(int window_width)
 {
-	// Run by the NA2.28 app, the toolbar shows icons only, with the names as tooltips, while its labelled buttons
-	// don't fit the window, and labels again once they fit with the room the taller toolbar takes from the picture,
-	// so it doesn't switch back and forth.
-	if (!Host::RunByNA228App() || m_labelled_toolbar_width <= 0)
+	// The toolbar shows icons only, with the names as tooltips, while its labelled buttons don't fit the window,
+	// and labels again once they fit with the room the taller toolbar takes from the picture, so it doesn't switch
+	// back and forth.
+	if (m_labelled_toolbar_width <= 0)
 		return;
 
 	const bool labelled = (m_ui.toolBar->toolButtonStyle() == Qt::ToolButtonTextUnderIcon);

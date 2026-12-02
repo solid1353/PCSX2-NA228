@@ -272,6 +272,8 @@ private:
 	void centerDisplayWindow();
 	void centerMainWindow();
 	void setToolbarStyle(Qt::ToolButtonStyle style);
+	void measureToolbar();
+	void refitToolbarLabels();
 	void updateToolbarLabels(int window_width);
 #ifdef _WIN32
 	void updateSideFrameMargins(bool remeasure);
@@ -423,7 +425,7 @@ private:
 	QMargins m_side_frame_margins;
 	bool m_is_temporarily_windowed = false;
 
-	// Run by the NA2.28 app: the labelled toolbar's width, and how much wider a window gets with icons only.
+	// The labelled toolbar's width, 0 while it keeps its labels, and how much wider a window gets with icons only.
 	int m_labelled_toolbar_width = 0;
 	int m_icons_only_toolbar_slack = 0;
 
