@@ -11,6 +11,7 @@
 #include "Patch.h"
 #include "R3000A.h"
 #include "R5900OpcodeTables.h"
+#include "Recording/CaptureScript.h"
 #include "VMManager.h"
 #include "vtlb.h"
 #include "x86/BaseblockEx.h"
@@ -1693,6 +1694,14 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// add breakpoint
 	if (!delayslot)
 	{
+		// The capture script's pad-read hook runs inside the block and returns to it: it only writes RAM, so the
+		// block isn't split and emulated timing is unchanged.
+		if (pc == CaptureScript::Runtime::g_hook_pc)
+		{
+			iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+			xFastCall((void*)CaptureScript::Runtime::OnHook);
+		}
+
 		if(encodeBreakpoint() || encodeMemcheck())
 			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_EE);
 	}

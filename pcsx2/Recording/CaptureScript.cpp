@@ -101,6 +101,9 @@ namespace CaptureScript
 			{
 				Program result;
 				bool capturing = false;
+				bool updates = false;
+				u64 update_count = 0;
+				u64 last_at = 0;
 				while (!AtEnd())
 				{
 					Statement statement{};
@@ -114,43 +117,9 @@ namespace CaptureScript
 					}
 					if (command == "wait")
 					{
-						statement.type = Statement::Type::Wait;
-						Read first_read;
-						if (!ParseRead(first_read, 0))
+						if (!ParseCondition(statement))
 							return std::nullopt;
-						if (Word() == "changes")
-						{
-							statement.type = Statement::Type::WaitChanges;
-							statement.change_read = std::move(first_read);
-						}
-						else
-						{
-							statement.condition.emplace_back();
-							for (;;)
-							{
-								Comparison comparison{};
-								comparison.read = std::move(first_read);
-								if (!ParseOperator(comparison.op) || !SignedNumber(comparison.number))
-									return std::nullopt;
-								statement.condition.back().push_back(std::move(comparison));
-								if (Take("&&"))
-								{
-									first_read = Read{};
-									if (!ParseRead(first_read, 0))
-										return std::nullopt;
-									continue;
-								}
-								if (Take("||"))
-								{
-									statement.condition.emplace_back();
-									first_read = Read{};
-									if (!ParseRead(first_read, 0))
-										return std::nullopt;
-									continue;
-								}
-								break;
-							}
-						}
+						statement.type = statement.on_change ? Statement::Type::WaitChanges : Statement::Type::Wait;
 						if (Word() != "within" || !Number(statement.frames) || statement.frames == 0)
 							return Error("expected 'within' and a positive frame count");
 					}
@@ -163,34 +132,82 @@ namespace CaptureScript
 					else if (command == "hold")
 					{
 						statement.type = Statement::Type::Hold;
-						// Bits use the DualShock wire order, with one meaning pressed here.
-						static constexpr std::string_view names[] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
-							"l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
-						const std::string_view first = Word();
-						if (first != "none")
-						{
-							std::string_view button = first;
-							for (;;)
-							{
-								const auto found = std::find(std::begin(names), std::end(names), button);
-								if (found == std::end(names))
-									return Error("unknown button");
-								statement.buttons |= static_cast<u16>(1u << (found - std::begin(names)));
-								if (!Take("+"))
-									break;
-								button = Word();
-							}
-						}
+						if (!ParseHold(statement))
+							return std::nullopt;
 					}
 					else if (command == "sticks")
 					{
 						statement.type = Statement::Type::Sticks;
-						for (u8& axis : statement.sticks)
+						if (!ParseSticks(statement))
+							return std::nullopt;
+					}
+					else if (command == "hook")
+					{
+						if (!result.empty())
+							return Error("hook must be the script's first statement");
+						statement.type = Statement::Type::Hook;
+						if (!ParseHook(statement.hook))
+							return std::nullopt;
+					}
+					else if (command == "updates")
+					{
+						if (result.empty() || result.front().type != Statement::Type::Hook)
+							return Error("updates needs a hook as the script's first statement");
+						if (updates)
+							return Error("a script takes one updates statement");
+						statement.type = Statement::Type::Updates;
+						if (!ParseCondition(statement))
+							return std::nullopt;
+						if (Word() != "within" || !Number(statement.frames) || statement.frames == 0)
+							return Error("expected 'within' and a positive frame count");
+						if (Word() != "for" || !Number(statement.update_count) || statement.update_count == 0)
+							return Error("expected 'for' and a positive update count");
+						const size_t before_word = m_pos;
+						if (Word() == "log")
 						{
-							u64 value;
-							if (!Number(value) || value > 255)
-								return Error("sticks requires four axis values in 0..255 (right X/Y, left X/Y)");
-							axis = static_cast<u8>(value);
+							if (!ParseLogTarget(statement))
+								return std::nullopt;
+						}
+						else
+						{
+							m_pos = before_word;
+						}
+						updates = true;
+						update_count = statement.update_count;
+					}
+					else if (command == "at")
+					{
+						if (!updates)
+							return Error("at needs an updates statement before it");
+						statement.type = Statement::Type::At;
+						if (!Number(statement.update))
+							return std::nullopt;
+						if (statement.update >= update_count)
+							return Error("at names an update past the updates statement's count");
+						if (statement.update < last_at)
+							return Error("at statements must not go back to an earlier update");
+						last_at = statement.update;
+						std::string_view action = Word();
+						if (action == "pad0" || action == "pad1")
+						{
+							statement.pad = action == "pad1" ? 1 : 0;
+							action = Word();
+						}
+						if (action == "hold")
+						{
+							statement.at_type = Statement::Type::Hold;
+							if (!ParseHold(statement))
+								return std::nullopt;
+						}
+						else if (action == "sticks")
+						{
+							statement.at_type = Statement::Type::Sticks;
+							if (!ParseSticks(statement))
+								return std::nullopt;
+						}
+						else
+						{
+							return Error("at must be followed by an update and hold or sticks");
 						}
 					}
 					else if (command == "capture" || command == "load")
@@ -229,7 +246,7 @@ namespace CaptureScript
 					}
 					else
 					{
-						return Error("expected wait, load, run, hold, sticks, capture, stop, or log");
+						return Error("expected wait, load, run, hold, sticks, capture, stop, log, hook, updates, or at");
 					}
 					result.push_back(std::move(statement));
 					if (!AtEnd() && !Take(";"))
@@ -285,6 +302,159 @@ namespace CaptureScript
 			{
 				return AtEnd() || m_text[m_pos] == ';';
 			}
+			// <read> <op> <number> [&& ...] [|| ...] | <read> changes
+			bool ParseCondition(Statement& statement)
+			{
+				Read first_read;
+				if (!ParseRead(first_read, 0))
+					return false;
+				const size_t before_word = m_pos;
+				if (Word() == "changes")
+				{
+					statement.on_change = true;
+					statement.change_read = std::move(first_read);
+					return true;
+				}
+				m_pos = before_word;
+				statement.condition.emplace_back();
+				for (;;)
+				{
+					Comparison comparison{};
+					comparison.read = std::move(first_read);
+					if (!ParseOperator(comparison.op) || !SignedNumber(comparison.number))
+						return false;
+					statement.condition.back().push_back(std::move(comparison));
+					if (Take("&&"))
+					{
+						first_read = Read{};
+						if (!ParseRead(first_read, 0))
+							return false;
+						continue;
+					}
+					if (Take("||"))
+					{
+						statement.condition.emplace_back();
+						first_read = Read{};
+						if (!ParseRead(first_read, 0))
+							return false;
+						continue;
+					}
+					return true;
+				}
+			}
+			bool ParseHold(Statement& statement)
+			{
+				// Bits use the DualShock wire order, with one meaning pressed here.
+				static constexpr std::string_view names[] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
+					"l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+				const std::string_view first = Word();
+				if (first == "none")
+					return true;
+				std::string_view button = first;
+				for (;;)
+				{
+					const auto found = std::find(std::begin(names), std::end(names), button);
+					if (found == std::end(names))
+					{
+						Error("unknown button");
+						return false;
+					}
+					statement.buttons |= static_cast<u16>(1u << (found - std::begin(names)));
+					if (!Take("+"))
+						return true;
+					button = Word();
+				}
+			}
+			bool ParseSticks(Statement& statement)
+			{
+				for (u8& axis : statement.sticks)
+				{
+					u64 value;
+					if (!Number(value) || value > 255)
+					{
+						Error("sticks requires four axis values in 0..255 (right X/Y, left X/Y)");
+						return false;
+					}
+					axis = static_cast<u8>(value);
+				}
+				return true;
+			}
+			bool Register(u32& index)
+			{
+				static constexpr std::string_view names[] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2",
+					"t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp",
+					"fp", "ra"};
+				std::string_view name = Word();
+				if (name == "s8")
+					name = "fp";
+				const auto found = std::find(std::begin(names), std::end(names), name);
+				if (found == std::end(names))
+				{
+					Error("expected an EE register name such as sp or v0");
+					return false;
+				}
+				index = static_cast<u32>(found - std::begin(names));
+				return true;
+			}
+			bool Word32(u32& value, std::string_view what)
+			{
+				u64 number;
+				if (!Number(number))
+					return false;
+				if (number > std::numeric_limits<u32>::max())
+				{
+					Error(fmt::format("{} must fit in 32 bits", what));
+					return false;
+				}
+				value = static_cast<u32>(number);
+				return true;
+			}
+			// hook <pc> <word> counter <read> record [<register>+<offset>] port <offset> packet <offset> nonzero <register>
+			bool ParseHook(Hook& hook)
+			{
+				if (!Word32(hook.pc, "the hook PC") || !Word32(hook.word, "the hook's instruction word"))
+					return false;
+				if (hook.pc % 4 != 0)
+				{
+					Error("the hook PC must be a multiple of 4");
+					return false;
+				}
+				if (Word() != "counter")
+				{
+					Error("expected 'counter' and the update counter's read");
+					return false;
+				}
+				if (!ParseRead(hook.counter, 0))
+					return false;
+				if (Word() != "record" || !Take("["))
+				{
+					Error("expected 'record' and [<register>+<offset>]");
+					return false;
+				}
+				if (!Register(hook.record_register))
+					return false;
+				if (!Take("+") || !Word32(hook.record_offset, "the record offset") || !Take("]"))
+				{
+					Error("expected 'record' and [<register>+<offset>]");
+					return false;
+				}
+				if (Word() != "port" || !Word32(hook.port_offset, "the port offset"))
+				{
+					Error("expected 'port' and the record's port byte offset");
+					return false;
+				}
+				if (Word() != "packet" || !Word32(hook.packet_offset, "the packet offset"))
+				{
+					Error("expected 'packet' and the record's packet offset");
+					return false;
+				}
+				if (Word() != "nonzero")
+				{
+					Error("expected 'nonzero' and the register that is zero when no packet was copied");
+					return false;
+				}
+				return Register(hook.nonzero_register);
+			}
 			// log stop | log <path> <read> [<read> ...]; a path containing spaces is written in double quotes.
 			bool ParseLog(Statement& statement)
 			{
@@ -296,6 +466,10 @@ namespace CaptureScript
 				}
 				m_pos = before_word;
 				statement.type = Statement::Type::Log;
+				return ParseLogTarget(statement);
+			}
+			bool ParseLogTarget(Statement& statement)
+			{
 				SkipSpace();
 				std::string_view path;
 				if (m_pos < m_text.size() && m_text[m_pos] == '"')
@@ -575,6 +749,15 @@ namespace CaptureScript
 	Runner::Runner(Program program)
 		: m_program(std::move(program))
 	{
+		for (size_t i = 0; i < m_program.size(); i++)
+		{
+			if (m_program[i].type == Statement::Type::Hook)
+				m_hook = i;
+			else if (m_program[i].type == Statement::Type::Updates)
+				m_updates = i;
+			else if (m_program[i].type == Statement::Type::At)
+				m_ats.push_back(i);
+		}
 	}
 
 	bool Runner::Fail(std::string_view reason)
@@ -582,7 +765,138 @@ namespace CaptureScript
 		m_error = fmt::format("statement {}, frame {}: {}", m_statement + 1, m_frame, reason);
 		m_log.reset();
 		m_log_reads = nullptr;
+		m_update_log.reset();
 		return false;
+	}
+
+	bool Runner::StartsUpdates(std::span<const u8> ram) const
+	{
+		const Statement& updates = m_program[*m_updates];
+		if (updates.on_change)
+		{
+			const auto value = updates.change_read.Evaluate(ram);
+			return m_update_initial && value && *value != *m_update_initial;
+		}
+		return std::ranges::any_of(updates.condition, [ram](const auto& group) {
+			return std::ranges::all_of(group, [ram](const Comparison& comparison) { return comparison.Evaluate(ram); });
+		});
+	}
+
+	void Runner::ApplyAts()
+	{
+		for (; m_next_at < m_ats.size() && m_program[m_ats[m_next_at]].update <= m_update; m_next_at++)
+		{
+			const Statement& at = m_program[m_ats[m_next_at]];
+			if (at.at_type == Statement::Type::Hold)
+				m_buttons[at.pad] = at.buttons;
+			else
+				m_sticks[at.pad] = at.sticks;
+		}
+	}
+
+	void Runner::WritePacket(std::span<u8> ram, u32 packet, u32 port) const
+	{
+		// Buttons are active-low, as the pad sends them; a held button's pressure is full.
+		const u16 buttons = m_buttons[port];
+		ram[packet + 2] = static_cast<u8>(~buttons);
+		ram[packet + 3] = static_cast<u8>(~(buttons >> 8));
+		std::copy(m_sticks[port].begin(), m_sticks[port].end(), ram.begin() + packet + 4);
+		for (size_t i = 0; i < std::size(PRESSURE_BITS); i++)
+			ram[packet + 8 + i] = (buttons & (1u << PRESSURE_BITS[i])) ? 0xFF : 0;
+	}
+
+	void Runner::OnHook(std::span<u8> ram, std::span<const u32, 32> registers)
+	{
+		if (!m_hook || !m_error.empty() || (m_update_phase != UpdatePhase::Armed && m_update_phase != UpdatePhase::Running))
+			return;
+		const Hook& hook = m_program[*m_hook].hook;
+		const auto read_word = [ram](u64 address) -> std::optional<u32> {
+			if (address > ram.size() || ram.size() - address < 4)
+				return std::nullopt;
+			return static_cast<u32>(ram[address]) | (static_cast<u32>(ram[address + 1]) << 8) |
+			       (static_cast<u32>(ram[address + 2]) << 16) | (static_cast<u32>(ram[address + 3]) << 24);
+		};
+		// Boot code or another overlay may run at the hook's address.
+		if (read_word(hook.pc) != hook.word)
+			return;
+		m_hook_matched = true;
+
+		const auto record = read_word(static_cast<u64>(registers[hook.record_register]) + hook.record_offset);
+		const u64 port_address = record ? static_cast<u64>(*record) + hook.port_offset : 0;
+		const u64 packet = record ? static_cast<u64>(*record) + hook.packet_offset : 0;
+		const bool record_valid = record && *record != 0 && port_address < ram.size() && packet <= ram.size() &&
+		                          ram.size() - packet >= 8 + std::size(PRESSURE_BITS);
+		const auto counter = hook.counter.Evaluate(ram);
+
+		if (m_update_phase == UpdatePhase::Armed)
+		{
+			// An update starts with its first pad, port 0.
+			if (!record_valid || ram[port_address] != 0 || !counter || !StartsUpdates(ram))
+				return;
+			m_update_phase = UpdatePhase::Running;
+			m_update = 0;
+			m_last_counter = *counter;
+		}
+		else
+		{
+			if (!counter)
+			{
+				Fail(fmt::format("update {}: the update counter could not be read", m_update));
+				return;
+			}
+			if (*counter == m_last_counter + 1)
+			{
+				m_update++;
+				m_last_counter = *counter;
+			}
+			else if (*counter != m_last_counter)
+			{
+				Fail(fmt::format("update {}: the update counter went from {} to {}, skipping or repeating updates",
+					m_update, m_last_counter, *counter));
+				return;
+			}
+		}
+		m_frames_since_fire = 0;
+
+		const bool first_fire = record_valid && ram[port_address] == 0;
+		if (m_update >= m_program[*m_updates].update_count)
+		{
+			m_update_phase = UpdatePhase::Done;
+			m_update_log.reset();
+			return;
+		}
+		if (registers[hook.nonzero_register] == 0)
+		{
+			Fail(fmt::format("update {}: the game copied no pad packet, so it reads no input this update", m_update));
+			return;
+		}
+		if (!record_valid)
+		{
+			Fail(fmt::format("update {}: the pad record could not be read", m_update));
+			return;
+		}
+		const u8 port = ram[port_address];
+		if (port >= NUM_PADS)
+		{
+			Fail(fmt::format("update {}: the pad record's port is {}, not 0 or 1", m_update, port));
+			return;
+		}
+		if (first_fire)
+		{
+			ApplyAts();
+			if (m_update_log)
+			{
+				std::string line = fmt::format("{}", m_update);
+				for (const Read& read : m_program[*m_updates].log_reads)
+				{
+					line += '\t';
+					line += read.Format(ram);
+				}
+				line += '\n';
+				std::fwrite(line.data(), 1, line.size(), m_update_log.get());
+			}
+		}
+		WritePacket(ram, static_cast<u32>(packet), port);
 	}
 
 	bool Runner::Execute(std::span<u8> ram, const CaptureAction& capture, const StopAction& stop)
@@ -639,6 +953,24 @@ namespace CaptureScript
 					m_log.reset();
 					m_log_reads = nullptr;
 					break;
+				case Statement::Type::Hook:
+				case Statement::Type::At:
+					// The hook is installed before boot and at statements run at the hook.
+					break;
+				case Statement::Type::Updates:
+					if (m_update_phase != UpdatePhase::Idle)
+						break;
+					if (!statement.path.empty())
+					{
+						m_update_log = FileSystem::OpenManagedCFile(statement.path.c_str(), "wb");
+						if (!m_update_log)
+							return Fail(fmt::format("could not open log file '{}'", statement.path));
+					}
+					m_update_initial = statement.on_change ? statement.change_read.Evaluate(ram) : std::nullopt;
+					m_update_phase = UpdatePhase::Armed;
+					m_hook_matched = false;
+					m_frames_since_fire = 0;
+					return true;
 			}
 			m_statement++;
 		}
@@ -672,11 +1004,26 @@ namespace CaptureScript
 		if (IsComplete())
 			return true;
 		m_frame++;
+		if (m_update_phase == UpdatePhase::Running && ++m_frames_since_fire > m_program[*m_updates].frames)
+			return Fail(fmt::format("update {}: the pad-read hook has not fired for {} frames", m_update, m_frames_since_fire));
+		if (m_statement == m_program.size())
+			return true; // Only the update-keyed part is still running.
 		m_elapsed++;
 		if (m_log)
 			WriteLogLine(ram);
 		const Statement& statement = m_program[m_statement];
-		if (statement.type == Statement::Type::Wait)
+		if (statement.type == Statement::Type::Updates)
+		{
+			if (m_update_phase == UpdatePhase::Armed)
+			{
+				if (m_elapsed < statement.frames)
+					return true;
+				return Fail(m_hook_matched ?
+				                fmt::format("the updates statement's start did not hold at the pad-read hook within {} frames", statement.frames) :
+				                fmt::format("the pad-read hook never ran over its instruction word within {} frames", statement.frames));
+			}
+		}
+		else if (statement.type == Statement::Type::Wait)
 		{
 			const bool satisfied = std::ranges::any_of(statement.condition, [ram](const auto& group) {
 				return std::ranges::all_of(group, [ram](const Comparison& comparison) { return comparison.Evaluate(ram); });

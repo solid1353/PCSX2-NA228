@@ -5,6 +5,8 @@
 #include "Recording/PadData.h"
 #include "common/FileSystem.h"
 
+#include "fmt/format.h"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -61,6 +63,38 @@ namespace
 		}
 		std::string m_directory;
 		std::string m_path;
+	};
+
+	// A pad-read hook at 0x100 over 0xaabbccdd: the counter at 0x40, the record pointer at sp+0x70 = 0x270 pointing to
+	// 0x300, its port byte at 0x347 and its packet at 0x308.
+	constexpr std::string_view HOOK = "hook 0x100 0xaabbccdd counter [0x40] record [sp+0x70] port 0x47 packet 8 nonzero v0; ";
+	constexpr u32 PACKET = 0x308;
+
+	class CaptureScriptHookTest : public CaptureScriptLoadTest
+	{
+	protected:
+		void SetUp() override
+		{
+			CaptureScriptLoadTest::SetUp();
+			Write(0x100, 0xaabbccdd);
+			Write(0x270, 0x300);
+		}
+		void Fire(Runner& runner, u8 port, u32 counter, u32 v0 = 1)
+		{
+			m_ram[0x347] = port;
+			Write(0x40, counter);
+			std::array<u32, 32> registers{};
+			registers[2] = v0;
+			registers[29] = 0x200;
+			runner.OnHook(m_ram, registers);
+		}
+		std::array<u8, 20> Packet() const
+		{
+			std::array<u8, 20> packet;
+			std::copy_n(m_ram.begin() + PACKET, packet.size(), packet.begin());
+			return packet;
+		}
+		void ClearPacket() { std::fill_n(m_ram.begin() + PACKET, 20, 0x5a); }
 	};
 } // namespace
 
@@ -673,4 +707,166 @@ TEST_F(CaptureScriptLoadTest, NewLogAndScriptEndCloseTheOpenLog)
 	EXPECT_TRUE(runner->IsComplete());
 	EXPECT_EQ(FileSystem::ReadFileToString(m_path.c_str()), std::optional<std::string>("0\t3\n"));
 	EXPECT_EQ(FileSystem::ReadFileToString(second.c_str()), std::optional<std::string>("0\t3\n"));
+}
+
+TEST(CaptureScriptParser, ParsesAndRejectsPadReadHookStatements)
+{
+	const std::string hook(HOOK);
+	for (const std::string& script : std::vector<std::string>{
+			 "hook 0x00113844 0x8fa40070 counter [[0x006073FC]+0x194] record [sp+0x70] port 0x47 packet 0x08 nonzero v0; updates [[0x006073FC]+0x194] changes within 600 for 400 log \"u p.txt\" [[0x006073FC]+0x194] [[0x006073FC]+0x80]; capture a.mkv; run 400; stop; at 0 hold cross; at 4 pad1 sticks 0 1 2 3; at 4 hold none",
+			 hook + "updates [0x44] == 1 && [0x48] != 2 || [0x4c] > 3 within 1 for 1",
+			 hook + "updates [0x44] == 1 within 1 for 2; at 1 pad0 hold none",
+			 "hook 0x100 0 counter [0x40] record [s8+0] port 0 packet 0 nonzero ra",
+		 })
+	{
+		std::string error;
+		EXPECT_TRUE(Parse(script, &error)) << script << ": " << error;
+	}
+	for (const std::string& script : std::vector<std::string>{
+			 std::string("run 1; ") + hook,
+			 hook + hook,
+			 std::string("updates [0x44] == 1 within 1 for 1"),
+			 hook + "updates [0x44] == 1 within 1 for 1; updates [0x44] == 1 within 1 for 1",
+			 hook + "at 0 hold cross",
+			 hook + "updates [0x44] == 1 within 1 for 2; at 2 hold cross",
+			 hook + "updates [0x44] == 1 within 1 for 3; at 2 hold cross; at 1 hold none",
+			 hook + "updates [0x44] == 1 within 1 for 3; at 1 run 1",
+			 hook + "updates [0x44] == 1 within 1 for 3; at 1 pad2 hold cross",
+			 hook + "updates [0x44] == 1 within 0 for 1",
+			 hook + "updates [0x44] == 1 within 1 for 0",
+			 hook + "updates [0x44] == 1 within 1",
+			 hook + "updates [0x44] == 1 within 1 for 1 log out.txt",
+			 std::string("hook 0x102 0 counter [0x40] record [sp+0x70] port 0x47 packet 8 nonzero v0"),
+			 std::string("hook 0x100000000 0 counter [0x40] record [sp+0x70] port 0x47 packet 8 nonzero v0"),
+			 std::string("hook 0x100 0 counter [0x40] record [r29+0x70] port 0x47 packet 8 nonzero v0"),
+			 std::string("hook 0x100 0 counter [0x40] record [sp] port 0x47 packet 8 nonzero v0"),
+			 std::string("hook 0x100 0 counter [0x40] record sp+0x70 port 0x47 packet 8 nonzero v0"),
+			 std::string("hook 0x100 0 counter [0x40] record [sp+0x70] packet 8 nonzero v0"),
+			 std::string("hook 0x100 0 counter [0x40] record [sp+0x70] port 0x47 packet 8"),
+			 std::string("hook 0x100 0 record [sp+0x70] port 0x47 packet 8 nonzero v0"),
+		 })
+	{
+		std::string error;
+		EXPECT_FALSE(Parse(script, &error)) << script;
+		EXPECT_FALSE(error.empty()) << script;
+	}
+}
+
+TEST_F(CaptureScriptHookTest, WritesEachUpdatesStateIntoThePacketAtTheGamesRead)
+{
+	auto runner = MakeRunner(std::string(HOOK) +
+							 "updates [0x44] == 1 within 5 for 3; at 1 hold cross+right; at 1 pad1 sticks 0 1 2 3; at 2 hold none");
+	ASSERT_TRUE(runner);
+	ASSERT_EQ(runner->GetHook()->pc, 0x100u);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_FALSE(runner->IsComplete());
+
+	// Before the start nothing is written.
+	ClearPacket();
+	Fire(*runner, 0, 10);
+	EXPECT_EQ(m_ram[PACKET + 2], 0x5a);
+	Write(0x44, 1);
+	Fire(*runner, 1, 10); // An update starts with port 0.
+	EXPECT_EQ(m_ram[PACKET + 2], 0x5a);
+
+	Fire(*runner, 0, 11); // Update 0.
+	EXPECT_EQ(Packet(), (std::array<u8, 20>{0x5a, 0x5a, 0xff, 0xff, 127, 127, 127, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+	ASSERT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_FALSE(runner->IsComplete()); // The main program is done; the update-keyed part is not.
+
+	ClearPacket();
+	Fire(*runner, 0, 12); // Update 1: cross and right, pressures for Right (first) and Cross (seventh).
+	EXPECT_EQ(Packet(), (std::array<u8, 20>{0x5a, 0x5a, 0xdf, 0xbf, 127, 127, 127, 127, 0xff, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0}));
+	EXPECT_EQ(runner->GetButtons(0), (1u << 14) | (1u << 5));
+	Fire(*runner, 1, 12); // Port 1 in the same update gets pad 1's state.
+	EXPECT_EQ(Packet(), (std::array<u8, 20>{0x5a, 0x5a, 0xff, 0xff, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+	ASSERT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+
+	Fire(*runner, 0, 13); // Update 2.
+	EXPECT_EQ(m_ram[PACKET + 3], 0xff);
+	EXPECT_EQ(runner->GetButtons(0), 0);
+	EXPECT_EQ(runner->GetSticks(1), (std::array<u8, 4>{0, 1, 2, 3}));
+
+	ClearPacket();
+	Fire(*runner, 0, 14); // The update after the count ends the part without a write.
+	EXPECT_EQ(m_ram[PACKET + 2], 0x5a);
+	EXPECT_TRUE(runner->IsComplete());
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+}
+
+TEST_F(CaptureScriptHookTest, IgnoresOtherWordsAndFailsWhenTheHookNeverRunsOrNeverStarts)
+{
+	auto runner = MakeRunner(std::string(HOOK) + "updates [0x44] == 1 within 2 for 1");
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Write(0x100, 0x12345678);
+	Write(0x44, 1);
+	ClearPacket();
+	Fire(*runner, 0, 1);
+	EXPECT_EQ(m_ram[PACKET + 2], 0x5a);
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_NE(runner->GetError().find("never ran over its instruction word within 2 frames"), std::string::npos) << runner->GetError();
+
+	Write(0x100, 0xaabbccdd);
+	Write(0x44, 0);
+	runner = MakeRunner(std::string(HOOK) + "updates [0x44] == 1 within 2 for 1");
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Fire(*runner, 0, 1);
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_NE(runner->GetError().find("start did not hold at the pad-read hook within 2 frames"), std::string::npos) << runner->GetError();
+}
+
+TEST_F(CaptureScriptHookTest, FailsOnSkippedOrRepeatedUpdatesEmptyCopiesAndAStoppedHook)
+{
+	const std::string script = std::string(HOOK) + "updates [0x44] == 1 within 2 for 10";
+	Write(0x44, 1);
+	for (const u32 next : {7u, 4u})
+	{
+		auto runner = MakeRunner(script);
+		ASSERT_TRUE(runner);
+		ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+		Fire(*runner, 0, 5);
+		Fire(*runner, 0, next);
+		EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+		EXPECT_NE(runner->GetError().find(fmt::format("went from 5 to {}", next)), std::string::npos) << runner->GetError();
+	}
+
+	auto runner = MakeRunner(script);
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Fire(*runner, 0, 5);
+	Fire(*runner, 0, 6, 0);
+	EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_NE(runner->GetError().find("update 1: the game copied no pad packet"), std::string::npos) << runner->GetError();
+
+	runner = MakeRunner(script);
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Fire(*runner, 0, 5);
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_NE(runner->GetError().find("has not fired for 3 frames"), std::string::npos) << runner->GetError();
+}
+
+TEST_F(CaptureScriptHookTest, ChangeStartSnapshotsWhenTheStatementRunsAndLogsEachUpdateAtTheHook)
+{
+	Write(0x44, 3);
+	Write(0x48, 70);
+	auto runner = MakeRunner(std::string(HOOK) + "updates [0x44] changes within 5 for 2 log \"" + m_path + "\" [0x40] b[0x48]");
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Fire(*runner, 0, 1);
+	Write(0x44, 4);
+	Fire(*runner, 0, 2); // Update 0.
+	Fire(*runner, 1, 2);
+	Write(0x48, 71);
+	Fire(*runner, 0, 3); // Update 1.
+	Fire(*runner, 0, 4); // Ends the part and closes the log.
+	EXPECT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_TRUE(runner->IsComplete());
+	EXPECT_EQ(FileSystem::ReadFileToString(m_path.c_str()), std::optional<std::string>("0\t2\t70\n1\t3\t71\n"));
 }

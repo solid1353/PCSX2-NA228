@@ -23,6 +23,9 @@ script as one argument, including on macOS. Names are lowercase.
 | `stop` | Drain and finalize the active capture before executing another statement. |
 | `log <path> <read> ...` | Log the reads after every completed VSync from the next interval on (see [logging memory](#logging-memory)). |
 | `log stop` | Close the open log. |
+| `hook <pc> <word> counter <read> record [<reg>+<offset>] port <offset> packet <offset> nonzero <reg>` | Install the pad-read hook before boot (see [input at the game's pad read](#input-at-the-games-pad-read)). Only as the first statement. |
+| `updates <condition or change> within <frames> for <count> [log <path> <read> ...]` | Start the update-keyed part at the hook and wait until it starts. |
+| `at <update> [pad0\|pad1] hold <buttons>` / `at <update> [pad0\|pad1] sticks <rx> <ry> <lx> <ly>` | Change a pad's state at that update of the update-keyed part. |
 
 Buttons are `cross`, `circle`, `square`, `triangle`, `up`, `down`, `left`,
 `right`, `l1`, `l2`, `l3`, `r1`, `r2`, `r3`, `start`, and `select`, joined
@@ -136,14 +139,65 @@ script. For example, a word and a float behind a pointer for 600 frames:
 log "values 60fps.txt" [0x00100000] f[[0x00100004]+0x10]; run 600; log stop
 ```
 
+## Input at the game's pad read
+
+VSync-keyed input reaches the emulated pad at VSync start, and the game reads a
+copy of it that the IOP sends over afterwards, so whether a given game update
+sees it depends on emulated timing. The pad-read hook instead writes the
+script's pad state into the game's own copy of the packet, right after the game
+makes it and before it decodes it, and keys input changes to the game's update
+counter:
+
+```text
+hook 0x00113844 0x<word> counter [[0x006073FC]+0x194] record [sp+0x70] port 0x47 packet 0x08 nonzero v0;
+wait [[0x00607604]+8]>>16 == 4 within 7200;
+updates [[0x00607604]+8]>>16 == 4 within 600 for 400 log "updates.txt" [[0x006073FC]+0x194] [[0x006073FC]+0x80];
+capture take.mkv; run 400; stop;
+at 30 hold cross; at 34 hold none
+```
+
+- `hook` names the instruction the hook runs at and the word expected there.
+  It runs every time the EE reaches that PC, in the recompiler without
+  splitting its block and in the interpreter, and never pauses or changes
+  emulated timing. A run over any other word is ignored, since boot code or
+  another overlay may sit at that address. The PC must not be a branch delay
+  slot. Registers are named as in MIPS (`zero`, `at`, `v0`, … `sp`, `fp` or
+  `s8`, `ra`).
+- At each run, the pad record is the word at `<reg>+<offset>`, its port is the
+  byte at record+`port`, and the packet copy starts at record+`packet`. The
+  hook writes that port's buttons, active-low, at packet+2 and +3, the sticks
+  at +4 to +7, and the 12 pressures at +8 to +19 (Right, Left, Up, Down,
+  Triangle, Circle, Cross, Square, L1, R1, L2, R2), 0xFF for a held button
+  and 0 otherwise. It writes only during the update-keyed part.
+- `updates` arms the part and waits, like `wait`, until it starts: at the
+  first hook run for port 0 at which its condition holds, or at which its read
+  differs from the value it had when the statement ran. That run is update 0;
+  each later counter value is the next update, and the hook runs for port 0
+  and then port 1 within an update. The part lasts `<count>` updates and ends
+  at the first run of the update after them. Statements after `updates`,
+  such as `capture` and `run`, keep counting VSyncs beside it, and the script
+  completes only once both are done.
+- `at <update>` statements may come anywhere after `updates`, in update order,
+  below its count. They apply at port 0's run of that update, before its write,
+  and change the same state `hold` and `sticks` do, so VSync input into the
+  emulated pad keeps matching what the game read.
+- The `log` clause writes a line at port 0's run of every update: the update
+  number, then each read's value, as `log` prints them, taken before that
+  update's pad decode.
+- The script fails when the hook never runs over its word, or the start
+  doesn't hold, within the `updates` statement's frames; when the hook stops
+  running for that many frames during the part; when the counter skips or
+  repeats an update; when `nonzero`'s register is zero, so the game copied no
+  packet; or when the record, its port or its packet can't be read.
+
 ## Capture and completion
 
 Capture uses the same internal render resolution, configured capture
 encoders and per-frame SPU2 audio as
 [`-input-recording-video`](input_recording_capture.md#frame-exact-video).
 Audio is sampled before host mute, volume, buffering, and time stretching.
-Input changes, conditions, audio, and capture boundaries depend on emulated
-VSyncs, not polling or wall-clock time. Scripts use the recording RTC default
+Input changes outside the update-keyed part, conditions, audio, and capture
+boundaries depend on emulated VSyncs, not polling or wall-clock time. Scripts use the recording RTC default
 (2020-03-04 00:00:00) unless a manual RTC is configured.
 
 `-surfaceless`, `-mute`, `-pnach`, `-pnach-line`, all memory card modes,

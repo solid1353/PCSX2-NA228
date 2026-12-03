@@ -9,6 +9,7 @@
 #include "ImGui/FullscreenUI.h"
 #include "MTGS.h"
 #include "MemoryTypes.h"
+#include "R5900.h"
 #include "Recording/PadData.h"
 #include "common/Console.h"
 #include "common/FileSystem.h"
@@ -84,6 +85,8 @@ namespace CaptureScript::Runtime
 		}
 	} // namespace
 
+	u32 g_hook_pc = 1;
+
 	bool Configure(const std::string_view text, std::string* error)
 	{
 		auto program = Parse(text, error);
@@ -91,7 +94,19 @@ namespace CaptureScript::Runtime
 			return false;
 		s_runner.emplace(std::move(*program));
 		s_complete = false;
+		const Hook* hook = s_runner->GetHook();
+		g_hook_pc = hook ? hook->pc : 1;
 		return true;
+	}
+
+	void OnHook()
+	{
+		if (!s_running || !s_runner)
+			return;
+		std::array<u32, 32> registers;
+		for (size_t i = 0; i < registers.size(); i++)
+			registers[i] = cpuRegs.GPR.r[i].UL[0];
+		s_runner->OnHook(std::span<u8>(eeMem->Main, Ps2MemSize::ExposedRam), registers);
 	}
 
 	bool IsActive() { return s_runner.has_value(); }
@@ -116,7 +131,7 @@ namespace CaptureScript::Runtime
 		if (!s_runner)
 			return;
 		// Full-pressure digital buttons and raw stick bytes, using the replay pad format.
-		static constexpr unsigned pressure_bits[] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
+		constexpr const auto& pressure_bits = Runner::PRESSURE_BITS;
 		for (u32 pad = 0; pad < Runner::NUM_PADS; pad++)
 		{
 			std::array<u8, 18> state = {};
@@ -198,5 +213,6 @@ namespace CaptureScript::Runtime
 		s_running = false;
 		s_audio.clear();
 		s_runner.reset();
+		g_hook_pc = 1;
 	}
 } // namespace CaptureScript::Runtime

@@ -8,6 +8,7 @@
 #include "Cache.h"
 
 #include "DebugTools/Breakpoints.h"
+#include "Recording/CaptureScript.h"
 
 #include "common/FastJmp.h"
 
@@ -167,6 +168,9 @@ static void execI()
 
 	CBreakPoints::CommitClearSkipFirst(BREAKPOINT_EE);
 #endif
+
+	if (cpuRegs.pc == CaptureScript::Runtime::g_hook_pc) [[unlikely]]
+		CaptureScript::Runtime::OnHook();
 
 	const u32 pc = cpuRegs.pc;
 	// We need to increase the pc before executing the memRead32. An exception could appears

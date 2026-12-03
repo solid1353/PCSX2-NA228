@@ -2644,7 +2644,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -input-recording-capture-markers <spec>: Captures only the specified 1-based marker numbers and ranges (for example, 1,3-5).\n");
 	std::fprintf(stderr, "  -input-recording-video <path.mkv>: Writes video and audio with the configured capture settings during power-on replay.\n");
 	std::fprintf(stderr, "  -input-recording-video-frames <first>-<last>: Selects an inclusive range of recording frame counters (0..total), then shuts down.\n");
-	std::fprintf(stderr, "  -capture-script <script>: Runs semicolon-separated wait/run/hold/capture/stop statements from power-on.\n");
+	std::fprintf(stderr, "  -capture-script <script>: Runs semicolon-separated wait/run/hold/capture/stop/hook/updates/at statements from power-on.\n");
 	std::fprintf(stderr, "  -input-recording-create <path>: Creates at an exact absolute path or a path relative to the primary InputRecordings folder.\n");
 	std::fprintf(stderr, "  -fullscreen: Enters fullscreen mode immediately after starting.\n");
 	std::fprintf(stderr, "  -nofullscreen: Prevents fullscreen mode from triggering if enabled.\n");
