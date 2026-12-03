@@ -163,6 +163,7 @@ namespace CaptureScript
 		bool m_hook_matched = false; // A fire over the expected word has come since the updates statement ran.
 		u64 m_frames_since_fire = 0;
 		s64 m_last_counter = 0;
+		bool m_rebase_counter = false; // A load ran during the update-keyed part.
 		u64 m_update = 0;
 		std::optional<s64> m_update_initial;
 		FileSystem::ManagedCFilePtr m_update_log;

@@ -870,3 +870,24 @@ TEST_F(CaptureScriptHookTest, ChangeStartSnapshotsWhenTheStatementRunsAndLogsEac
 	EXPECT_TRUE(runner->IsComplete());
 	EXPECT_EQ(FileSystem::ReadFileToString(m_path.c_str()), std::optional<std::string>("0\t2\t70\n1\t3\t71\n"));
 }
+TEST_F(CaptureScriptHookTest, ALoadDuringTheUpdatesContinuesFromTheCounterItSets)
+{
+	ASSERT_TRUE(FileSystem::WriteStringToFile(m_path.c_str(), "0x40 64000000"));
+	Write(0x44, 1);
+	auto runner = MakeRunner(std::string(HOOK) + "updates [0x44] == 1 within 5 for 10; load \"" + m_path + "\"; run 5; at 1 hold cross");
+	ASSERT_TRUE(runner);
+	ASSERT_TRUE(runner->Start(m_ram, CAPTURE_OK, STOP_OK));
+	Fire(*runner, 0, 5); // Update 0.
+	Fire(*runner, 1, 5);
+	ASSERT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK)); // The load sets the counter to 100.
+	EXPECT_EQ(m_ram[0x40], 100);
+	Fire(*runner, 1, 100); // A port 1 run keeps the update.
+	Fire(*runner, 0, 100); // Update 1.
+	EXPECT_EQ(runner->GetButtons(0), 1u << 14);
+	Fire(*runner, 1, 100);
+	Fire(*runner, 0, 101); // Update 2.
+	ASSERT_TRUE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK)) << runner->GetError();
+	Fire(*runner, 0, 103); // Other jumps still fail.
+	EXPECT_FALSE(runner->EndFrame(m_ram, CAPTURE_OK, STOP_OK));
+	EXPECT_NE(runner->GetError().find("went from 101 to 103"), std::string::npos) << runner->GetError();
+}

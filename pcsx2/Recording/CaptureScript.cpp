@@ -827,6 +827,7 @@ namespace CaptureScript
 		const bool record_valid = record && *record != 0 && port_address < ram.size() && packet <= ram.size() &&
 		                          ram.size() - packet >= 8 + std::size(PRESSURE_BITS);
 		const auto counter = hook.counter.Evaluate(ram);
+		const bool first_fire = record_valid && ram[port_address] == 0;
 
 		if (m_update_phase == UpdatePhase::Armed)
 		{
@@ -844,7 +845,17 @@ namespace CaptureScript
 				Fail(fmt::format("update {}: the update counter could not be read", m_update));
 				return;
 			}
-			if (*counter == m_last_counter + 1)
+			if (m_rebase_counter)
+			{
+				// After a load, port 0's next run starts the next update at whatever counter it finds.
+				if (first_fire)
+				{
+					m_rebase_counter = false;
+					m_update++;
+					m_last_counter = *counter;
+				}
+			}
+			else if (*counter == m_last_counter + 1)
 			{
 				m_update++;
 				m_last_counter = *counter;
@@ -858,7 +869,6 @@ namespace CaptureScript
 		}
 		m_frames_since_fire = 0;
 
-		const bool first_fire = record_valid && ram[port_address] == 0;
 		if (m_update >= m_program[*m_updates].update_count)
 		{
 			m_update_phase = UpdatePhase::Done;
@@ -916,6 +926,9 @@ namespace CaptureScript
 					std::string error;
 					if (!LoadMemory(statement.path, ram, &error))
 						return Fail(error);
+					// A loaded state may set the update counter: the next update continues from what it finds.
+					if (m_update_phase == UpdatePhase::Running)
+						m_rebase_counter = true;
 					break;
 				}
 				case Statement::Type::Run:

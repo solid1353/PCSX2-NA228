@@ -176,7 +176,9 @@ at 30 hold cross; at 34 hold none
   and then port 1 within an update. The part lasts `<count>` updates and ends
   at the first run of the update after them. Statements after `updates`,
   such as `capture` and `run`, keep counting VSyncs beside it, and the script
-  completes only once both are done.
+  completes only once both are done. A `load` that runs during the part may
+  set the counter: port 0's next run then starts the next update at whatever
+  counter it finds, and continuity is checked from there.
 - `at <update>` statements may come anywhere after `updates`, in update order,
   below its count. They apply at port 0's run of that update, before its write,
   and change the same state `hold` and `sticks` do, so VSync input into the
