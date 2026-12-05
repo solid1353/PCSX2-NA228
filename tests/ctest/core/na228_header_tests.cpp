@@ -38,7 +38,11 @@ namespace
 	class LaunchLanguageTest : public testing::Test
 	{
 	protected:
-		void TearDown() override { NA228Detection::SetLaunchLanguage(0); }
+		void TearDown() override
+		{
+			NA228Detection::SetLaunchLanguage(0);
+			NA228Detection::SetLaunchPlayerNames(std::nullopt);
+		}
 	};
 } // namespace
 
@@ -46,12 +50,12 @@ TEST_F(LaunchLanguageTest, WritesTheLanguageIntoTheLoadedHeaderAndAgainOnceItIsC
 {
 	std::vector<uint8_t> ram = LoadedRam();
 	NA228Detection::SetLaunchLanguage(PT);
-	NA228Detection::ApplyLaunchLanguage(ram);
+	NA228Detection::ApplyLaunchOptions(ram);
 	EXPECT_EQ(Get32(ram, BASE + 0x2c), PT);
 
 	// The game reading 228.BIN again clears the word.
 	Put32(ram, BASE + 0x2c, 0);
-	NA228Detection::ApplyLaunchLanguage(ram);
+	NA228Detection::ApplyLaunchOptions(ram);
 	EXPECT_EQ(Get32(ram, BASE + 0x2c), PT);
 	EXPECT_EQ(Get32(ram, BASE + 0x28), 0u);
 	EXPECT_EQ(Get32(ram, BASE + 0x30), 0u);
@@ -62,12 +66,12 @@ TEST_F(LaunchLanguageTest, WritesNothingBefore228BinLoadsOrWithoutALanguage)
 	std::vector<uint8_t> ram = LoadedRam();
 	Put32(ram, BASE + 0x20, 0);
 	NA228Detection::SetLaunchLanguage(EN);
-	NA228Detection::ApplyLaunchLanguage(ram);
+	NA228Detection::ApplyLaunchOptions(ram);
 	EXPECT_EQ(Get32(ram, BASE + 0x2c), 0u);
 
 	ram = LoadedRam();
 	NA228Detection::SetLaunchLanguage(0);
-	NA228Detection::ApplyLaunchLanguage(ram);
+	NA228Detection::ApplyLaunchOptions(ram);
 	EXPECT_EQ(Get32(ram, BASE + 0x2c), 0u);
 }
 
@@ -98,4 +102,27 @@ TEST(PlayerNamesTest, WritesBothFieldsOnceTheHeaderLoadsAndLeavesTheWordsBeforeT
 	Put32(unloaded, SLOT, 0);
 	NA228Detection::WritePlayerNames(unloaded, names);
 	EXPECT_EQ(unloaded[BASE + 0x30], 0);
+}
+
+TEST_F(LaunchLanguageTest, WritesTheLaunchPlayersNamesAlongsideTheLanguage)
+{
+	std::vector<uint8_t> ram = LoadedRam();
+	const NA228Detection::PlayerNames names = NA228Detection::MakePlayerNames("Ana", "Bo");
+	NA228Detection::SetLaunchPlayerNames(names);
+	NA228Detection::ApplyLaunchOptions(ram);
+	EXPECT_EQ(std::memcmp(ram.data() + BASE + 0x30, names.data(), names.size()), 0);
+	EXPECT_EQ(Get32(ram, BASE + 0x2c), 0u); // No launch language.
+
+	// The game reading 228.BIN again clears them.
+	std::memset(ram.data() + BASE + 0x30, 0, names.size());
+	NA228Detection::SetLaunchLanguage(PT);
+	NA228Detection::ApplyLaunchOptions(ram);
+	EXPECT_EQ(std::memcmp(ram.data() + BASE + 0x30, names.data(), names.size()), 0);
+	EXPECT_EQ(Get32(ram, BASE + 0x2c), PT);
+
+	// Without launch names, the names written stay as they are.
+	NA228Detection::SetLaunchPlayerNames(std::nullopt);
+	ram[BASE + 0x30] = 'X';
+	NA228Detection::ApplyLaunchOptions(ram);
+	EXPECT_EQ(ram[BASE + 0x30], 'X');
 }

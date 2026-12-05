@@ -22,6 +22,8 @@ namespace NA228Detection
 	static constexpr uint32_t PLAYER_NAMES_OFFSET = 0x30;
 
 	static std::atomic<uint32_t> s_launch_language{0};
+	// Set from the command line before the game starts, so the CPU thread only reads it.
+	static std::optional<PlayerNames> s_launch_player_names;
 
 	static bool Read32(std::span<const uint8_t> ram, uint32_t address, uint32_t& value)
 	{
@@ -67,16 +69,23 @@ namespace NA228Detection
 		s_launch_language.store(word, std::memory_order_relaxed);
 	}
 
-	void ApplyLaunchLanguage(std::span<uint8_t> ram)
+	void SetLaunchPlayerNames(const std::optional<PlayerNames>& names)
+	{
+		s_launch_player_names = names;
+	}
+
+	void ApplyLaunchOptions(std::span<uint8_t> ram)
 	{
 		const uint32_t word = s_launch_language.load(std::memory_order_relaxed);
-		if (word == 0)
-			return;
-		const std::optional<uint32_t> base = HeaderBase(ram);
-		uint32_t current;
-		if (!base.has_value() || !Read32(ram, *base + LAUNCH_LANGUAGE_OFFSET, current) || current == word)
-			return;
-		std::memcpy(ram.data() + *base + LAUNCH_LANGUAGE_OFFSET, &word, sizeof(word));
+		if (word != 0)
+		{
+			const std::optional<uint32_t> base = HeaderBase(ram);
+			uint32_t current;
+			if (base.has_value() && Read32(ram, *base + LAUNCH_LANGUAGE_OFFSET, current) && current != word)
+				std::memcpy(ram.data() + *base + LAUNCH_LANGUAGE_OFFSET, &word, sizeof(word));
+		}
+		if (s_launch_player_names.has_value())
+			WritePlayerNames(ram, *s_launch_player_names);
 	}
 
 	// Whether the game's font draws this character, which Latin-1 holds as the same number.

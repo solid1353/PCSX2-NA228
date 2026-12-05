@@ -2687,6 +2687,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -hotkey-settings: Opens only the controller window, on the hotkeys; closing it quits.\n");
 	std::fprintf(stderr, "  -na228-language <en|pt>: Outside netplay, the game starts in this language, which 228.BIN's header\n"
 						 "    gives the mod, unless a save holds one; the first-boot language screen never opens.\n");
+	std::fprintf(stderr, "  -na228-players <player 1> <player 2>: Outside netplay, the battle HUD shows these names in place of the\n"
+						 "    characters', as in an online match, converted as the netplay host converts its players' names.\n");
 	std::fprintf(stderr, "  -na228-owner <window handle>: With -controller-settings or -hotkey-settings, on Windows, the window\n"
 						 "    with this handle owns the controller window and is disabled while it is open; it is enabled again as\n"
 						 "    the controller window closes, so it gets the focus back.\n");
@@ -3203,6 +3205,19 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const QByteArray code = language.toLatin1();
 				NA228Detection::SetLaunchLanguage(static_cast<u32>(static_cast<u8>(code[0])) |
 												  (static_cast<u32>(static_cast<u8>(code[1])) << 8));
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-na228-players")))
+			{
+				if (std::next(it) == args.end() || std::next(it, 2) == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("-na228-players takes player 1's and player 2's names."));
+					return false;
+				}
+				const QByteArray player1 = (++it)->toUtf8();
+				const QByteArray player2 = (++it)->toUtf8();
+				NA228Detection::SetLaunchPlayerNames(NA228Detection::MakePlayerNames(
+					std::string_view(player1.constData(), player1.size()), std::string_view(player2.constData(), player2.size())));
 				continue;
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-na228-owner")))

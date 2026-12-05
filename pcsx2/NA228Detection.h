@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -22,16 +23,21 @@ namespace NA228Detection
 	// Continue's silent load is over, when no save holds a language, so the first-boot language screen never opens.
 	void SetLaunchLanguage(uint32_t word);
 
-	// Writes the launch language into 228.BIN's header once a running NA228 build has loaded it, whenever the word
-	// differs, as the game may read the whole file again. Nothing without a launch language. Same span rules as Detect.
-	void ApplyLaunchLanguage(std::span<uint8_t> ram);
-
 	// The two players' names as the game draws them in place of the HUD's character names: 228.BIN's header from
 	// +0x30, player 1's then player 2's, each up to 16 bytes and a NUL, zero-padded, then two zero bytes, so the field
 	// is whole words. An empty name shows the character's.
 	inline constexpr size_t PLAYER_NAME_SIZE = 17;
 	inline constexpr size_t PLAYER_NAMES_SIZE = 36;
 	using PlayerNames = std::array<uint8_t, PLAYER_NAMES_SIZE>;
+
+	// The players' names a launch shows outside netplay, -na228-players, as MakePlayerNames makes them, or none. Set
+	// before the game starts.
+	void SetLaunchPlayerNames(const std::optional<PlayerNames>& names);
+
+	// Writes the launch language and the launch players' names into 228.BIN's header once a running NA228 build has
+	// loaded it, whenever they differ, as the game may read the whole file again. Nothing for a launch option not given.
+	// Callers skip it in netplay, which writes its own names. Same span rules as Detect.
+	void ApplyLaunchOptions(std::span<uint8_t> ram);
 
 	// Both names, given in UTF-8, as the game's bytes: Latin-1, keeping only what the game's font draws, A to Z, a to z,
 	// 0 to 9, space, the 32 ASCII punctuation marks and ÀÁÂÃÇÉÊÍÓÔÕÚÜ àáâãçéêíóôõúü, each cut to 16 bytes.
