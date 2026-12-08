@@ -63,6 +63,8 @@
 #include <QtWidgets/QFileDialog>
 #include <QtGui/QClipboard>
 #include <QtGui/QInputMethod>
+#include <QtGui/QImage>
+#include <QtGui/QPixmap>
 
 #include "fmt/format.h"
 
@@ -74,11 +76,6 @@
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
-#include "common/RedtapeWilCom.h"
-#include "pcsx2/windows/PCSX2Resources.h"
-#include <propkey.h>
-#include <shellapi.h>
-#include <shobjidl.h>
 #include <tlhelp32.h>
 #elif defined(__APPLE__)
 #include <libproc.h>
@@ -1963,41 +1960,33 @@ QString QtHost::GetAppConfigSuffix()
 
 QIcon QtHost::GetAppIcon()
 {
-	return QIcon(Host::RunByNA228App() ? QStringLiteral(":/icons/AppIcon64.png") :
-									   QStringLiteral(":/icons/PCSX2AppIcon64.png"));
+#ifdef _WIN32
+	// Each Windows program carries its own icon: the app's PCSX2 the NA2.28 artwork, and the research copy the PCSX2
+	// icon its build gives it (common/vsprops/ResearchCopy.targets).
+	static const QIcon icon = []() {
+		QIcon result;
+		for (const int size : {16, 24, 32, 48, 64, 128, 256})
+		{
+			const HICON handle = static_cast<HICON>(
+				LoadImageW(GetModuleHandleW(nullptr), L"IDI_ICON2", IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+			if (!handle)
+				continue;
+			result.addPixmap(QPixmap::fromImage(QImage::fromHICON(handle)));
+			DestroyIcon(handle);
+		}
+		return result;
+	}();
+	return icon;
+#else
+	return QIcon(QStringLiteral(":/icons/AppIcon64.png"));
+#endif
 }
 
 #ifdef _WIN32
-static constexpr wchar_t STANDALONE_APP_USER_MODEL_ID[] = L"PCSX2Team.PCSX2.Standalone";
-
-void QtHost::SetStandaloneTaskbarProperties(WId window_id)
+// Whether this program may run without the NA2.28 app: only the research copy, whose build marks it, may.
+static bool MayRunOutsideApp()
 {
-	if (Host::RunByNA228App() || s_surfaceless_mode)
-		return;
-
-	wil::com_ptr_nothrow<IPropertyStore> properties;
-	if (FAILED(SHGetPropertyStoreForWindow(reinterpret_cast<HWND>(window_id), IID_PPV_ARGS(properties.put()))))
-		return;
-
-	const auto set_property = [&properties](const PROPERTYKEY& key, std::wstring value) {
-		PROPVARIANT property = {};
-		property.vt = VT_LPWSTR;
-		property.pwszVal = value.data();
-		return SUCCEEDED(properties->SetValue(key, property));
-	};
-
-	const std::wstring executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
-	static constexpr PROPERTYKEY relaunch_command = INIT_PKEY_AppUserModel_RelaunchCommand;
-	static constexpr PROPERTYKEY relaunch_display_name = INIT_PKEY_AppUserModel_RelaunchDisplayNameResource;
-	static constexpr PROPERTYKEY relaunch_icon = INIT_PKEY_AppUserModel_RelaunchIconResource;
-	static constexpr PROPERTYKEY app_id = INIT_PKEY_AppUserModel_ID;
-	// Setting the ID refreshes the taskbar, so set the pin's relaunch details first.
-	if (set_property(relaunch_command, L"\"" + executable + L"\"") && set_property(relaunch_display_name, L"PCSX2") &&
-		set_property(relaunch_icon, executable + L",-" + std::to_wstring(IDI_PCSX2_STANDALONE)) &&
-		set_property(app_id, STANDALONE_APP_USER_MODEL_ID))
-	{
-		properties->Commit();
-	}
+	return FindResourceW(nullptr, L"NA228_STANDALONE", RT_RCDATA) != nullptr;
 }
 #endif
 
@@ -2627,7 +2616,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -pnach <path>: Uses supplied PNACH files in order instead of automatic CRC-PNACH loading. May be repeated.\n");
 	std::fprintf(stderr, "  -pnach-line <line>: Appends an executable PNACH line after file-based PNACHs. May be repeated.\n");
 	std::fprintf(stderr, "  -portable: Force enable portable mode to store data in local PCSX2 path instead of the default configuration path. Overrides '-datapath'.\n");
-	std::fprintf(stderr, "  -datapath <path>: Specify the directory to be used for all application data.\n");
+	std::fprintf(stderr, "  -datapath <path>: Specify the directory to be used for all application data. Overrides a portable.txt beside the program.\n");
 	std::fprintf(stderr, "  -pine-port <port>: Override the PINE TCP port for this process without changing persistent settings.\n");
 	std::fprintf(stderr, "  -elf <file>: Overrides the boot ELF with the specified filename.\n");
 	std::fprintf(stderr, "  -gameargs <string>: passes the specified quoted space-delimited string of launch arguments.\n");
@@ -3747,8 +3736,13 @@ int main(int argc, char* argv[])
 
 	app.setWindowIcon(QtHost::GetAppIcon());
 #ifdef _WIN32
-	if (!Host::RunByNA228App() && !s_surfaceless_mode)
-		SetCurrentProcessExplicitAppUserModelID(STANDALONE_APP_USER_MODEL_ID);
+	// The app's PCSX2 runs only under the app; on its own, PCSX2 is the research copy.
+	if (!Host::RunByNA228App() && !MayRunOutsideApp())
+	{
+		QtHost::ReportStartupError(QStringLiteral("Narutimate Accel 2.28"),
+			QStringLiteral("This PCSX2 is part of Narutimate Accel 2.28. Start it from the NA2.28 app."));
+		return EXIT_FAILURE;
+	}
 #endif
 
 	// Bail out if we can't find any config.

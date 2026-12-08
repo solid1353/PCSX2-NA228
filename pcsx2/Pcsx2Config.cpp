@@ -2217,15 +2217,15 @@ bool EmuFolders::SetResourcesDirectory()
 
 bool EmuFolders::ShouldUsePortableMode()
 {
-	// Check whether portable.ini/txt exists in the program directory or the `-portable` launch arguments have been passed.
-	if (FileSystem::FileExists(Path::Combine(AppRoot, "portable.ini").c_str()) ||
-		FileSystem::FileExists(Path::Combine(AppRoot, "portable.txt").c_str()) ||
-		EmuConfig.IsPortableMode)
-	{
+	// The `-portable` launch argument always wins. portable.ini/txt in the program directory wins only over the
+	// default data folder: a -datapath given on the command line goes before it, so a run given its own folder
+	// never uses the settings of the installation it runs from.
+	if (EmuConfig.IsPortableMode)
 		return true;
-	}
 
-	return false;
+	return EmuConfig.CustomDataPath.empty() &&
+		   (FileSystem::FileExists(Path::Combine(AppRoot, "portable.ini").c_str()) ||
+			   FileSystem::FileExists(Path::Combine(AppRoot, "portable.txt").c_str()));
 }
 
 std::string EmuFolders::GetPortableModePath()

@@ -8,7 +8,8 @@ documented by the PCSX2 project.
 
 The fork is one build for both the NA2.28 app's players and research. Started
 with `-na228-app`, as the app always starts it, PCSX2 keeps the behavior
-players get; started any other way, it behaves as these documents describe.
+players get; started any other way, which on Windows only its research copy
+allows, it behaves as these documents describe.
 `Host::RunByNA228App()` makes the choice. Under the app:
 
 - Savestates are zip files (`.p2s`), as upstream keeps them; so are they in
@@ -28,9 +29,17 @@ players get; started any other way, it behaves as these documents describe.
 - Other programs may only read a folder card's files while PCSX2 has them
   open (`pcsx2/SIO/Memcard/MemoryCardFolder.cpp`).
 
-Standalone PCSX2 uses its original icon in its windows. On Windows, its
-taskbar button and new pins use that artwork through a standalone application
-ID. The shared executable's default file icon is the NA2.28 artwork.
+On Windows the build writes two programs from one link: the app's
+`pcsx2-qtx64-avx2.exe`, with the NA2.28 icon, and the research copy
+`pcsx2-qtx64-avx2-dev.exe`, with PCSX2's icon and a mark that lets it run
+without the app (`common/vsprops/ResearchCopy.targets`). Each shows its own
+icon on its file, its windows and the taskbar. Started without
+`-na228-app`, the app's program refuses to run. On macOS one bundle, with the
+NA2.28 icon, serves both.
+
+A `-datapath` on the command line goes before a `portable.txt` beside the
+program, so a run given its own data folder never uses the settings of the
+installation it runs from (`pcsx2/Pcsx2Config.cpp`).
 
 Start File Directory (`StartFile` in `[Folders]`) sets the Start File folder; when empty or missing, it uses the last folder used.
 
