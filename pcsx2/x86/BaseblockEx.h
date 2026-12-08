@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 
@@ -218,6 +219,87 @@ public:
 	}
 
 	void Link(u32 pc, s32* jumpptr);
+
+	// Blocks overlap: a block runs from its first instruction to where its own code ends, whatever was compiled before
+	// it, so code reached at two places is in two blocks. Among blocks sorted by where they start, one further down
+	// can still reach an address when it is longer than those above it. So the two walks below go down until even
+	// the longest block would end before what they look for: max_block_bytes, the most code any block here was
+	// compiled from.
+
+	// Removes every block compiled from code in [addr, end), in whole or in part, except those keep(startpc) says to
+	// keep, after calling removed(startpc) for each.
+	template <typename Keep, typename Removed>
+	void RemoveOverlapping(u32 addr, u64 end, u32 max_block_bytes, const Keep& keep, const Removed& removed)
+	{
+		if (end <= addr || blocks.size() == 0)
+			return;
+
+		// The blocks to remove come in runs of neighbours, [blockidx + 1, last], each removed as it ends.
+		int last = -1;
+		int blockidx = LastIndex(static_cast<u32>(std::min<u64>(end - 4, 0xffffffffu)));
+
+		for (; BASEBLOCKEX* block = (*this)[blockidx]; blockidx--)
+		{
+			const u64 blockstart = block->startpc;
+			if (blockstart + max_block_bytes <= addr)
+				break;
+
+			const u64 blockend = blockstart + static_cast<u64>(block->size) * 4;
+			if (blockstart < end && blockend > addr && !keep(block->startpc))
+			{
+				removed(block->startpc);
+				if (last < 0)
+					last = blockidx;
+			}
+			else if (last >= 0)
+			{
+				Remove(blockidx + 1, last);
+				last = -1;
+			}
+		}
+
+		if (last >= 0)
+			Remove(blockidx + 1, last);
+	}
+
+	// Removes the group of blocks around the instruction at pc: those compiled from it, those that overlap them, and
+	// so on, until no block left overlaps the group. Gives the stretch of code the group was compiled from,
+	// [lowerextent, upperextent), which is [pc, pc + 4) when no block was compiled from pc.
+	void RemoveGroup(u32 pc, u32 max_block_bytes, u32& lowerextent, u32& upperextent)
+	{
+		lowerextent = pc;
+		upperextent = pc + 4;
+
+		// Every block between the lowest one found and pc starts inside the group, so belongs to it.
+		const int lastidx = LastIndex(pc);
+		int first = lastidx + 1;
+
+		for (int blockidx = lastidx; BASEBLOCKEX* block = (*this)[blockidx]; blockidx--)
+		{
+			if (static_cast<u64>(block->startpc) + max_block_bytes <= lowerextent)
+				break;
+
+			if (block->startpc < upperextent && static_cast<u64>(block->startpc) + static_cast<u64>(block->size) * 4 > lowerextent)
+			{
+				lowerextent = std::min(lowerextent, block->startpc);
+				first = blockidx;
+			}
+		}
+
+		int last = first - 1;
+
+		for (int blockidx = first; BASEBLOCKEX* block = (*this)[blockidx]; blockidx++)
+		{
+			if (block->startpc >= upperextent)
+				break;
+
+			upperextent = std::max(upperextent, block->startpc + block->size * 4);
+			last = blockidx;
+		}
+
+		if (last >= first)
+			Remove(first, last);
+	}
 
 	__fi void Reset()
 	{
