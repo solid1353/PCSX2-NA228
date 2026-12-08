@@ -57,6 +57,9 @@ static BASEBLOCK* recROM = nullptr; // and here
 static BASEBLOCK* recROM1 = nullptr; // also here
 static BASEBLOCK* recROM2 = nullptr; // also here
 static BaseBlocks recBlocks;
+// The longest stretch of code a block was compiled from since the last reset, in bytes. Blocks are kept by where they
+// start, so to find those that reach an address, psxRecClearMem looks this far below it.
+static u32 s_max_block_bytes = 0;
 static u8* recPtr = nullptr;
 static u8* recPtrEnd = nullptr;
 u32 psxpc; // recompiler psxpc
@@ -192,6 +195,9 @@ static void iopRecRecompile(u32 startpc);
 static const void* iopDispatcherEvent = nullptr;
 static const void* iopDispatcherReg = nullptr;
 static const void* iopJITCompile = nullptr;
+// The same routine at a second address, which marks an instruction that is part of a block without being its first:
+// a write to it must drop the block as a write to the first does, and a jump to it compiles a block there.
+static const void* iopJITCompileInBlock = nullptr;
 static const void* iopEnterRecompiledCode = nullptr;
 static const void* iopExitRecompiledCode = nullptr;
 static const void* iopUnmappedRecLUTPage = nullptr;
@@ -287,6 +293,7 @@ static void _DynGen_Dispatchers()
 	iopDispatcherReg = _DynGen_DispatcherReg();
 
 	iopJITCompile = _DynGen_JITCompile();
+	iopJITCompileInBlock = _DynGen_JITCompile();
 	iopEnterRecompiledCode = _DynGen_EnterRecompiledCode();
 	iopUnmappedRecLUTPage =  _DynGen_UnmappedRecLUTPage();
 
@@ -1027,6 +1034,7 @@ void recResetIOP()
 
 	recBlocks.Reset();
 	g_psxMaxRecMem = 0;
+	s_max_block_bytes = 0;
 
 	psxbranch = 0;
 }
@@ -1079,7 +1087,14 @@ static __noinline s32 recExecuteBlock(s32 eeCycles)
 	return psxRegs.iopBreak + psxRegs.iopCycleEE;
 }
 
-// Returns the offset to the next instruction after any cleared memory
+// Forgets the blocks compiled from the instruction at pc, so that they are compiled again from what is there when
+// they next run. Returns the offset to the next instruction after any cleared memory.
+//
+// Every instruction of a block is marked in the lookup table, the first with the block's code and the others with
+// iopJITCompileInBlock, so a write anywhere in a block finds it. Blocks overlap: a block runs from its first
+// instruction to its own end, whatever was compiled before it, so code reached at two places is in two blocks. What
+// goes is the whole group of blocks that overlap one another around pc: their marks share the table, and with the
+// whole group gone its stretch of the table is clear again.
 static __fi u32 psxRecClearMem(u32 pc)
 {
 	BASEBLOCK* pblock;
@@ -1091,46 +1106,8 @@ static __fi u32 psxRecClearMem(u32 pc)
 
 	pc = HWADDR(pc);
 
-	u32 lowerextent = pc, upperextent = pc + 4;
-	int blockidx = recBlocks.Index(pc);
-	pxAssert(blockidx != -1);
-
-	while (BASEBLOCKEX* pexblock = recBlocks[blockidx - 1])
-	{
-		if (pexblock->startpc + pexblock->size * 4 <= lowerextent)
-			break;
-
-		lowerextent = std::min(lowerextent, pexblock->startpc);
-		blockidx--;
-	}
-
-	int toRemoveFirst = blockidx;
-
-	while (BASEBLOCKEX* pexblock = recBlocks[blockidx])
-	{
-		if (pexblock->startpc >= upperextent)
-			break;
-
-		lowerextent = std::min(lowerextent, pexblock->startpc);
-		upperextent = std::max(upperextent, pexblock->startpc + pexblock->size * 4);
-
-		blockidx++;
-	}
-
-	if (toRemoveFirst != blockidx)
-	{
-		recBlocks.Remove(toRemoveFirst, (blockidx - 1));
-	}
-
-	blockidx = 0;
-	while (BASEBLOCKEX* pexblock = recBlocks[blockidx++])
-	{
-		if (pc >= pexblock->startpc && pc < pexblock->startpc + pexblock->size * 4) [[unlikely]]
-		{
-			DevCon.Error("[IOP] Impossible block clearing failure");
-			pxFail("[IOP] Impossible block clearing failure");
-		}
-	}
+	u32 lowerextent, upperextent;
+	recBlocks.RemoveGroup(pc, s_max_block_bytes, lowerextent, upperextent);
 
 	iopClearRecLUT(PSX_GETBLOCK(lowerextent), upperextent - lowerextent);
 
@@ -1613,6 +1590,10 @@ static void PreBlockCheck(u32 blockpc)
 }
 #endif
 
+// A block with no branch in it is cut after this many bytes of code, counted from its start, so a block's length
+// has a bound. No code is known to go this far without one.
+static constexpr u32 IOP_BLOCK_CUT = 0x1000;
+
 static void iopRecRecompile(const u32 startpc)
 {
 	u32 i;
@@ -1637,13 +1618,6 @@ static void iopRecRecompile(const u32 startpc)
 		}
 	}
 
-	// Override the memory size argument to IOPBOOT
-	if (startpc == 0xbfc4a000) {
-		// Don't bother emitting assembly for this, it'll only run once
-		// per boot so this is fine
-		psxRegs.GPR.n.a0 = Ps2MemSize::ExposedIopRam >> 20;
-	}
-
 	pxAssert(startpc);
 
 	// if recPtr reached the mem limit reset whole mem
@@ -1658,7 +1632,7 @@ static void iopRecRecompile(const u32 startpc)
 
 	s_pCurBlock = PSX_GETBLOCK(startpc);
 
-	pxAssert(s_pCurBlock->GetFnptr() == (uptr)iopJITCompile);
+	pxAssert(s_pCurBlock->GetFnptr() == (uptr)iopJITCompile || s_pCurBlock->GetFnptr() == (uptr)iopJITCompileInBlock);
 
 	s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
 
@@ -1676,6 +1650,11 @@ static void iopRecRecompile(const u32 startpc)
 
 	_initX86regs();
 
+	// Override the memory size argument to IOPBOOT. The block does it each time it runs: done as the block is
+	// compiled, only the first IOP boot since the code was last dropped would get it.
+	if (startpc == 0xbfc4a000)
+		xMOV(ptr32[&psxRegs.GPR.n.a0], Ps2MemSize::ExposedIopRam >> 20);
+
 	if ((psxHu32(HW_ICFG) & 8) && (HWADDR(startpc) == 0xa0 || HWADDR(startpc) == 0xb0 || HWADDR(startpc) == 0xc0))
 	{
 		xFastCall((void*)psxBiosCall);
@@ -1692,12 +1671,14 @@ static void iopRecRecompile(const u32 startpc)
 	s_nEndBlock = 0xffffffff;
 	s_branchTo = -1;
 
+	// Where a block ends depends on nothing but its own code: its length decides the cycle a hardware access inside
+	// it sees and where the IOP can stop, so it must be the same whatever was compiled before it. A block that runs
+	// into the start of another compiled one goes on through that code, and the two overlap.
 	while (1)
 	{
-		BASEBLOCK* pblock = PSX_GETBLOCK(i);
-		if (i != startpc && pblock->GetFnptr() != (uptr)iopJITCompile)
+		if (i - startpc >= IOP_BLOCK_CUT)
 		{
-			// The next instruction is already compiled, end here and link to it.
+			// End here and link to the next instruction.
 			link_next_block = 1;
 			s_nEndBlock = i;
 			break;
@@ -1803,6 +1784,15 @@ StartRecomp:
 
 	pxAssert((psxpc - startpc) >> 2 <= 0xffff);
 	s_pCurBlockEx->size = (psxpc - startpc) >> 2;
+	s_max_block_bytes = std::max(s_max_block_bytes, psxpc - startpc);
+
+	// Mark the rest of the block's instructions, so a write to any of them drops it: psxRecClearMem.
+	for (u32 marked = startpc + 4; marked < psxpc; marked += 4)
+	{
+		BASEBLOCK* inblock = PSX_GETBLOCK(marked);
+		if (inblock->GetFnptr() == (uptr)iopJITCompile)
+			inblock->SetFnptr((uptr)iopJITCompileInBlock);
+	}
 
 	if (!(psxpc & 0x10000000))
 		g_psxMaxRecMem = std::max((psxpc & ~0xa0000000), g_psxMaxRecMem);

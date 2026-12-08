@@ -178,6 +178,9 @@ void _hwWrite32( u32 mem, u32 value )
 						u64 cycle = psxRegs.cycle;
 						//pgifInit();
 						psxReset();
+						// The IOP recompiler bakes the mode, HW_ICFG's bit 3, into each block: its cycle ratio to the
+						// EE and the PS1 BIOS calls. So code compiled for the other mode goes here, where it changes.
+						psxCpu->Reset();
 						PSXCLK =  33868800;
 						SPU2::Reset(true);
 						setPs1CDVDSpeed(cdvd.Speed);
