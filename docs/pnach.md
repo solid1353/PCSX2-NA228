@@ -16,6 +16,14 @@ In each folder it searches first the folder itself and then its subfolders for
 file once in that order and in path order within a pattern. Game patch files
 use the same patterns in the patches folder only.
 
+A netplay session, a live match, a replay or the making of a match's starting
+state, loads none of these files and no command-line PNACH: it runs only the
+patches that ship inside PCSX2 for the game, the game database's, so both PCs
+run the same console whatever files each player has. Patch files loaded before
+the session don't run in it either. The fork ships no `patches.zip`, and the
+game database has no patches for `SLPS-25837`, so a session of that game runs
+no patch at all.
+
 ## Sections
 
 In cheat files, a section named `[+Name]` is always enabled and `[-Name]` is

@@ -2374,6 +2374,9 @@ namespace Netplay
 		config.EnableFastBoot = true;
 		config.HostFs = false;
 		config.GS.HWDownloadMode = defaults.GS.HWDownloadMode;
+		// They set how many EE cycles a VSync lasts.
+		config.GS.FramerateNTSC = defaults.GS.FramerateNTSC;
+		config.GS.FrameratePAL = defaults.GS.FrameratePAL;
 		config.DEV9 = defaults.DEV9;
 		config.USB = defaults.USB;
 		config.Pad.MultitapPort0_Enabled = false;

@@ -190,8 +190,9 @@ namespace Netplay
 
 	/// While a session is set up, puts every setting that changes how the game runs back to PCSX2's defaults, so
 	/// two PCs with different settings run the same game: CPU, speed hacks and game fixes (the game database's own
-	/// still apply), cheats and patches, GS readbacks, the network adapter and USB devices, fast boot, both pads
-	/// connected without multitaps, and no memory cards. Runs each time the core settings load.
+	/// still apply), cheats and patches, GS readbacks, the emulated frame rates, the network adapter and USB devices,
+	/// fast boot, both pads connected without multitaps, and no memory cards. Runs each time the core settings load.
+	/// Patch files never load in a session (Patch.cpp): it runs only the game database's patches.
 	void LockSettings(Pcsx2Config& config, const SettingsInterface& si);
 
 	/// Puts this PC's own player's input back into pad 1, which holds a player's input from the last VSync, so this

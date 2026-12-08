@@ -16,6 +16,7 @@
 #include "Host.h"
 #include "IopMem.h"
 #include "Memory.h"
+#include "Netplay.h"
 #include "Patch.h"
 #include "R5900.h"
 
@@ -924,22 +925,32 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 		}
 
 		s_game_patches.clear();
-		EnumeratePnachFiles(
-			serial, s_patches_crc, false, false, [crc](const std::string& filename, const std::string& pnach_data) {
-				const u32 patch_count = LoadPatchesFromString(&s_game_patches, pnach_data, crc, false);
-				if (patch_count > 0)
-					Console.WriteLn(Color_Green, fmt::format("Found {} game patches in {}.", patch_count, filename));
-			});
-
 		s_cheat_patches.clear();
-		EnumeratePnachFiles(
-			serial, s_patches_crc, true, false, [crc](const std::string& filename, const std::string& pnach_data) {
-				const u32 patch_count = LoadPatchesFromString(&s_cheat_patches, pnach_data, crc, true);
-				if (patch_count > 0)
-					Console.WriteLn(Color_Green, fmt::format("Found {} cheats in {}.", patch_count, filename));
-			});
 
-		if (!s_pnach_lines.empty())
+		// A netplay session runs only what ships inside PCSX2 for the game, the game database's patches: a patch file
+		// is the player's own, which the other PC doesn't have.
+		if (Netplay::IsActive())
+		{
+			Console.WriteLn("Patch: a netplay session loads no patch file.");
+		}
+		else
+		{
+			EnumeratePnachFiles(
+				serial, s_patches_crc, false, false, [crc](const std::string& filename, const std::string& pnach_data) {
+					const u32 patch_count = LoadPatchesFromString(&s_game_patches, pnach_data, crc, false);
+					if (patch_count > 0)
+						Console.WriteLn(Color_Green, fmt::format("Found {} game patches in {}.", patch_count, filename));
+				});
+
+			EnumeratePnachFiles(
+				serial, s_patches_crc, true, false, [crc](const std::string& filename, const std::string& pnach_data) {
+					const u32 patch_count = LoadPatchesFromString(&s_cheat_patches, pnach_data, crc, true);
+					if (patch_count > 0)
+						Console.WriteLn(Color_Green, fmt::format("Found {} cheats in {}.", patch_count, filename));
+				});
+		}
+
+		if (!s_pnach_lines.empty() && !Netplay::IsActive())
 		{
 			PatchGroup cli_group;
 			for (const std::string& line : s_pnach_lines)
@@ -974,7 +985,9 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 			message.append(TRANSLATE_PLURAL_STR("Patch", "%n GameDB patches are active.", "OSD Message", gp_count));
 	}
 
-	const u32 p_count = EnablePatches(
+	// Patch files loaded before a netplay session never run in it.
+	const bool session = Netplay::IsActive();
+	const u32 p_count = session ? 0 : EnablePatches(
 		&s_game_patches, s_enabled_patches, apply_new_patches ? &s_just_enabled_patches : nullptr);
 	s_patches_counts = p_count;
 	if (p_count > 0)
@@ -982,7 +995,7 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 			TRANSLATE_PLURAL_STR("Patch", "%n game patches are active.", "OSD Message", p_count));
 
 	u32 c_count = 0;
-	if (EmuConfig.EnableCheats)
+	if (EmuConfig.EnableCheats && !session)
 		c_count = EnablePatches(
 			&s_cheat_patches, s_enabled_cheats, apply_new_patches ? &s_just_enabled_cheats : nullptr);
 	s_cheats_counts = c_count;
