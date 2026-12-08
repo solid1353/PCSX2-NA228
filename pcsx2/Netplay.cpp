@@ -349,6 +349,8 @@ namespace Netplay
 	// The rollback proof's digest of each frame, while a replay writes one.
 	static std::FILE* s_digest_file = nullptr;
 	static std::unique_ptr<StateDigest> s_state_digest;
+	// Whether a replay that writes a digest has logged a sync check that came out differently.
+	static bool s_replay_check_differed = false;
 	// The VSync count of the latest GS download logged, so a frame logs one at most.
 	static std::optional<u32> s_gs_download_logged;
 	// An agent's input from PINE, by the frame each entry starts at; an entry without input hands back to the pad.
@@ -1834,6 +1836,7 @@ namespace Netplay
 		s_player_names = RecordedPlayerNames(replay->getAuthor());
 		s_replay_frames = replay->getTotalFrames();
 		s_replay_checks.clear();
+		s_replay_check_differed = false;
 		if (std::FILE* checks = FileSystem::OpenCFile((s_config.replay_path + ".sync").c_str(), "rb"))
 		{
 			unsigned frame = 0;
@@ -1869,7 +1872,9 @@ namespace Netplay
 	}
 
 	// One frame of a replay: the sync check due, which must come out as in the match, then both pads as the match had
-	// them.
+	// them. A replay that writes a digest goes on past a check that differs, to the recording's end: the rollback
+	// proof compares its digest with another replay's on the same build, and a build that times the game otherwise
+	// than the recording's would end at its first check.
 	static void ReplayFrame()
 	{
 		// PINE follows a replay as it does a match: it plays from its first frame, at the speed it runs, which turbo
@@ -1895,8 +1900,16 @@ namespace Netplay
 			const u64 checksum = MemoryChecksum(s_local_blocks[0]);
 			if (const auto check = s_replay_checks.find(s_frame); check != s_replay_checks.end() && check->second != checksum)
 			{
-				EndAtVSync("replay_differs", TRANSLATE_NOOP("Netplay", "the replay no longer matches the match at VSync {}"), s_frame);
-				return;
+				if (!s_digest_file)
+				{
+					EndAtVSync("replay_differs", TRANSLATE_NOOP("Netplay", "the replay no longer matches the match at VSync {}"), s_frame);
+					return;
+				}
+				if (!s_replay_check_differed)
+				{
+					s_replay_check_differed = true;
+					Console.WarningFmt("Netplay: the replay's sync check at VSync {} differs from the match's; it goes on, since it writes a digest.", s_frame);
+				}
 			}
 		}
 		if (s_frame >= s_replay_frames)
