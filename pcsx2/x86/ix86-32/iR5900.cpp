@@ -702,6 +702,13 @@ void recStep()
 {
 }
 
+// How much of the code buffer is in use, and how much there is before a reset.
+void recCodeUsage(size_t& used, size_t& size)
+{
+	used = recPtr ? static_cast<size_t>(recPtr - SysMemory::GetEERec()) : 0;
+	size = recPtrEnd ? static_cast<size_t>(recPtrEnd - SysMemory::GetEERec()) : 0;
+}
+
 static fastjmp_buf m_SetJmp_StateCheck;
 
 static void recExitExecution()
@@ -2265,7 +2272,7 @@ static void recRecompile(const u32 startpc)
 	pxAssert(startpc);
 
 	// if recPtr reached the mem limit reset whole mem
-	if (recPtr >= recPtrEnd)
+	if (recPtr >= recPtrEnd || Netplay::TestCacheFull('E'))
 		eeRecNeedsReset = true;
 
 	if (HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint())

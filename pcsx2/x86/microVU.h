@@ -11,6 +11,7 @@
 #include <bit>
 #include <memory>
 #include "Common.h"
+#include "Netplay.h"
 #include "VU.h"
 #include "MTVU.h"
 #include "GS.h"

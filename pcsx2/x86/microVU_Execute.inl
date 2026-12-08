@@ -348,6 +348,10 @@ _mVUt void mVUcleanUp()
 		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program cache limit reached.", mVU.index);
 		mVUreset(mVU, false);
 	}
+	else if (Netplay::TestCacheFull('V')) [[unlikely]]
+	{
+		mVUreset(mVU, false);
+	}
 
 	mVU.cycles = mVU.totalCycles - std::max(0, mVU.cycles);
 	mVU.regs().cycle += mVU.cycles;

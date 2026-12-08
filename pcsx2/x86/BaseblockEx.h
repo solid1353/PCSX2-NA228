@@ -229,7 +229,7 @@ public:
 	// Removes every block compiled from code in [addr, end), in whole or in part, except those keep(startpc) says to
 	// keep, after calling removed(startpc) for each.
 	template <typename Keep, typename Removed>
-	void RemoveOverlapping(u32 addr, u64 end, u32 max_block_bytes, const Keep& keep, const Removed& removed)
+	void RemoveOverlapping(u32 addr, u64 end, u32 max_block_bytes, Keep keep, Removed removed)
 	{
 		if (end <= addr || blocks.size() == 0)
 			return;

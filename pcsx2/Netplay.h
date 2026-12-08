@@ -88,7 +88,9 @@ namespace Netplay
 		// For the rollback proof, with a replay: at the frame boundaries this seed picks, one in test_caches_odds,
 		// recompiler caches are cleared, as a state load clears them. test_caches_parts names which, a letter each:
 		// e the EE's with its page tracking, b the EE's blocks alone, as a restore of some pages would leave the
-		// tracking, i the IOP's, v the VUs' and the VIF unpacker's.
+		// tracking, i the IOP's, v the VUs' and the VIF unpacker's. A capital E, I or V instead has that recompiler
+		// empty its cache as it does when its code buffer is full, in the middle of a frame: the EE and the IOP at one
+		// compile in test_caches_odds, microVU at one program's end in test_caches_odds.
 		std::optional<u64> test_caches_seed;
 		u32 test_caches_odds = 60;
 		std::string test_caches_parts = "eiv";
@@ -227,6 +229,15 @@ namespace Netplay
 	/// Runs on the CPU thread at each frame boundary of a session: the CPU loop left as the event test that held a VSync
 	/// returned, and the CPU goes on right after this, exactly where it left.
 	void AtFrameBoundary();
+
+	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
+	/// as it does when its code buffer is full. Each asks where it checks its buffer.
+	extern bool g_test_cache_full;
+	bool TestCacheFullPicked(char recompiler);
+	inline bool TestCacheFull(char recompiler)
+	{
+		return g_test_cache_full && TestCacheFullPicked(recompiler);
+	}
 
 	/// Whether the session makes a state rather than playing a match: it may pause and save.
 	bool IsMakingState();

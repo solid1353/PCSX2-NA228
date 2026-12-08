@@ -2677,6 +2677,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    recompiler cache at the frame boundaries the seed picks. caches=<seed>,<odds>,<parts> picks one\n"
 						 "    boundary in <odds>, 60 unless given, and clears the caches <parts> names, a letter each: e the EE's\n"
 						 "    with its page tracking, b the EE's blocks alone, i the IOP's, v the VUs' and the VIF unpacker's.\n"
+						 "    A capital E, I or V has that recompiler empty its cache as when its code buffer is full, inside\n"
+						 "    a frame: the EE and the IOP at one compile in <odds>, microVU at one program's end in <odds>.\n"
 						 "    An unknown mode is an error.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
@@ -3308,7 +3310,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					{
 						s_netplay_test_caches_parts = values[2].toStdString();
 						ok = !s_netplay_test_caches_parts.empty() &&
-							 s_netplay_test_caches_parts.find_first_not_of("ebiv") == std::string::npos &&
+							 s_netplay_test_caches_parts.find_first_not_of("ebivEIV") == std::string::npos &&
 							 !(s_netplay_test_caches_parts.find('e') != std::string::npos &&
 								 s_netplay_test_caches_parts.find('b') != std::string::npos);
 					}

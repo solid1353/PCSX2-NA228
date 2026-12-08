@@ -3,6 +3,7 @@
 
 #include "iR3000A.h"
 #include "Host.h"
+#include "Netplay.h"
 #include "R3000A.h"
 #include "BaseblockEx.h"
 #include "R5900OpcodeTables.h"
@@ -1050,6 +1051,13 @@ static void recShutdown()
 	recPtrEnd = nullptr;
 }
 
+// How much of the code buffer is in use, and how much there is before a reset.
+void iopRecCodeUsage(size_t& used, size_t& size)
+{
+	used = recPtr ? static_cast<size_t>(recPtr - SysMemory::GetIOPRec()) : 0;
+	size = recPtrEnd ? static_cast<size_t>(recPtrEnd - SysMemory::GetIOPRec()) : 0;
+}
+
 static void iopClearRecLUT(BASEBLOCK* base, int count)
 {
 	for (int i = 0; i < count / 4; i++)
@@ -1621,7 +1629,7 @@ static void iopRecRecompile(const u32 startpc)
 	pxAssert(startpc);
 
 	// if recPtr reached the mem limit reset whole mem
-	if (recPtr >= recPtrEnd)
+	if (recPtr >= recPtrEnd || Netplay::TestCacheFull('I'))
 	{
 		recResetIOP();
 	}

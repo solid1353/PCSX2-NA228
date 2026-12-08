@@ -67,8 +67,17 @@
 #pragma comment(lib, "bcrypt.lib")
 #endif
 
+#ifdef _M_X86
+// How much of a recompiler's code buffer is in use, and its size: the EE's, the IOP's and each microVU's.
+extern void recCodeUsage(size_t& used, size_t& size);
+extern void iopRecCodeUsage(size_t& used, size_t& size);
+extern void mVUCodeUsage(int vu, size_t& used, size_t& size);
+#endif
+
 namespace Netplay
 {
+	bool g_test_cache_full = false;
+
 
 	// One pad's state, in the 18-byte layout input recordings use (InputRecordingFile::writePadData).
 	using Input = std::array<u8, 18>;
@@ -353,6 +362,8 @@ namespace Netplay
 	static std::unique_ptr<StateDigest> s_state_digest;
 	// Whether a replay that writes a digest has logged a sync check that came out differently.
 	static bool s_replay_check_differed = false;
+	// How often each recompiler has asked TestCacheFull this session: the cache test's seed picks by it.
+	static std::array<u64, 3> s_test_cache_full_asked = {};
 	// The VSync count of the latest GS download logged, so a frame logs one at most.
 	static std::optional<u32> s_gs_download_logged;
 	// An agent's input from PINE, by the frame each entry starts at; an entry without input hands back to the pad.
@@ -1863,6 +1874,8 @@ namespace Netplay
 			Console.WriteLnFmt("Netplay test: the recompiler caches {} are cleared at the frames seed {} picks, one in {}.",
 				s_config.test_caches_parts, *s_config.test_caches_seed, s_config.test_caches_odds);
 		}
+		g_test_cache_full = s_config.test_caches_seed && s_config.test_caches_parts.find_first_of("EIV") != std::string::npos;
+		s_test_cache_full_asked = {};
 		s_replay = std::move(replay);
 		Console.WriteLnFmt("Netplay: replaying {}: {} frames, {} sync checks.", s_config.replay_path, s_replay_frames,
 			s_replay_checks.size());
@@ -1916,6 +1929,22 @@ namespace Netplay
 		}
 		if (s_frame >= s_replay_frames)
 		{
+#ifdef _M_X86
+			// For the rollback proof: what the recompilers hold after the whole replay, since blocks that overlap and
+			// microVU blocks matched on their whole entry state take more code.
+			if (s_digest_file)
+			{
+				size_t used[4], size[4];
+				recCodeUsage(used[0], size[0]);
+				iopRecCodeUsage(used[1], size[1]);
+				mVUCodeUsage(0, used[2], size[2]);
+				mVUCodeUsage(1, used[3], size[3]);
+				const auto mb = [](size_t bytes) { return static_cast<double>(bytes) / _1mb; };
+				Console.WriteLnFmt("Netplay: recompiled code at the replay's end: EE {:.2f} of {:.0f} MB, IOP {:.2f} of {:.0f} MB, "
+								   "VU0 {:.2f} of {:.0f} MB, VU1 {:.2f} of {:.0f} MB.",
+					mb(used[0]), mb(size[0]), mb(used[1]), mb(size[1]), mb(used[2]), mb(size[2]), mb(used[3]), mb(size[3]));
+			}
+#endif
 			End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
 			// The replay stops on its last frame, paused as the player pauses a game, as an input recording's playback
 			// does at its end: the player can look, close it, or resume, and the game plays on from there.
@@ -2559,6 +2588,15 @@ namespace Netplay
 			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", s_frame - 1, bytes);
 	}
 
+	bool TestCacheFullPicked(char recompiler)
+	{
+		if (!IsActive() || !s_config.test_caches_seed || s_config.test_caches_parts.find(recompiler) == std::string::npos)
+			return false;
+
+		const u64 key[2] = {static_cast<u64>(recompiler), s_test_cache_full_asked[recompiler == 'E' ? 0 : (recompiler == 'I' ? 1 : 2)]++};
+		return XXH3_64bits_withSeed(key, sizeof(key), *s_config.test_caches_seed) % s_config.test_caches_odds == 0;
+	}
+
 	// For the cache test: what a state load drops, or the parts of it the test names.
 	static void ClearTestCaches()
 	{
@@ -2599,8 +2637,9 @@ namespace Netplay
 		if (s_digest_file)
 			WriteDigest(frame);
 
-		// For the cache test: at frames the seed picks, the same ones every run.
-		if (s_config.test_caches_seed &&
+		// For the cache test: at frames the seed picks, the same ones every run. Capital parts are emptied by their
+		// recompilers, inside frames.
+		if (s_config.test_caches_seed && s_config.test_caches_parts.find_first_of("ebiv") != std::string::npos &&
 			XXH3_64bits_withSeed(&frame, sizeof(frame), *s_config.test_caches_seed) % s_config.test_caches_odds == 0)
 		{
 			ClearTestCaches();

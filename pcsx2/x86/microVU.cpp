@@ -436,6 +436,14 @@ void recMicroVU1::ResumeXGkick()
 	((mVUrecCallXG)microVU1.startFunctXG)();
 }
 
+// How much of a VU's code buffer is in use, and how much there is before a reset.
+void mVUCodeUsage(int vu, size_t& used, size_t& size)
+{
+	const microVU& mVU = vu ? microVU1 : microVU0;
+	used = mVU.prog.x86ptr ? static_cast<size_t>(mVU.prog.x86ptr - mVU.cache) : 0;
+	size = mVU.prog.x86end ? static_cast<size_t>(mVU.prog.x86end - mVU.cache) : 0;
+}
+
 void mVUDigestLpState(StateDigest& digest, int vu)
 {
 	digest.AddValue((vu ? microVU1 : microVU0).prog.lpState);
