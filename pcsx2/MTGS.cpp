@@ -5,6 +5,7 @@
 #include "Gif_Unit.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "Netplay.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
 #include "ImGui/ImGuiManager.h"
@@ -283,6 +284,15 @@ void MTGS::PostVsyncStart(bool registers_written)
 
 void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 {
+	// A netplay session's GS is write-only: what a download reads depends on each PC's renderer, and the GS thread
+	// is outside what a session's console may depend on.
+	if (Netplay::IsActive())
+	{
+		std::memset(mem, 0, qwc * 16);
+		Netplay::OnGSDownload(qwc * 16);
+		return;
+	}
+
 	if (EmuConfig.GS.HWDownloadMode >= GSHardwareDownloadMode::Unsynchronized && GSIsHardwareRenderer())
 	{
 		if (EmuConfig.GS.HWDownloadMode == GSHardwareDownloadMode::Unsynchronized)

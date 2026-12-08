@@ -349,6 +349,8 @@ namespace Netplay
 	// The rollback proof's digest of each frame, while a replay writes one.
 	static std::FILE* s_digest_file = nullptr;
 	static std::unique_ptr<StateDigest> s_state_digest;
+	// The VSync count of the latest GS download logged, so a frame logs one at most.
+	static std::optional<u32> s_gs_download_logged;
 	// An agent's input from PINE, by the frame each entry starts at; an entry without input hands back to the pad.
 	static std::mutex s_agent_mutex;
 	static std::map<u32, std::optional<Input>> s_agent_inputs;
@@ -2230,6 +2232,7 @@ namespace Netplay
 		s_replay_frames = 0;
 		s_replay_checks.clear();
 		CloseDigest();
+		s_gs_download_logged.reset();
 		// Only the host's names count: the guest takes them from the host's Start, and a replay from its recording.
 		s_player_names = (s_config.host && s_config.replay_path.empty() && s_config.make_state_path.empty()) ?
 							 NA228Detection::MakePlayerNames(s_config.player_names[0], s_config.player_names[1]) :
@@ -2527,6 +2530,18 @@ namespace Netplay
 		for (u32 address = 0; address < Ps2MemSize::ExposedIopRam; address += DIGEST_BLOCK_SIZE)
 			std::fprintf(blocks, "iop %08x %016llx\n", address, static_cast<unsigned long long>(XXH3_64bits(iopMem->Main + address, DIGEST_BLOCK_SIZE)));
 		std::fclose(blocks);
+	}
+
+	void OnGSDownload(u32 bytes)
+	{
+		if (s_gs_download_logged == s_frame)
+			return;
+		s_gs_download_logged = s_frame;
+		// The frame that runs is the one whose inputs the last VSync wrote, s_frame - 1.
+		if (s_frame == 0)
+			Console.WriteLnFmt("Netplay: before frame 0, the console read {} bytes back from the GS, which a session gives as zeros.", bytes);
+		else
+			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", s_frame - 1, bytes);
 	}
 
 	void AtFrameBoundary()

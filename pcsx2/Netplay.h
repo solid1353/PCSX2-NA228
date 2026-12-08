@@ -216,6 +216,10 @@ namespace Netplay
 	/// Runs on the CPU thread each time the VM starts running. Until the match's first frame, it releases both pads.
 	void BeforeExecute();
 
+	/// Runs on the CPU thread when a session's console reads GS memory back, which a session gives as zeros: logs it,
+	/// at most once a frame.
+	void OnGSDownload(u32 bytes);
+
 	/// Runs on the CPU thread at each frame boundary of a session: the CPU loop left as the event test that held a VSync
 	/// returned, and the CPU goes on right after this, exactly where it left.
 	void AtFrameBoundary();
