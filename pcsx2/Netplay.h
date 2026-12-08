@@ -79,6 +79,12 @@ namespace Netplay
 		// character names. The host sends their bytes to the guest with the match's start, both PCs write them into
 		// 228.BIN's header, and the recording keeps them for its replay.
 		std::array<std::string, 2> player_names;
+		// For the rollback proof, with a replay: at every frame boundary this file gets a line, the frame that starts
+		// there and a hash of each part of the console's state (StateDigest).
+		std::string digest_path;
+		// With digest_path, at this frame `<digest_path>.<frame>.blocks` also gets a hash of each 64 KB block of EE and
+		// IOP RAM.
+		std::optional<u32> digest_detail_frame;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room

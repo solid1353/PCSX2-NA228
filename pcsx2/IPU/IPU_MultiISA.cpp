@@ -13,6 +13,7 @@
 #include "IPU/IPUdma.h"
 #include "IPU/yuv2rgb.h"
 #include "IPU/IPU_MultiISA.h"
+#include "StateDigest.h"
 
 // the IPU is fixed to 16 byte strides (128-bit / QWC resolution):
 static const uint decoder_stride = 16;
@@ -383,6 +384,11 @@ __ri static void IDCT_Add(const int last, s16* block, s16* dest, const int strid
 */
 static const DCTtab * tab;
 static int mbaCount = 0;
+// Carried between resumptions of one IDEC or BDEC command, and VDECs counted for FMV detection; at file scope so a
+// netplay digest can read them.
+static bool s_idec_ready_to_decode = true;
+static bool s_bdec_ready_to_decode = true;
+static int s_vdec_count = 0;
 
 __ri static int BitstreamInit ()
 {
@@ -960,7 +966,7 @@ __fi static void finishmpeg2sliceIDEC()
 __ri static bool mpeg2sliceIDEC()
 {
 	u16 code;
-	static bool ready_to_decode = true;
+	bool& ready_to_decode = s_idec_ready_to_decode;
 	switch (ipu_cmd.pos[0])
 	{
 	case 0:
@@ -1255,7 +1261,7 @@ finish_idec:
 __fi static bool mpeg2_slice()
 {
 	int DCT_offset, DCT_stride;
-	static bool ready_to_decode = true;
+	bool& ready_to_decode = s_bdec_ready_to_decode;
 
 	macroblock_8& mb8 = decoder.mb8;
 	macroblock_16& mb16 = decoder.mb16;
@@ -1604,7 +1610,7 @@ __fi static bool mpeg2_slice()
 
 __fi static bool ipuVDEC(u32 val)
 {
-	static int count = 0;
+	int& count = s_vdec_count;
 	if (count++ > 5) {
 		if (!FMVstarted) {
 			EnableFMV = true;
@@ -2003,6 +2009,18 @@ __noinline void IPUWorker()
 	ipuRegs.ctrl.BUSY = 0;
 	//ipu_cmd.current = 0xffffffff;
 	hwIntcIrq(INTC_IPU);
+}
+
+void IPUDigestCarried(StateDigest& digest)
+{
+	digest.AddValue(mbaCount);
+	digest.AddValue(s_idec_ready_to_decode);
+	digest.AddValue(s_bdec_ready_to_decode);
+}
+
+void IPUDigestFMV(StateDigest& digest)
+{
+	digest.AddValue(s_vdec_count);
 }
 
 MULTI_ISA_UNSHARED_END

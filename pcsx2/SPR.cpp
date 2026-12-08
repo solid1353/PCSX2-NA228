@@ -6,10 +6,18 @@
 #include "SPR.h"
 #include "VUmicro.h"
 #include "MTVU.h"
+#include "StateDigest.h"
 
 static bool spr0finished = false;
 static bool spr1finished = false;
 static u32 mfifotransferred = 0; // FIXME: Remove next time someone bumps savestates, no longer required.
+
+void sprDigest(StateDigest& digest)
+{
+	digest.AddValue(spr0finished);
+	digest.AddValue(spr1finished);
+	digest.AddValue(mfifotransferred);
+}
 
 static void TestClearVUs(u32 madr, u32 qwc, bool isWrite)
 {

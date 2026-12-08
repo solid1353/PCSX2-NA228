@@ -141,10 +141,16 @@ struct decoder_t {
 alignas(16) extern decoder_t decoder;
 alignas(16) extern tIPU_BP g_BP;
 
+class StateDigest;
+
 MULTI_ISA_DEF(
 	extern void ipu_dither(const macroblock_rgb32& rgb32, macroblock_rgb16& rgb16, int dte);
 
 	void IPUWorker();
+
+	// The values the IPU carries between resumptions of one command, and its FMV count, for a netplay digest.
+	void IPUDigestCarried(StateDigest& digest);
+	void IPUDigestFMV(StateDigest& digest);
 )
 
 // Quantization matrix

@@ -110,6 +110,7 @@ set(pcsx2Sources
 	R5900OpcodeTables.cpp
 	SaveState.cpp
 	ShiftJisToUnicode.cpp
+	StateDigest.cpp
 	Sif.cpp
 	Sif0.cpp
 	Sif1.cpp
@@ -192,6 +193,7 @@ set(pcsx2Headers
 	R5900.h
 	R5900OpcodeTables.h
 	SaveState.h
+	StateDigest.h
 	ShaderCacheVersion.h
 	Sifcmd.h
 	Sif.h

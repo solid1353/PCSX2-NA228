@@ -13,6 +13,7 @@
 #include "NA228Detection.h"
 #include "R3000A.h"
 #include "R5900.h"
+#include "StateDigest.h"
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
 #include "WaitingRoom.h"
@@ -187,6 +188,9 @@ namespace Netplay
 	// How many matching checks between log lines, about a minute's worth.
 	static constexpr u32 CHECKS_PER_LOG = 30;
 
+	// The rollback proof's digest hashes each 64 KB block of EE and IOP RAM at its detail frame.
+	static constexpr u32 DIGEST_BLOCK_SIZE = 0x10000;
+
 	enum class Phase
 	{
 		// The session thread opens or joins the room, connects and agrees the delay; nothing runs yet.
@@ -339,6 +343,9 @@ namespace Netplay
 	static bool s_making_state = false;
 	static u32 s_make_state_frame = 0;
 	static std::map<u32, u64> s_replay_checks;
+	// The rollback proof's digest of each frame, while a replay writes one.
+	static std::FILE* s_digest_file = nullptr;
+	static std::unique_ptr<StateDigest> s_state_digest;
 	// An agent's input from PINE, by the frame each entry starts at; an entry without input hands back to the pad.
 	static std::mutex s_agent_mutex;
 	static std::map<u32, std::optional<Input>> s_agent_inputs;
@@ -1767,6 +1774,16 @@ namespace Netplay
 		Console.WriteLnFmt("Netplay: recording the match to {}.", s_config.record_path);
 	}
 
+	static void CloseDigest()
+	{
+		if (s_digest_file)
+		{
+			std::fclose(s_digest_file);
+			s_digest_file = nullptr;
+		}
+		s_state_digest.reset();
+	}
+
 	static void StopRecording()
 	{
 		if (s_recording)
@@ -1819,6 +1836,17 @@ namespace Netplay
 			while (std::fscanf(checks, "%u %llx", &frame, &checksum) == 2)
 				s_replay_checks[frame] = checksum;
 			std::fclose(checks);
+		}
+		if (!s_config.digest_path.empty())
+		{
+			s_digest_file = FileSystem::OpenCFile(s_config.digest_path.c_str(), "wb");
+			if (!s_digest_file)
+			{
+				SetSessionError("digest_unwritable", "the digest could not be written");
+				return;
+			}
+			s_state_digest = std::make_unique<StateDigest>();
+			Console.WriteLnFmt("Netplay: writing a digest of every frame to {}.", s_config.digest_path);
 		}
 		s_replay = std::move(replay);
 		Console.WriteLnFmt("Netplay: replaying {}: {} frames, {} sync checks.", s_config.replay_path, s_replay_frames,
@@ -2193,6 +2221,7 @@ namespace Netplay
 		s_replay.reset();
 		s_replay_frames = 0;
 		s_replay_checks.clear();
+		CloseDigest();
 		// Only the host's names count: the guest takes them from the host's Start, and a replay from its recording.
 		s_player_names = (s_config.host && s_config.replay_path.empty() && s_config.make_state_path.empty()) ?
 							 NA228Detection::MakePlayerNames(s_config.player_names[0], s_config.player_names[1]) :
@@ -2367,6 +2396,7 @@ namespace Netplay
 
 		s_ended.store(true, std::memory_order_release);
 		StopRecording();
+		CloseDigest();
 		// A replay keeps its recording, so it can start again.
 		if (!s_replay_session.load(std::memory_order_acquire))
 			s_replay.reset();
@@ -2457,8 +2487,39 @@ namespace Netplay
 			SetBothPads(NEUTRAL_INPUT, NEUTRAL_INPUT);
 	}
 
+	// A line of the digest for the frame that starts here, and at its detail frame the hash of each 64 KB block of EE
+	// and IOP RAM.
+	static void WriteDigest(u32 frame)
+	{
+		DigestConsole(*s_state_digest);
+		std::fprintf(s_digest_file, "%u %s\n", frame, s_state_digest->TakeLine().c_str());
+		std::fflush(s_digest_file);
+
+		if (s_config.digest_detail_frame != frame)
+			return;
+		const std::string path = fmt::format("{}.{}.blocks", s_config.digest_path, frame);
+		std::FILE* blocks = FileSystem::OpenCFile(path.c_str(), "wb");
+		if (!blocks)
+		{
+			Console.ErrorFmt("Netplay: the digest's blocks could not be written to {}.", path);
+			return;
+		}
+		for (u32 address = 0; address < Ps2MemSize::ExposedRam; address += DIGEST_BLOCK_SIZE)
+			std::fprintf(blocks, "ee %08x %016llx\n", address, static_cast<unsigned long long>(XXH3_64bits(eeMem->Main + address, DIGEST_BLOCK_SIZE)));
+		for (u32 address = 0; address < Ps2MemSize::ExposedIopRam; address += DIGEST_BLOCK_SIZE)
+			std::fprintf(blocks, "iop %08x %016llx\n", address, static_cast<unsigned long long>(XXH3_64bits(iopMem->Main + address, DIGEST_BLOCK_SIZE)));
+		std::fclose(blocks);
+	}
+
 	void AtFrameBoundary()
 	{
+		// The VSync handler that asked for this boundary wrote the pads for frame s_frame - 1 and counted it.
+		if (!IsActive() || s_phase != Phase::Playing || s_frame == 0)
+			return;
+		const u32 frame = s_frame - 1;
+
+		if (s_digest_file)
+			WriteDigest(frame);
 	}
 
 	bool IsMakingState()

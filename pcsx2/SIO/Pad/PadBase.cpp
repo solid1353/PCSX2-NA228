@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "SIO/Pad/PadBase.h"
+#include "StateDigest.h"
 
 PadBase::PadBase(u8 unifiedSlot, size_t ejectTicks)
 {
@@ -20,6 +21,21 @@ void PadBase::FullReset()
 {
 	this->isInConfig = false;
 	this->currentMode = Pad::Mode::DIGITAL;
+}
+
+void PadBase::DigestSaved(StateDigest& digest) const
+{
+	digest.AddValue(unifiedSlot);
+	digest.AddValue(isInConfig);
+	digest.AddValue(currentMode);
+	digest.AddValue(currentCommand);
+	digest.AddValue(commandBytesReceived);
+}
+
+void PadBase::DigestInputs(StateDigest& digest) const
+{
+	digest.AddValue(rawInputs);
+	digest.AddValue(ejectTicks);
 }
 
 bool PadBase::Freeze(StateWrapper& sw)

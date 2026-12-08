@@ -30,6 +30,7 @@ add_pcsx2_test(core_test
 	pine_replay_analysis_tests.cpp
 	patch_tests.cpp
 	screenshot_tests.cpp
+	state_digest_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )

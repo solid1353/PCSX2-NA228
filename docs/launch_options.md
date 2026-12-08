@@ -110,6 +110,41 @@ It requires `-input-recording` playback and `-pine-port`, and it cannot be
 combined with capture options or speed options. Batch mode exits PCSX2 when
 the VM shuts down, for example after the PINE shutdown opcode.
 
+## Rollback proof
+
+These options serve the tests that prove rollback netcode keeps a replayed
+match identical. Each goes with `-netplay-replay`; a launch without it fails
+with an error.
+
+| Option | Effect |
+| --- | --- |
+| `-netplay-digest <file>` | At every frame boundary writes one line to the file: the frame that starts there, then `name=hash` for each part of the console's state, separated by spaces. |
+| `-netplay-digest-detail <frame>` | With `-netplay-digest`, at that frame also writes `<file>.<frame>.blocks`: one line per 64 KB block, `ee <address> <hash>` for EE RAM, then `iop <address> <hash>` for IOP RAM, the address in 8 hex digits. |
+
+A frame boundary is where a session's CPU loop leaves at each VSync, as the
+event test that held the VSync returns. The frame written there is the one
+whose inputs the VSync just wrote into the pads, counted from 0 as the
+replay's recording counts them; the emulation from power-on or the starting
+state to the first VSync has no line. Every hash is XXH3 64-bit, 16 hex
+digits. Writing the digest only reads the console's state. The file is
+flushed after each line and closed when the session ends, however it ends;
+a replay played again after its end writes nothing more.
+
+The parts, in the order a line gives them, are defined in
+`pcsx2/StateDigest.cpp` (`DigestConsole`): each memory (`ee_ram`, `iop_ram`,
+`scratchpad`, `ee_hw`, `iop_hw`, `iop_page`, `sif_regs`, `gs_regs`,
+`vu0_data`, `vu0_code`, `vu1_data`, `vu1_code`, `spu2_ram`, `spu2_regs`), then
+what savestates hold besides (`cpu`, `fpu`, `iop`, `tlb`, `cycles`,
+`ee_counters`, `iop_counters`, `spr_dma`, `vif`, `gif`, `ipu`, `sif`, `sio0`,
+`sio2`, `pads`, `cdvd`, `cdr`, `spu2`, `vu0`, `vu1`, `mvu0_lpstate`,
+`mvu1_lpstate`, `ba_dve`), then what savestates leave out
+(`iop_event_action`, `queued_dma`, `sif1_dma_stall`, `ipu_carried`, `fmv`,
+`spu2_irq_dma`, `spu2_voice_blocks`, `nvram`, `pad_inputs`). `cpu` and `iop`
+leave out `cpuRegs.code` and `psxRegs.code`, which the recompilers write as
+they compile. Host pointers never reach a hash: SPU2's DMA pointers count as
+offsets into IOP RAM, and each voice's decoded block as its place in the ADPCM
+cache.
+
 ## Tests
 
 `tests/ctest/core/launch_setting_tests.cpp` covers override parsing, repeated

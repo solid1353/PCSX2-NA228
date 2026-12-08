@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "microVU.h"
+#include "StateDigest.h"
 
 #include "common/AlignedMalloc.h"
 #include "common/Perf.h"
@@ -407,6 +408,11 @@ void recMicroVU1::ResumeXGkick()
 	if (!(VU0.VI[REG_VPU_STAT].UL & 0x100))
 		return;
 	((mVUrecCallXG)microVU1.startFunctXG)();
+}
+
+void mVUDigestLpState(StateDigest& digest, int vu)
+{
+	digest.AddValue((vu ? microVU1 : microVU0).prog.lpState);
 }
 
 bool SaveStateBase::vuJITFreeze()

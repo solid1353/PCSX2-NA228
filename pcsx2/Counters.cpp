@@ -13,6 +13,7 @@
 #include "GS/GS.h"
 #include "MTGS.h"
 #include "Netplay.h"
+#include "StateDigest.h"
 #include "PerformanceMetrics.h"
 #include "Patch.h"
 #include "ps2/HwInternal.h"
@@ -484,6 +485,23 @@ static __fi void DoFMVSwitch()
 		// we don't use the sw toggle here, because it'll change back to auto if set to sw
 		MTGS::SetSoftwareRendering(new_fmv_state, new_fmv_state ? GSInterlaceMode::AdaptiveTFF : EmuConfig.GS.InterlaceMode, false);
 	}
+}
+
+void rcntDigest(StateDigest& digest)
+{
+	digest.Add(counters, sizeof(counters));
+	digest.AddValue(hsyncCounter);
+	digest.AddValue(vsyncCounter);
+	digest.AddValue(nextStartCounter);
+	digest.AddValue(nextDeltaCounter);
+	digest.AddValue(vSyncInfo);
+	digest.AddValue(gsVideoMode);
+	digest.AddValue(gsIsInterlaced);
+}
+
+void rcntDigestFMV(StateDigest& digest)
+{
+	digest.AddValue(s_last_fmv_state);
 }
 
 static __fi void VSyncStart(u64 sCycle)

@@ -5,6 +5,7 @@
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "SIO/Sio0.h"
+#include "StateDigest.h"
 
 #include "Common.h"
 #include "Input/InputManager.h"
@@ -849,6 +850,30 @@ bool PadDualshock2::IsAnalogLightEnabled() const
 bool PadDualshock2::IsAnalogLocked() const
 {
 	return this->analogLocked;
+}
+
+void PadDualshock2::DigestSaved(StateDigest& digest) const
+{
+	PadBase::DigestSaved(digest);
+	digest.AddValue(analogLight);
+	digest.AddValue(analogLocked);
+	digest.AddValue(analogPressed);
+	digest.AddValue(commandStage);
+	digest.AddValue(responseBytes);
+	digest.AddValue(vibrationMotors);
+	digest.AddValue(smallMotorLastConfig);
+	digest.AddValue(largeMotorLastConfig);
+}
+
+void PadDualshock2::DigestInputs(StateDigest& digest) const
+{
+	PadBase::DigestInputs(digest);
+	digest.AddValue(buttons);
+	// The sticks; their invert flags are the player's settings, which only shape a controller's input.
+	digest.AddValue(analogs.lx);
+	digest.AddValue(analogs.ly);
+	digest.AddValue(analogs.rx);
+	digest.AddValue(analogs.ry);
 }
 
 bool PadDualshock2::Freeze(StateWrapper& sw)

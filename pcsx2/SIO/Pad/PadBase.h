@@ -9,6 +9,8 @@
 
 #include <array>
 
+class StateDigest;
+
 class PadBase
 {
 public:
@@ -60,6 +62,10 @@ public: // Public members
 	virtual bool IsAnalogLocked() const = 0;
 
 	virtual bool Freeze(StateWrapper& sw);
+
+	/// For a netplay digest: what Freeze saves, and the held input and eject ticks it leaves out.
+	virtual void DigestSaved(StateDigest& digest) const;
+	virtual void DigestInputs(StateDigest& digest) const;
 
 	virtual u8 SendCommandByte(u8 commandByte) = 0;
 };

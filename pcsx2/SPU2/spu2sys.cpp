@@ -11,6 +11,7 @@
 #include "IopDma.h"
 #include "IopHw.h"
 #include "R3000A.h"
+#include "StateDigest.h"
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
 #include "SPU2/Dma.h"
@@ -33,6 +34,11 @@ u32 Cycles;
 int PlayMode;
 
 static bool has_to_call_irq_dma[2] = {false, false};
+
+void spu2DigestIrqDMA(StateDigest& digest)
+{
+	digest.Add(has_to_call_irq_dma, sizeof(has_to_call_irq_dma));
+}
 StereoOut32 (*ReverbUpsample)(V_Core& core);
 s32 (*ReverbDownsample)(V_Core& core, bool right);
 

@@ -157,6 +157,8 @@ public:
 	bool IsAnalogLocked() const override;
 
 	bool Freeze(StateWrapper& sw) override;
+	void DigestSaved(StateDigest& digest) const override;
+	void DigestInputs(StateDigest& digest) const override;
 
 	u8 SendCommandByte(u8 commandByte) override;
 

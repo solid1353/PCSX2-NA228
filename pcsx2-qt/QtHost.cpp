@@ -139,6 +139,10 @@ static std::string s_netplay_record;
 static std::string s_netplay_state;
 // The command line plays back a recorded match.
 static bool s_netplay_replay = false;
+// For the rollback proof, with a replay: where the digest of each frame goes, and the frame whose RAM blocks it also
+// hashes.
+static std::string s_netplay_digest;
+static std::optional<u32> s_netplay_digest_detail;
 // A plain game starts from this state in place of booting, as NA228's fast start does.
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
@@ -2662,6 +2666,10 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    <file>.sync.\n");
 	std::fprintf(stderr, "  -netplay-replay <file>: Plays back a recorded match on the game given, as it went, and ends it\n"
 						 "    where a sync check differs.\n");
+	std::fprintf(stderr, "  -netplay-digest <file>: With -netplay-replay, writes a line at every frame boundary: the frame, then a\n"
+						 "    hash of each part of the console's state.\n");
+	std::fprintf(stderr, "  -netplay-digest-detail <frame>: With -netplay-digest, also writes <file>.<frame>.blocks at that frame,\n"
+						 "    a hash of each 64 KB block of EE and IOP RAM.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
@@ -3254,6 +3262,22 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_netplay_replay = true;
 				continue;
 			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-digest")))
+			{
+				s_netplay_digest = (++it)->toStdString();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-digest-detail")))
+			{
+				bool ok = false;
+				s_netplay_digest_detail = (++it)->toUInt(&ok);
+				if (!ok)
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("Invalid digest frame: '%1'").arg(*it));
+					return false;
+				}
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-players")) && std::next(it, 2) != args.end())
 			{
 				s_netplay_players[0] = (++it)->toStdString();
@@ -3485,6 +3509,8 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->held_pad = s_netplay_held;
 		s_netplay->record_path = s_netplay_record;
 		s_netplay->player_names = s_netplay_players;
+		s_netplay->digest_path = s_netplay_digest;
+		s_netplay->digest_detail_frame = s_netplay_digest_detail;
 		if (!s_netplay_state.empty())
 		{
 			if (!s_netplay->replay_path.empty() || !s_netplay->make_state_path.empty())
@@ -3495,6 +3521,17 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			}
 			s_netplay->state_path = s_netplay_state;
 		}
+	}
+
+	if (!s_netplay_digest.empty() && !s_netplay_replay)
+	{
+		ReportStartupError(QStringLiteral("Error"), QStringLiteral("-netplay-digest goes with -netplay-replay."));
+		return false;
+	}
+	if (s_netplay_digest_detail && s_netplay_digest.empty())
+	{
+		ReportStartupError(QStringLiteral("Error"), QStringLiteral("-netplay-digest-detail goes with -netplay-digest."));
+		return false;
 	}
 
 	if (s_na228_owner != 0 && !s_controller_settings)
