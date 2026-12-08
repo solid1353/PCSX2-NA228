@@ -1871,8 +1871,9 @@ namespace Netplay
 		}
 		if (s_config.test_caches_seed)
 		{
-			Console.WriteLnFmt("Netplay test: the recompiler caches {} are cleared at the frames seed {} picks, one in {}.",
-				s_config.test_caches_parts, *s_config.test_caches_seed, s_config.test_caches_odds);
+			// Small letters are cleared at frame boundaries, capitals by their recompilers inside frames.
+			Console.WriteLnFmt("Netplay test: seed {} picks when the recompiler caches {} are emptied, one time in {}.",
+				*s_config.test_caches_seed, s_config.test_caches_parts, s_config.test_caches_odds);
 		}
 		g_test_cache_full = s_config.test_caches_seed && s_config.test_caches_parts.find_first_of("EIV") != std::string::npos;
 		s_test_cache_full_asked = {};
