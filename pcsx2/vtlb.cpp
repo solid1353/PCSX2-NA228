@@ -1156,6 +1156,25 @@ bool vtlb_IsFaultingPC(u32 guest_pc)
 	return (s_fastmem_faulting_pcs.find(guest_pc) != s_fastmem_faulting_pcs.end());
 }
 
+// Sets a virtual page's entry and says whether that changed it.
+static bool vtlb_SetVirtualPage(u32 vaddr, const VTLBVirtual& entry)
+{
+	VTLBVirtual& slot = vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS];
+	const bool changed = (slot.raw() != entry.raw());
+	slot = entry;
+	return changed;
+}
+
+// The EE recompiler looks a constant address up as it compiles and bakes in what it finds, a host pointer or a
+// handler, in blocks that lie anywhere. So when a virtual page's mapping changes, all recompiled code goes, at that
+// moment: the console changes its mappings at moments of its own, and code compiled before one would otherwise go on
+// reading the old place until something else dropped it.
+static void vtlb_VirtualMappingChanged()
+{
+	if (Cpu)
+		Cpu->ClearAll();
+}
+
 //virtual mappings
 //TODO: Add invalid paddr checks
 void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
@@ -1181,6 +1200,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 		}
 	}
 
+	bool changed = false;
 	while (size > 0)
 	{
 		VTLBVirtual vmv;
@@ -1189,7 +1209,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 		else
 			vmv = VTLBVirtual(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS], paddr, vaddr);
 
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
+		changed |= vtlb_SetVirtualPage(vaddr, vmv);
 		if (vtlbdata.ppmap)
 		{
 			if (!(vaddr & 0x80000000)) // those address are already physical don't change them
@@ -1200,6 +1220,9 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 		paddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+
+	if (changed)
+		vtlb_VirtualMappingChanged();
 }
 
 void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
@@ -1223,14 +1246,18 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 		}
 	}
 
+	bool changed = false;
 	uptr bu8 = (uptr)buffer;
 	while (size > 0)
 	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual::fromPointer(bu8, vaddr);
+		changed |= vtlb_SetVirtualPage(vaddr, VTLBVirtual::fromPointer(bu8, vaddr));
 		vaddr += VTLB_PAGE_SIZE;
 		bu8 += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+
+	if (changed)
+		vtlb_VirtualMappingChanged();
 }
 
 void vtlb_VMapUnmap(u32 vaddr, u32 size)
@@ -1240,12 +1267,16 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 
 	vtlb_RemoveFastmemMappings(vaddr, size);
 
+	bool changed = false;
 	while (size > 0)
 	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
+		changed |= vtlb_SetVirtualPage(vaddr, VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr));
 		vaddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
+
+	if (changed)
+		vtlb_VirtualMappingChanged();
 }
 
 // vtlb_Init -- Clears vtlb handlers and memory mappings.

@@ -352,6 +352,12 @@ struct R5900cpu
 	// may reference the remapped blocks via memory loads/stores, for example).
 	void (*Clear)(u32 Addr, u32 Size);
 
+	// Forgets all recompiled code, for when the console changes something that code anywhere may have been compiled
+	// against: a virtual page's mapping, which constant-address accesses bake in, or COP0 Config's DIE bit, which the
+	// cycle count of every instruction follows. Unlike Reset it may be called while code runs and asks nothing of the
+	// CPU loop: the running block goes on to its end.
+	void (*ClearAll)();
+
 	// Asks the CPU loop to leave, through SafeExitExecution. During a netplay session the loop leaves only at frame
 	// boundaries, so any other request is a bug there: it logs a line naming the caller.
 	void ExitExecution(const std::source_location& caller = std::source_location::current());

@@ -72,7 +72,6 @@ eeProfiler EE::Profiler;
 
 #define X86
 
-static DynamicHeapArray<u8, 4096> recRAMCopy;
 static DynamicHeapArray<BASEBLOCK, 4096> recLutReserve_RAM;
 static DynamicHeapArray<BASEBLOCK, 4096> recLutUnmapped;
 static size_t recLutEntries;
@@ -84,6 +83,9 @@ static BASEBLOCK* recROM1 = nullptr; // also here
 static BASEBLOCK* recROM2 = nullptr; // also here
 
 static BaseBlocks recBlocks;
+// The longest stretch of code a block was compiled from since the last reset, in bytes. Blocks are kept by where they
+// start, so to find those that reach an address, recClear looks this far below it.
+static u32 s_max_block_bytes = 0;
 static u8* recPtr = nullptr;
 static u8* recPtrEnd = nullptr;
 EEINST* s_pInstCache = nullptr;
@@ -568,9 +570,6 @@ static void recReserveRAM()
 	// One entry per possible call target
 	recLutEntries = (Ps2MemSize::ExposedRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2) / 4;
 
-	if (recRAMCopy.size() != Ps2MemSize::ExposedRam)
-		recRAMCopy.resize(Ps2MemSize::ExposedRam);
-
 	if (recLutReserve_RAM.size() != recLutEntries)
 		recLutReserve_RAM.resize(recLutEntries);
 
@@ -668,9 +667,8 @@ static void recResetRaw()
 	for (int i = 0; i < _64kb / 4; i++)
 		recLutUnmapped.data()[i].SetFnptr((uptr)UnmappedRecLUTPage);
 
-	recRAMCopy.fill(0);
-
 	maxrecmem = 0;
+	s_max_block_bytes = 0;
 
 	if (s_pInstCache)
 		memset(s_pInstCache, 0, sizeof(EEINST) * s_nInstCacheSize);
@@ -687,7 +685,6 @@ static void recResetRaw()
 
 void recShutdown()
 {
-	recRAMCopy.deallocate();
 	recLutReserve_RAM.deallocate();
 
 	recBlocks.Reset();
@@ -813,76 +810,37 @@ void R5900::Dynarec::OpcodeImpl::recBREAK()
 	g_branch = 2; // Indirect branch with event check.
 }
 
-// Size is in dwords (4 bytes)
+// Takes a block that recClear or recClearAll removes out of the lookup table, so that it is compiled when next run.
+static void recForgetBlock(u32 startpc)
+{
+	PC_GETBLOCK(startpc)->SetFnptr((uptr)JITCompile);
+}
+
+// The block being compiled stays: its compile goes on.
+static bool recIsBlockBeingCompiled(u32 startpc)
+{
+	return PC_GETBLOCK(startpc) == s_pCurBlock;
+}
+
+// Forgets every block compiled from code in the range, so that it is compiled again from what is there when it next
+// runs. Size is in dwords (4 bytes). Blocks overlap, which BaseBlocks::RemoveOverlapping sees to.
 void recClear(u32 addr, u32 size)
 {
 	if ((addr) >= maxrecmem || !(recLUT[(addr) >> 16] + (addr & ~0xFFFFUL)))
 		return;
 	addr = HWADDR(addr);
 
-	int blockidx = recBlocks.LastIndex(addr + size * 4 - 4);
+	recBlocks.RemoveOverlapping(addr, static_cast<u64>(addr) + static_cast<u64>(size) * 4, s_max_block_bytes,
+		recIsBlockBeingCompiled, recForgetBlock);
+}
 
-	if (blockidx == -1)
-		return;
-
-	u32 lowerextent = static_cast<u32>(-1), upperextent = 0, ceiling = static_cast<u32>(-1);
-
-	BASEBLOCKEX* pexblock = recBlocks[blockidx + 1];
-	if (pexblock)
-		ceiling = pexblock->startpc;
-
-	int toRemoveLast = blockidx;
-
-	while ((pexblock = recBlocks[blockidx]))
-	{
-		u32 blockstart = pexblock->startpc;
-		u32 blockend = pexblock->startpc + pexblock->size * 4;
-		BASEBLOCK* pblock = PC_GETBLOCK(blockstart);
-
-		if (pblock == s_pCurBlock)
-		{
-			if (toRemoveLast != blockidx)
-			{
-				recBlocks.Remove((blockidx + 1), toRemoveLast);
-			}
-			toRemoveLast = --blockidx;
-			continue;
-		}
-
-		if (blockend <= addr)
-		{
-			lowerextent = std::max(lowerextent, blockend);
-			break;
-		}
-
-		lowerextent = std::min(lowerextent, blockstart);
-		upperextent = std::max(upperextent, blockend);
-		pblock->SetFnptr((uptr)JITCompile);
-
-		blockidx--;
-	}
-
-	if (toRemoveLast != blockidx)
-	{
-		recBlocks.Remove((blockidx + 1), toRemoveLast);
-	}
-
-	upperextent = std::min(upperextent, ceiling);
-
-	for (int i = 0; (pexblock = recBlocks[i]); i++)
-	{
-		if (s_pCurBlock == PC_GETBLOCK(pexblock->startpc))
-			continue;
-		u32 blockend = pexblock->startpc + pexblock->size * 4;
-		if ((pexblock->startpc >= addr && pexblock->startpc < addr + size * 4) || (pexblock->startpc < addr && blockend > addr)) [[unlikely]]
-		{
-			Console.Error("[EE] Impossible block clearing failure");
-			pxFail("[EE] Impossible block clearing failure");
-		}
-	}
-
-	if (upperextent > lowerextent)
-		ClearRecLUT(PC_GETBLOCK(lowerextent), upperextent - lowerextent);
+// Forgets every block, as recClear does a range's. The code stays where it is, since a block is running: it goes on
+// to its end, and what it jumps to is compiled again. For when something changes that any block may have been
+// compiled against, which the console does at a moment of its own, so every run of the same console does it there.
+// Nothing is known to do that while a block is being compiled; that block would stay.
+static void recClearAll()
+{
+	recBlocks.RemoveOverlapping(0, u64(1) << 32, 0xffffffffu, recIsBlockBeingCompiled, recForgetBlock);
 }
 
 
@@ -2058,6 +2016,83 @@ void dyna_page_reset(u32 start, u32 sz)
 	mmap_MarkCountedRamPage(start);
 }
 
+// Whether an instruction brings the one after it along, as its delay slot.
+static bool recHasDelaySlot(u32 code)
+{
+	switch (code >> 26)
+	{
+		case 0: // special: JR, JALR
+			return (code & 0x3f) == 8 || (code & 0x3f) == 9;
+
+		case 1: // regimm: the branches
+		{
+			const u32 rt = (code >> 16) & 0x1f;
+			return rt < 4 || (rt >= 16 && rt < 20);
+		}
+
+		case 2: // J
+		case 3: // JAL
+		case 4: // the branches and their likely forms
+		case 5:
+		case 6:
+		case 7:
+		case 20:
+		case 21:
+		case 22:
+		case 23:
+			return true;
+
+		case 16: // BC0x, BC1x, BC2x
+		case 17:
+		case 18:
+			return ((code >> 21) & 0x1f) == 8;
+
+		default:
+			return false;
+	}
+}
+
+// Where the code of a block that the scan ends at endpc stops, which can be past it: recDI compiles the instruction
+// after it into its own block, unless it is itself a delay slot, and that instruction brings its delay slot along.
+static u32 recBlockCodeEnd(u32 endpc, bool ends_in_delay_slot)
+{
+	if (ends_in_delay_slot)
+		return endpc;
+
+	// The code as the scan and the compile read it.
+	const auto code_at = [](u32 at) {
+		const u32* code = (const u32*)PSM(at);
+		return code ? *code : 0;
+	};
+
+	// DI: COP0, CO, function 0x39.
+	for (u32 last = code_at(endpc - 4); (last >> 26) == 16 && ((last >> 21) & 0x1f) == 16 && (last & 0x3f) == 0x39;)
+	{
+		last = code_at(endpc);
+		endpc += 4;
+		if (recHasDelaySlot(last))
+		{
+			endpc += 4;
+			break;
+		}
+	}
+
+	return endpc;
+}
+
+// The protection a page of code is under: the game's writes to it reach the blocks compiled from it either through
+// the host's page protection or, where the page is written too often for that, through each block comparing its
+// code as it starts.
+static vtlb_ProtectionMode recCodePageMode(u32 pagepc)
+{
+	// The kernel context register is stored @ 0x800010C0-0x80001300
+	// The EENULL thread context register is stored @ 0x81000-....
+	const bool contains_thread_stack = ((pagepc >> 12) == 0x81) || ((pagepc >> 12) == 0x80001);
+
+	return contains_thread_stack ? ProtMode_Manual : mmap_GetRamPageInfo(HWADDR(pagepc));
+}
+
+// size is the block's code in instructions, as recBlockCodeEnd gives its end.
 static void memory_protect_recompiled_code(u32 startpc, u32 size)
 {
 	u32 inpage_ptr = HWADDR(startpc);
@@ -2067,76 +2102,87 @@ static void memory_protect_recompiled_code(u32 startpc, u32 size)
 	// The EENULL thread context register is stored @ 0x81000-....
 	const bool contains_thread_stack = ((startpc >> 12) == 0x81) || ((startpc >> 12) == 0x80001);
 
-	// note: blocks are guaranteed to reside within the confines of a single page.
-	const vtlb_ProtectionMode PageType = contains_thread_stack ? ProtMode_Manual : mmap_GetRamPageInfo(inpage_ptr);
+	// A block starts and ends in one page, except that the delay slot of a branch in a page's last word, and what
+	// recDI brings along, lie in the next. A write to either page must reach the block, or it would run on code that
+	// is no longer there until something else dropped it. So every page it lies in that is not under manual
+	// protection is protected, and when any is under manual protection the block compares all of its code as it
+	// starts.
+	const vtlb_ProtectionMode first_mode = recCodePageMode(startpc);
+	bool manual = (first_mode == ProtMode_Manual);
 
-	switch (PageType)
+	if (first_mode == ProtMode_None || first_mode == ProtMode_Write)
 	{
-		case ProtMode_NotRequired:
-			break;
+		mmap_MarkCountedRamPage(inpage_ptr);
+		manual_page[inpage_ptr >> 12] = 0;
+	}
 
-		case ProtMode_None:
-		case ProtMode_Write:
-			mmap_MarkCountedRamPage(inpage_ptr);
-			manual_page[inpage_ptr >> 12] = 0;
-			break;
+	const u32 last_page = (startpc + std::max(inpage_sz, 4u) - 4) >> 12;
+	for (u32 page = (startpc >> 12) + 1; page <= last_page; page++)
+	{
+		const vtlb_ProtectionMode mode = recCodePageMode(page << 12);
+		if (mode == ProtMode_Manual)
+			manual = true;
+		else if (mode != ProtMode_NotRequired)
+			mmap_MarkCountedRamPage(HWADDR(page << 12));
+	}
 
-		case ProtMode_Manual:
-			xMOV(arg1regd, inpage_ptr);
-			xMOV(arg2regd, inpage_sz / 4);
-			//xMOV( eax, startpc );		// uncomment this to access startpc (as eax) in dyna_block_discard
+	if (manual)
+	{
+		xMOV(arg1regd, inpage_ptr);
+		xMOV(arg2regd, inpage_sz / 4);
+		//xMOV( eax, startpc );		// uncomment this to access startpc (as eax) in dyna_block_discard
 
-			u32 lpc = inpage_ptr;
-			u32 stg = inpage_sz;
+		u32 lpc = inpage_ptr;
+		u32 stg = inpage_sz;
 
-			while (stg > 0)
-			{
-				xCMP(ptr32[PSM(lpc)], *(u32*)PSM(lpc));
-				xJNE(DispatchBlockDiscard);
+		while (stg > 0)
+		{
+			xCMP(ptr32[PSM(lpc)], *(u32*)PSM(lpc));
+			xJNE(DispatchBlockDiscard);
 
-				stg -= 4;
-				lpc += 4;
-			}
+			stg -= 4;
+			lpc += 4;
+		}
 
-			// Tweakpoint!  3 is a 'magic' number representing the number of times a counted block
-			// is re-protected before the recompiler gives up and sets it up as an uncounted (permanent)
-			// manual block.  Higher thresholds result in more recompilations for blocks that share code
-			// and data on the same page.  Side effects of a lower threshold: over extended gameplay
-			// with several map changes, a game's overall performance could degrade.
+		// Tweakpoint!  3 is a 'magic' number representing the number of times a counted block
+		// is re-protected before the recompiler gives up and sets it up as an uncounted (permanent)
+		// manual block.  Higher thresholds result in more recompilations for blocks that share code
+		// and data on the same page.  Side effects of a lower threshold: over extended gameplay
+		// with several map changes, a game's overall performance could degrade.
 
-			// (ideally, perhaps, manual_counter should be reset to 0 every few minutes?)
+		// (ideally, perhaps, manual_counter should be reset to 0 every few minutes?)
 
-			if (!contains_thread_stack && manual_counter[inpage_ptr >> 12] <= 3)
-			{
-				// Counted blocks add a weighted (by block size) value into manual_page each time they're
-				// run.  If the block gets run a lot, it resets and re-protects itself in the hope
-				// that whatever forced it to be manually-checked before was a 1-time deal.
+		// Only a block whose first page is under manual protection counts: the reset re-protects that page.
+		if (!contains_thread_stack && first_mode == ProtMode_Manual && manual_counter[inpage_ptr >> 12] <= 3)
+		{
+			// Counted blocks add a weighted (by block size) value into manual_page each time they're
+			// run.  If the block gets run a lot, it resets and re-protects itself in the hope
+			// that whatever forced it to be manually-checked before was a 1-time deal.
 
-				// Counted blocks have a secondary threshold check in manual_counter, which forces a block
-				// to 'uncounted' mode if it's recompiled several times.  This protects against excessive
-				// recompilation of blocks that reside on the same codepage as data.
+			// Counted blocks have a secondary threshold check in manual_counter, which forces a block
+			// to 'uncounted' mode if it's recompiled several times.  This protects against excessive
+			// recompilation of blocks that reside on the same codepage as data.
 
-				// fixme? Currently this algo is kinda dumb and results in the forced recompilation of a
-				// lot of blocks before it decides to mark a 'busy' page as uncounted.  There might be
-				// be a more clever approach that could streamline this process, by doing a first-pass
-				// test using the vtlb memory protection (without recompilation!) to reprotect a counted
-				// block.  But unless a new algo is relatively simple in implementation, it's probably
-				// not worth the effort (tests show that we have lots of recompiler memory to spare, and
-				// that the current amount of recompilation is fairly cheap).
+			// fixme? Currently this algo is kinda dumb and results in the forced recompilation of a
+			// lot of blocks before it decides to mark a 'busy' page as uncounted.  There might be
+			// be a more clever approach that could streamline this process, by doing a first-pass
+			// test using the vtlb memory protection (without recompilation!) to reprotect a counted
+			// block.  But unless a new algo is relatively simple in implementation, it's probably
+			// not worth the effort (tests show that we have lots of recompiler memory to spare, and
+			// that the current amount of recompilation is fairly cheap).
 
-				xADD(ptr16[&manual_page[inpage_ptr >> 12]], size);
-				xJC(DispatchPageReset);
+			xADD(ptr16[&manual_page[inpage_ptr >> 12]], size);
+			xJC(DispatchPageReset);
 
-				// note: clearcnt is measured per-page, not per-block!
-				eeRecPerfLog.Write("Manual block @ %08X : size =%3d  page/offs = 0x%05X/0x%03X  inpgsz = %d  clearcnt = %d",
-					startpc, size, inpage_ptr >> 12, inpage_ptr & 0xfff, inpage_sz, manual_counter[inpage_ptr >> 12]);
-			}
-			else
-			{
-				eeRecPerfLog.Write("Uncounted Manual block @ 0x%08X : size =%3d page/offs = 0x%05X/0x%03X  inpgsz = %d",
-					startpc, size, inpage_ptr >> 12, inpage_ptr & 0xfff, inpage_sz);
-			}
-			break;
+			// note: clearcnt is measured per-page, not per-block!
+			eeRecPerfLog.Write("Manual block @ %08X : size =%3d  page/offs = 0x%05X/0x%03X  inpgsz = %d  clearcnt = %d",
+				startpc, size, inpage_ptr >> 12, inpage_ptr & 0xfff, inpage_sz, manual_counter[inpage_ptr >> 12]);
+		}
+		else
+		{
+			eeRecPerfLog.Write("Uncounted Manual block @ 0x%08X : size =%3d page/offs = 0x%05X/0x%03X  inpgsz = %d",
+				startpc, size, inpage_ptr >> 12, inpage_ptr & 0xfff, inpage_sz);
+		}
 	}
 }
 
@@ -2346,8 +2392,6 @@ static void recRecompile(const u32 startpc)
 
 	while (1)
 	{
-		BASEBLOCK* pblock = PC_GETBLOCK(i);
-
 		// stop before breakpoints
 		if (isBreakpointNeeded(i) != 0 || isMemcheckNeeded(i) != 0)
 		{
@@ -2355,7 +2399,11 @@ static void recRecompile(const u32 startpc)
 			break;
 		}
 
-		if (i != startpc) // Block size truncation checks.
+		// Block size truncation checks. Where a block ends depends on nothing but its own code: its length decides
+		// how many cycles it counts, rounded once a block, where event tests fall and what cycle a hardware access
+		// inside it sees, so it must be the same whatever was compiled before it. A block that runs into the start
+		// of another compiled one goes on through that code, and the two overlap.
+		if (i != startpc)
 		{
 			if ((i & 0xffc) == 0x0) // breaks blocks at 4k page boundaries
 			{
@@ -2363,13 +2411,6 @@ static void recRecompile(const u32 startpc)
 				s_nEndBlock = i;
 
 				eeRecPerfLog.Write("Pagesplit @ %08X : size=%d insts", startpc, (i - startpc) / 4);
-				break;
-			}
-
-			if (pblock->GetFnptr() != (uptr)JITCompile)
-			{
-				willbranch3 = 1;
-				s_nEndBlock = i;
 				break;
 			}
 		}
@@ -2485,6 +2526,9 @@ static void recRecompile(const u32 startpc)
 	}
 
 StartRecomp:
+
+	// A block that ends on a branch ends on its delay slot, i still being at the branch.
+	const u32 codeEnd = recBlockCodeEnd(s_nEndBlock, s_nEndBlock == i + 8);
 
 	// The idea here is that as long as a loop doesn't write to a register it's already read
 	// (excepting registers initialised with constants or memory loads) or use any instructions
@@ -2630,7 +2674,7 @@ StartRecomp:
 #endif
 
 	// Detect and handle self-modified code
-	memory_protect_recompiled_code(startpc, (s_nEndBlock - startpc) >> 2);
+	memory_protect_recompiled_code(startpc, (codeEnd - startpc) >> 2);
 
 	// Skip Recompilation if sceMpegIsEnd Pattern detected
 	const bool doRecompilation = !skipMPEG_By_Pattern(startpc) && !recSkipTimeoutLoop(timeout_reg, is_timeout_loop);
@@ -2690,33 +2734,12 @@ StartRecomp:
 	pxAssert((pc - startpc) >> 2 <= 0xffff);
 	s_pCurBlockEx->size = (pc - startpc) >> 2;
 
-	if (HWADDR(pc) <= Ps2MemSize::ExposedRam)
-	{
-		BASEBLOCKEX* oldBlock;
-		int i;
+	s_max_block_bytes = std::max(s_max_block_bytes, pc - startpc);
 
-		i = recBlocks.LastIndex(HWADDR(pc) - 4);
-		while ((oldBlock = recBlocks[i--]))
-		{
-			if (oldBlock == s_pCurBlockEx)
-				continue;
-			if (oldBlock->startpc >= HWADDR(pc))
-				continue;
-			if ((oldBlock->startpc + oldBlock->size * 4) <= HWADDR(startpc))
-				break;
-
-			if (memcmp(&recRAMCopy[oldBlock->startpc / 4], PSM(oldBlock->startpc),
-					oldBlock->size * 4))
-			{
-				recClear(startpc, (pc - startpc) / 4);
-				s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
-				pxAssert(s_pCurBlockEx->startpc == HWADDR(startpc));
-				break;
-			}
-		}
-
-		memcpy(&recRAMCopy[HWADDR(startpc) / 4], PSM(startpc), pc - startpc);
-	}
+	// The game's writes reach a block through the protection of the pages its code lies in, set up before the code
+	// was compiled, from where it was worked out to end. needs proper testing
+	if (pc > codeEnd) [[unlikely]]
+		Console.Error("[EE] The block at 0x%08X was compiled to 0x%08X, past 0x%08X, where its code was taken to end.", startpc, pc, codeEnd);
 
 	s_pCurBlock->SetFnptr((uptr)recPtr);
 
@@ -2792,4 +2815,5 @@ R5900cpu recCpu = {
 
 	recSafeExitExecution,
 	recCancelInstruction,
-	recClear};
+	recClear,
+	recClearAll};

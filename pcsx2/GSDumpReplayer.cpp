@@ -36,6 +36,7 @@ static void GSDumpReplayerCpuExecute();
 static void GSDumpReplayerExitExecution();
 static void GSDumpReplayerCancelInstruction();
 static void GSDumpReplayerCpuClear(u32 addr, u32 size);
+static void GSDumpReplayerCpuClearAll();
 
 static std::unique_ptr<GSDumpFile> s_dump_file;
 static u32 s_current_packet = 0;
@@ -55,7 +56,8 @@ R5900cpu GSDumpReplayerCpu = {
 	GSDumpReplayerCpuExecute,
 	GSDumpReplayerExitExecution,
 	GSDumpReplayerCancelInstruction,
-	GSDumpReplayerCpuClear};
+	GSDumpReplayerCpuClear,
+	GSDumpReplayerCpuClearAll};
 
 static InterpVU0 gsDumpVU0;
 static InterpVU1 gsDumpVU1;
@@ -366,6 +368,10 @@ void GSDumpReplayerCancelInstruction()
 }
 
 void GSDumpReplayerCpuClear(u32 addr, u32 size)
+{
+}
+
+void GSDumpReplayerCpuClearAll()
 {
 }
 

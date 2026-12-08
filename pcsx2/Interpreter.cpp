@@ -672,6 +672,10 @@ static void intClear(u32 Addr, u32 Size)
 {
 }
 
+static void intClearAll()
+{
+}
+
 static void intShutdown() {
 }
 
@@ -687,5 +691,6 @@ R5900cpu intCpu =
 	intSafeExitExecution,
 	intCancelInstruction,
 
-	intClear
+	intClear,
+	intClearAll
 };

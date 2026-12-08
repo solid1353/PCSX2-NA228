@@ -29,9 +29,16 @@ void WriteCP0Status(u32 value)
 
 void WriteCP0Config(u32 value)
 {
+	const u32 old = cpuRegs.CP0.n.Config;
+
 	// Protect the read-only ICacheSize (IC) and DataCacheSize (DC) bits
 	cpuRegs.CP0.n.Config = value & ~0xFC0;
 	cpuRegs.CP0.n.Config |= 0x440;
+
+	// The EE recompiler takes each instruction's cycles from the DIE bit as it compiles a block, so code compiled
+	// under the other value goes here, where the console changes it.
+	if ((old ^ cpuRegs.CP0.n.Config) & (1 << 18))
+		Cpu->ClearAll();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
