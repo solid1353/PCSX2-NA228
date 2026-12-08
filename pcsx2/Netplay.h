@@ -30,7 +30,7 @@ namespace Netplay
 	inline constexpr u32 MAX_INPUT_DELAY = 30;
 
 	// The matchmaking server, matchmaking.js in NA228's scripts/online, deployed by `na online deploy`.
-	inline constexpr const char* MATCHMAKING_URL = "https://matchmaking.na228.workers.dev";
+	inline constexpr const char* MATCHMAKING_URL = "https://matchmaking.na228.com";
 
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
 	bool IsRoomCode(std::string_view code);
