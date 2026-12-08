@@ -136,7 +136,7 @@ void doIbit(mV)
 		mVU.regAlloc->clearRegVF(33);
 		if (EmuConfig.Gamefixes.IbitHack)
 		{
-			xMOV(gprT1, ptr32[&curI]);
+			xMOV(gprT1, ptr32[curIaddr]);
 			xMOV(ptr32[&mVU.getVI(REG_I)], gprT1);
 		}
 		else
@@ -539,10 +539,8 @@ __fi void mVUinitFirstPass(microVU& mVU, uptr pState, u8* thisPtr)
 	{
 		memcpy((u8*)&mVUregs, (u8*)pState, sizeof(microRegInfo));
 	}
-	if (((uptr)&mVU.prog.lpState != pState))
-	{
-		memcpy((u8*)&mVU.prog.lpState, (u8*)pState, sizeof(microRegInfo));
-	}
+	// prog.lpState is the console's: only code that runs writes it, as a program leaves off, so that running a block
+	// leaves it the same whether the block had to be compiled first or not.
 	mVUblock.x86ptrStart = thisPtr;
 	mVUpBlock = mVUblocks[mVUstartPC / 2]->add(mVU, &mVUblock); // Add this block to block manager
 	mVUregs.needExactMatch = (mVUpBlock->pState.blockType) ? 7 : 0; // ToDo: Fix 1-Op block flag linking (MGS2:Demo/Sly Cooper)
@@ -653,7 +651,9 @@ static void mvuPreloadRegisters(microVU& mVU, u32 endCount)
 
 	for (u32 x = 0; x < endCount && canPreload(); x++)
 	{
-		incPC(1);
+		// Only the analysis is looked at, and past a block that ends without a branch it is other compiles': what is
+		// preloaded changes no result. The code isn't read, which would make the program follow it: mVUreadCode().
+		incPC2(1);
 
 		const microOp* info = &mVUinfo;
 		if (info->doXGKICK)

@@ -199,7 +199,8 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 #define isBadOrEvil  (mVUlow.badBranch || mVUlow.evilBranch)
 #define isConditional (mVUlow.branch > 2 && mVUlow.branch < 9)
 #define xPC          ((iPC / 2) * 8)
-#define curI         ((u32*)mVU.regs().Micro)[iPC] //mVUcurProg.data[iPC]
+#define curI         mVUreadCode(mVU, iPC)
+#define curIaddr     (&((u32*)mVU.regs().Micro)[iPC]) // For code that reads the word as it runs
 #define setCode()    { mVU.code = curI; }
 #define bSaveAddr    (((xPC + 16) & (mVU.microMemSize-8)) / 8)
 #define shufflePQ    (((mVU.p) ? 0xb0 : 0xe0) | ((mVU.q) ? 0x01 : 0x04))

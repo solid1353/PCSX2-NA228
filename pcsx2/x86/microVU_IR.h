@@ -195,6 +195,7 @@ struct microIR
 	u32 curPC;     // Current PC
 	u32 startPC;   // Start PC for Cur Block
 	u32 sFlagHack; // Optimize out all Status flag updates if microProgram doesn't use Status flags
+	bool flagPassDelaySlot; // In the flag look-ahead: the instruction being looked at is a branch's delay slot
 };
 
 //------------------------------------------------------------------

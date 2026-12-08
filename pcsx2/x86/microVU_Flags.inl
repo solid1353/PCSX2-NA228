@@ -393,6 +393,8 @@ void _mVUflagPass(mV, u32 startPC, u32 sCount, u32 found, std::vector<u32>& v)
 		if (!(curI & _Ibit_))
 		{
 			incPC(-1);
+			// branch still tells of the instruction before: 3 to 5 after a branch, which makes this its delay slot.
+			mVUir.flagPassDelaySlot = (branch >= 3 && branch <= 5);
 			mVUopL(mVU, 3);
 			incPC(1);
 		}

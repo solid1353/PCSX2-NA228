@@ -51,8 +51,9 @@ void mVUreset(microVU& mVU, bool resetReserve)
 	mVUGenerateCopyPipelineState(mVU);
 	mVUGenerateCompareState(mVU);
 
-	mVU.regs().nextBlockCycles = 0;
-	memset(&mVU.prog.lpState, 0, sizeof(mVU.prog.lpState));
+	// The console's own values stay: the pipeline state a program left off in, prog.lpState, and
+	// regs().nextBlockCycles. This only drops recompiled code, at moments the host chooses, such as the code buffer
+	// filling; a console reset zeroes them in vuMemReset().
 	mVU.profiler.Reset(mVU.index);
 
 	// Program Variables
@@ -99,13 +100,23 @@ void mVUclose(microVU& mVU)
 	}
 }
 
+// Zeroes the pipeline state each VU's next program starts from, as a console reset does.
+void mVUresetPipelineState()
+{
+	std::memset(&microVU0.prog.lpState, 0, sizeof(microVU0.prog.lpState));
+	std::memset(&microVU1.prog.lpState, 0, sizeof(microVU1.prog.lpState));
+}
+
 // Clears Block Data in specified range
 __fi void mVUclear(mV, u32 addr, u32 size)
 {
+	// A write to the microprogram clears the pipeline state, whenever it comes. prog.cleared, which says that no
+	// program was looked up since the last write, can't decide it: a reset of the recompiler sets it too.
+	std::memset(&mVU.prog.lpState, 0, sizeof(mVU.prog.lpState));
+
 	if (!mVU.prog.cleared)
 	{
 		mVU.prog.cleared = 1; // Next execution searches/creates a new microprogram
-		std::memset(&mVU.prog.lpState, 0, sizeof(mVU.prog.lpState)); // Clear pipeline state
 		for (u32 i = 0; i < (mVU.progSize / 2); i++)
 		{
 			mVU.prog.quick[i].block = NULL; // Clear current quick-reference block
@@ -233,6 +244,21 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 
 			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)))
 				return false;
+		}
+
+		// The words compiles read outside those ranges: mVUreadCode().
+		if (mVUtracksReads())
+		{
+			const u32* micro = (const u32*)mVU.regs().Micro;
+			for (u32 i = 0; i < mVU.progSize / 64; i++)
+			{
+				for (u64 words = prog.read[i]; words; words &= words - 1)
+				{
+					const u32 word = i * 64 + std::countr_zero(words);
+					if (prog.data[word] != micro[word])
+						return false;
+				}
+			}
 		}
 	}
 	mVU.prog.cleared = 0;

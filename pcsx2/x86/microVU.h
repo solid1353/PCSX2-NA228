@@ -8,6 +8,7 @@
 
 #include <deque>
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include "Common.h"
 #include "VU.h"
@@ -46,6 +47,7 @@ struct microRange
 struct microProgram
 {
 	u32                data [mProgSize];     // Holds a copy of the VU microProgram
+	u64                read [mProgSize / 64]; // The words of it that a compile has read: mVUreadCode()
 	microBlockManager* block[mProgSize / 2]; // Array of Block Managers
 	std::deque<microRange>* ranges;          // The ranges of the microProgram that have already been recompiled
 	u32 startPC; // Start PC of this program
@@ -209,42 +211,20 @@ public:
 		}
 		return thisBlock;
 	}
+	// A block is compiled from all of its entry state: the cycles each register still has to wait decide where it
+	// stalls, so how many cycles it counts, and with them which instance of each flag and of Q and P an instruction
+	// uses. So a state finds only a block compiled for that same state, in every field. Matching on the first eight
+	// bytes alone, as was done when a state didn't ask for an exact match, gave a state the block of whichever other
+	// state reached that address first.
 	__ri microBlock* search(microVU& mVU, microRegInfo* pState)
 	{
-		if (pState->needExactMatch) // Needs Detailed Search (Exact Match of Pipeline State)
+		const u64 quick64 = pState->quick64[0];
+		for (const microBlockLinkRef& ref : quickLookup)
 		{
-			microBlockLink* prevI = nullptr;
-			for (microBlockLink* linkI = fBlockList; linkI != nullptr; prevI = linkI, linkI = linkI->next)
-			{
-				if (mVU.compareState(pState, &linkI->block.pState) == 0)
-				{
-					if (linkI != fBlockList)
-					{
-						prevI->next = linkI->next;
-						linkI->next = fBlockList;
-						fBlockList = linkI;
-					}
-
-					return &linkI->block;
-				}
-			}
-		}
-		else // Can do Simple Search (Only Matches the Important Pipeline Stuff)
-		{
-			const u64 quick64 = pState->quick64[0];
-			for (const microBlockLinkRef& ref : quickLookup)
-			{
-				// if we're using the flag hack, ignore the mac flags going in to the new block too if an exact match wasn't requested.
-				if (mVUsFlagHack)
-				{
-					if ((ref.quick & ~0x0C04) != (quick64 & ~0x0C04)) continue;
-				}
-				else if (ref.quick != quick64) continue;
-
-				if (doConstProp && (ref.pBlock->pState.vi15 != pState->vi15))  continue;
-				if (doConstProp && (ref.pBlock->pState.vi15v != pState->vi15v)) continue;
+			if (ref.quick != quick64)
+				continue;
+			if (mVU.compareState(pState, &ref.pBlock->pState) == 0)
 				return ref.pBlock;
-			}
 		}
 		return nullptr;
 	}
@@ -275,6 +255,31 @@ public:
 // microVU rec structs
 alignas(16) microVU microVU0;
 alignas(16) microVU microVU1;
+
+// Whether the words of the microprogram that compiles read are noted in its program and compared when a program is
+// looked up. The I-bit hack leaves I values out of a program's identity on purpose and reads them as the program runs.
+static __fi bool mVUtracksReads()
+{
+	return !doWholeProgCompare && !EmuConfig.Gamefixes.IbitHack;
+}
+
+// Reads a word of the microprogram for a compile, and notes it in the program being compiled. A block follows every
+// word its compile read, which is more than the block itself: the flag look-ahead reads on through the code its
+// branches lead to. A program is the right one for the microprogram in memory only when all of those words are the
+// same, so mVUcmpProg compares them.
+static __fi u32 mVUreadCode(microVU& mVU, u32 pc)
+{
+	const u32 code = ((u32*)mVU.regs().Micro)[pc];
+
+	// COP2 macro mode compiles single instructions of EE code through microVU0, and belongs to no program.
+	if (!mVU.cop2 && mVU.prog.cur && mVUtracksReads())
+	{
+		mVU.prog.cur->data[pc] = code;
+		mVU.prog.cur->read[pc >> 6] |= 1ull << (pc & 63);
+	}
+
+	return code;
+}
 
 // Debug Helper
 int mVUdebugNow = 0;

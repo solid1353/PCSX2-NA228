@@ -22,6 +22,10 @@ void vuMemRelease()
 	VU1.Micro = VU1.Mem = nullptr;
 }
 
+#ifdef _M_X86
+extern void mVUresetPipelineState();
+#endif
+
 void vuMemReset()
 {
 	pxAssert( VU0.Mem );
@@ -49,6 +53,14 @@ void vuMemReset()
 	VU1.VF[0].f.z = 0.0f;
 	VU1.VF[0].f.w = 1.0f;
 	VU1.VI[0].UL = 0;
+
+	// What a reset of the VU recompiler used to zero on the way: it is the console's, and that reset also comes when
+	// the host drops recompiled code.
+	VU0.nextBlockCycles = 0;
+	VU1.nextBlockCycles = 0;
+#ifdef _M_X86
+	mVUresetPipelineState();
+#endif
 }
 
 bool SaveStateBase::vuMicroFreeze()

@@ -865,7 +865,7 @@ mVUop(mVU_IADDI)
 			}
 			else
 			{
-				xMOV(regT, ptr32[&curI]);
+				xMOV(regT, ptr32[curIaddr]);
 				xSHL(regT, 21);
 				xSAR(regT, 27);
 			}
@@ -881,7 +881,7 @@ mVUop(mVU_IADDI)
 			}
 			else
 			{
-				xMOV(gprT1, ptr32[&curI]);
+				xMOV(gprT1, ptr32[curIaddr]);
 				xSHL(gprT1, 21);
 				xSAR(gprT1, 27);
 
@@ -911,7 +911,7 @@ mVUop(mVU_IADDIU)
 			}
 			else
 			{
-				xMOV(regT, ptr32[&curI]);
+				xMOV(regT, ptr32[curIaddr]);
 				xMOV(gprT1, regT);
 				xSHR(gprT1, 10);
 				xAND(gprT1, 0x7800);
@@ -930,7 +930,7 @@ mVUop(mVU_IADDIU)
 			}
 			else
 			{
-				xMOV(gprT1, ptr32[&curI]);
+				xMOV(gprT1, ptr32[curIaddr]);
 				xMOV(gprT2, gprT1);
 				xSHR(gprT2, 10);
 				xAND(gprT2, 0x7800);
@@ -1015,7 +1015,7 @@ mVUop(mVU_ISUBIU)
 		}
 		else
 		{
-			xMOV(gprT1, ptr32[&curI]);
+			xMOV(gprT1, ptr32[curIaddr]);
 			xMOV(gprT2, gprT1);
 			xSHR(gprT2, 10);
 			xAND(gprT2, 0x7800);
@@ -1169,7 +1169,7 @@ mVUop(mVU_ILW)
 			}
 			else
 			{
-				xMOV(gprT2, ptr32[&curI]);
+				xMOV(gprT2, ptr32[curIaddr]);
 				xSHL(gprT2, 21);
 				xSAR(gprT2, 21);
 
@@ -1244,7 +1244,7 @@ mVUop(mVU_ISW)
 			}
 			else
 			{
-				xMOV(gprT2, ptr32[&curI]);
+				xMOV(gprT2, ptr32[curIaddr]);
 				xSHL(gprT2, 21);
 				xSAR(gprT2, 21);
 
@@ -1342,7 +1342,7 @@ mVUop(mVU_LQ)
 			}
 			else
 			{
-				xMOV(gprT2, ptr32[&curI]);
+				xMOV(gprT2, ptr32[curIaddr]);
 				xSHL(gprT2, 21);
 				xSAR(gprT2, 21);
 
@@ -1447,7 +1447,7 @@ mVUop(mVU_SQ)
 			}
 			else
 			{
-				xMOV(gprT2, ptr32[&curI]);
+				xMOV(gprT2, ptr32[curIaddr]);
 				xSHL(gprT2, 21);
 				xSAR(gprT2, 21);
 
@@ -1876,12 +1876,28 @@ mVUop(mVU_XGKICK)
 
 void setBranchA(mP, int x, int _x_)
 {
+	// Whether this branch is in another branch's delay slot, by what the compile itself knows. The analysis kept
+	// for the instruction before is this compile's only when that instruction is in the block being compiled;
+	// otherwise it is whatever compile last went over that address, of this program or another.
 	bool isBranchDelaySlot = false;
 
-	incPC(-2);
-	if (mVUlow.branch)
-		isBranchDelaySlot = true;
-	incPC(2);
+	if (recPass == 3)
+	{
+		// The flag look-ahead goes through code as it lies, and knows whether the instruction before was a branch.
+		isBranchDelaySlot = mVUir.flagPassDelaySlot;
+	}
+	else if ((iPC / 2) == (mVUstartPC / 2))
+	{
+		// A block's first instruction is in a delay slot only in a block made for one: blockType 1 or 2.
+		isBranchDelaySlot = (mVUpBlock->pState.blockType != 0);
+	}
+	else
+	{
+		incPC(-2);
+		if (mVUlow.branch)
+			isBranchDelaySlot = true;
+		incPC(2);
+	}
 
 	pass1
 	{
