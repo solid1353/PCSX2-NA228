@@ -14,6 +14,8 @@
 #include "R3000A.h"
 #include "R5900.h"
 #include "StateDigest.h"
+#include "Vif_Dynarec.h"
+#include "VUmicro.h"
 #include "vtlb.h"
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
@@ -189,10 +191,10 @@ namespace Netplay
 	// How many matching checks between log lines, about a minute's worth.
 	static constexpr u32 CHECKS_PER_LOG = 30;
 
-	// The rollback proof's digest hashes each 64 KB block of EE and IOP RAM at its detail frame, and its cache test
-	// clears the recompilers' caches at about one frame boundary in this many.
+	// The rollback proof's digest hashes each 64 KB block of EE and IOP RAM at its detail frame. Its cache test logs
+	// each clear unless it clears more often than one frame boundary in this many.
 	static constexpr u32 DIGEST_BLOCK_SIZE = 0x10000;
-	static constexpr u64 CACHE_CLEAR_ODDS = 60;
+	static constexpr u32 CACHE_CLEAR_LOGGED_ODDS = 10;
 
 	enum class Phase
 	{
@@ -1858,8 +1860,8 @@ namespace Netplay
 		}
 		if (s_config.test_caches_seed)
 		{
-			Console.WriteLnFmt("Netplay test: every recompiler cache is cleared at the frames seed {} picks.",
-				*s_config.test_caches_seed);
+			Console.WriteLnFmt("Netplay test: the recompiler caches {} are cleared at the frames seed {} picks, one in {}.",
+				s_config.test_caches_parts, *s_config.test_caches_seed, s_config.test_caches_odds);
 		}
 		s_replay = std::move(replay);
 		Console.WriteLnFmt("Netplay: replaying {}: {} frames, {} sync checks.", s_config.replay_path, s_replay_frames,
@@ -2557,6 +2559,36 @@ namespace Netplay
 			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", s_frame - 1, bytes);
 	}
 
+	// For the cache test: what a state load drops, or the parts of it the test names.
+	static void ClearTestCaches()
+	{
+		const std::string& parts = s_config.test_caches_parts;
+		const auto has = [&parts](char part) { return parts.find(part) != std::string::npos; };
+
+		if (has('e'))
+			mmap_ResetBlockTracking();
+		if (has('e') && has('i') && has('v'))
+		{
+			VMManager::Internal::ClearCPUExecutionCaches();
+			return;
+		}
+
+		if (has('e') || has('b'))
+			Cpu->Reset();
+		if (has('i'))
+			psxCpu->Reset();
+		if (has('v'))
+		{
+			CpuVU0->Reset();
+			CpuVU1->Reset();
+			if constexpr (newVifDynaRec)
+			{
+				dVifReset(0);
+				dVifReset(1);
+			}
+		}
+	}
+
 	void AtFrameBoundary()
 	{
 		// The VSync handler that asked for this boundary wrote the pads for frame s_frame - 1 and counted it.
@@ -2567,13 +2599,13 @@ namespace Netplay
 		if (s_digest_file)
 			WriteDigest(frame);
 
-		// For the cache test: what a state load drops, at frames the seed picks, the same ones every run.
+		// For the cache test: at frames the seed picks, the same ones every run.
 		if (s_config.test_caches_seed &&
-			XXH3_64bits_withSeed(&frame, sizeof(frame), *s_config.test_caches_seed) % CACHE_CLEAR_ODDS == 0)
+			XXH3_64bits_withSeed(&frame, sizeof(frame), *s_config.test_caches_seed) % s_config.test_caches_odds == 0)
 		{
-			mmap_ResetBlockTracking();
-			VMManager::Internal::ClearCPUExecutionCaches();
-			Console.WriteLnFmt("Netplay test: cleared every recompiler cache at frame {}.", frame);
+			ClearTestCaches();
+			if (s_config.test_caches_odds >= CACHE_CLEAR_LOGGED_ODDS)
+				Console.WriteLnFmt("Netplay test: cleared the recompiler caches {} at frame {}.", s_config.test_caches_parts, frame);
 		}
 	}
 

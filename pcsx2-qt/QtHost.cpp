@@ -144,6 +144,8 @@ static bool s_netplay_replay = false;
 static std::string s_netplay_digest;
 static std::optional<u32> s_netplay_digest_detail;
 static std::optional<u64> s_netplay_test_caches;
+static u32 s_netplay_test_caches_odds = 60;
+static std::string s_netplay_test_caches_parts = "eiv";
 // A plain game starts from this state in place of booting, as NA228's fast start does.
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
@@ -2672,7 +2674,10 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -netplay-digest-detail <frame>: With -netplay-digest, also writes <file>.<frame>.blocks at that frame,\n"
 						 "    a hash of each 64 KB block of EE and IOP RAM.\n");
 	std::fprintf(stderr, "  -netplay-test <mode>=<value>: With -netplay-replay, a rollback proof test: caches=<seed> clears every\n"
-						 "    recompiler cache at the frame boundaries the seed picks. An unknown mode is an error.\n");
+						 "    recompiler cache at the frame boundaries the seed picks. caches=<seed>,<odds>,<parts> picks one\n"
+						 "    boundary in <odds>, 60 unless given, and clears the caches <parts> names, a letter each: e the EE's\n"
+						 "    with its page tracking, b the EE's blocks alone, i the IOP's, v the VUs' and the VIF unpacker's.\n"
+						 "    An unknown mode is an error.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
@@ -3290,7 +3295,25 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				const QString mode = equals < 0 ? test : test.left(equals);
 				bool ok = false;
 				if (mode == QStringLiteral("caches"))
-					s_netplay_test_caches = test.mid(equals + 1).toULongLong(&ok, 0);
+				{
+					// A seed, then optionally how often and which caches.
+					const QStringList values = test.mid(equals + 1).split(QLatin1Char(','));
+					s_netplay_test_caches = values[0].toULongLong(&ok, 0);
+					if (ok && values.size() > 1)
+					{
+						s_netplay_test_caches_odds = values[1].toUInt(&ok, 0);
+						ok = ok && s_netplay_test_caches_odds > 0;
+					}
+					if (ok && values.size() > 2)
+					{
+						s_netplay_test_caches_parts = values[2].toStdString();
+						ok = !s_netplay_test_caches_parts.empty() &&
+							 s_netplay_test_caches_parts.find_first_not_of("ebiv") == std::string::npos &&
+							 !(s_netplay_test_caches_parts.find('e') != std::string::npos &&
+								 s_netplay_test_caches_parts.find('b') != std::string::npos);
+					}
+					ok = ok && values.size() <= 3;
+				}
 				else
 				{
 					ReportStartupError(QStringLiteral("Error"), QStringLiteral("Unknown -netplay-test mode: '%1'").arg(mode));
@@ -3537,6 +3560,8 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->digest_path = s_netplay_digest;
 		s_netplay->digest_detail_frame = s_netplay_digest_detail;
 		s_netplay->test_caches_seed = s_netplay_test_caches;
+		s_netplay->test_caches_odds = s_netplay_test_caches_odds;
+		s_netplay->test_caches_parts = s_netplay_test_caches_parts;
 		if (!s_netplay_state.empty())
 		{
 			if (!s_netplay->replay_path.empty() || !s_netplay->make_state_path.empty())
