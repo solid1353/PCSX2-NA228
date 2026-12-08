@@ -2457,6 +2457,10 @@ namespace Netplay
 			SetBothPads(NEUTRAL_INPUT, NEUTRAL_INPUT);
 	}
 
+	void AtFrameBoundary()
+	{
+	}
+
 	bool IsMakingState()
 	{
 		return IsActive() && s_making_state;

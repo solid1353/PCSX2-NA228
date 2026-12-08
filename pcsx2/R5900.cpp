@@ -22,6 +22,7 @@
 #include "Patch.h"
 #include "GameDatabase.h"
 #include "GSDumpReplayer.h"
+#include "Netplay.h"
 
 #include "DebugTools/Breakpoints.h"
 #include "DebugTools/MIPSAnalyst.h"
@@ -45,6 +46,7 @@ static constexpr uint eeWaitCycles = 3072;
 
 bool eeEventTestIsActive = false;
 EE_intProcessStatus eeRunInterruptScan = INT_NOT_RUNNING;
+FrameBoundary eeFrameBoundary = FrameBoundary::None;
 
 u32 g_eeloadMain = 0, g_eeloadExec = 0, g_osdsys_str = 0;
 
@@ -89,7 +91,27 @@ void cpuReset()
 	g_eeloadExec = 0;
 	g_osdsys_str = 0;
 
+	eeFrameBoundary = FrameBoundary::None;
+
 	CBreakPoints::ClearSkipFirst();
+}
+
+void R5900cpu::ExitExecution(const std::source_location& caller)
+{
+	if (Netplay::IsActive())
+	{
+		Console.WarningFmt("Netplay: {} ({}:{}) asked the CPU loop to leave outside a frame boundary.",
+			caller.function_name(), Path::GetFileName(caller.file_name()), caller.line());
+	}
+	SafeExitExecution();
+}
+
+bool cpuReachFrameBoundary()
+{
+	if (eeFrameBoundary != FrameBoundary::Requested)
+		return false;
+	eeFrameBoundary = FrameBoundary::Reached;
+	return true;
 }
 
 __ri void cpuException(u32 code, u32 bd)

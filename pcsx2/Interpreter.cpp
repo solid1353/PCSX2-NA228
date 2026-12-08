@@ -562,7 +562,9 @@ void intEventTest()
 	// Perform counters, ints, and IOP updates:
 	_cpuEventTest_Shared();
 
-	if (intExitExecution)
+	// A netplay frame boundary leaves here too; intExecute goes on at cpuRegs.pc.
+	const bool frame_boundary = cpuReachFrameBoundary();
+	if (intExitExecution || frame_boundary)
 	{
 		intExitExecution = false;
 		if (CHECK_EEREC)

@@ -6,6 +6,7 @@
 #include "common/Pcsx2Defs.h"
 
 #include <array>
+#include <source_location>
 
 // --------------------------------------------------------------------------------------
 //  EE Bios function name tables.
@@ -336,8 +337,8 @@ struct R5900cpu
 
 	// Immediately exits execution of recompiled code if we are in a state to do so, or
 	// queues an exit as soon as it is safe. Safe in this case refers to whether we are
-	// currently executing events or not.
-	void (*ExitExecution)();
+	// currently executing events or not. Called through ExitExecution().
+	void (*SafeExitExecution)();
 
 	// Cancels the currently-executing instruction, returning to the main loop.
 	// Currently only works for the interpreter.
@@ -350,7 +351,27 @@ struct R5900cpu
 	// resets, since TLB remaps affect more than just the code they contain (code that
 	// may reference the remapped blocks via memory loads/stores, for example).
 	void (*Clear)(u32 Addr, u32 Size);
+
+	// Asks the CPU loop to leave, through SafeExitExecution. During a netplay session the loop leaves only at frame
+	// boundaries, so any other request is a bug there: it logs a line naming the caller.
+	void ExitExecution(const std::source_location& caller = std::source_location::current());
 };
+
+// A netplay session leaves the CPU loop at every VSync, as the event test that holds it returns, and
+// VMManager::Execute runs Netplay::AtFrameBoundary() before the CPU goes on. The VSync handler asks for it by setting
+// Requested alone, which changes nothing the console computes; the CPU's event test turns it into Reached when it
+// returns and leaves the loop.
+enum class FrameBoundary : u8
+{
+	None,
+	Requested,
+	Reached,
+};
+extern FrameBoundary eeFrameBoundary;
+
+// Called by the CPU as an event test returns: whether a frame boundary was asked for in it, which the CPU then leaves
+// the loop for.
+bool cpuReachFrameBoundary();
 
 extern R5900cpu *Cpu;
 extern R5900cpu intCpu;

@@ -3599,8 +3599,22 @@ void VMManager::Execute()
 
 	Netplay::BeforeExecute();
 
+	// A netplay session left the CPU loop at a frame boundary: its hook runs before the CPU goes on.
+	if (eeFrameBoundary == FrameBoundary::Reached)
+	{
+		eeFrameBoundary = FrameBoundary::None;
+		Netplay::AtFrameBoundary();
+	}
+
 	// Execute until we're asked to stop.
 	Cpu->Execute();
+
+	// A leave between a VSync's request and the end of its event test skips that frame boundary.
+	if (eeFrameBoundary == FrameBoundary::Requested)
+	{
+		Console.Warning("Netplay: the CPU loop left before the event test that held a VSync returned.");
+		eeFrameBoundary = FrameBoundary::None;
+	}
 
 	// Between runs, so a netplay start saves or loads a state no VSync handler is halfway through.
 }

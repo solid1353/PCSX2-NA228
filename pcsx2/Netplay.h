@@ -206,6 +206,10 @@ namespace Netplay
 	/// Runs on the CPU thread each time the VM starts running. Until the match's first frame, it releases both pads.
 	void BeforeExecute();
 
+	/// Runs on the CPU thread at each frame boundary of a session: the CPU loop left as the event test that held a VSync
+	/// returned, and the CPU goes on right after this, exactly where it left.
+	void AtFrameBoundary();
+
 	/// Whether the session makes a state rather than playing a match: it may pause and save.
 	bool IsMakingState();
 

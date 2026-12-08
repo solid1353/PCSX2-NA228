@@ -8,6 +8,7 @@
 #include "GS.h"
 #include "Host.h"
 #include "Memory.h"
+#include "Netplay.h"
 #include "Patch.h"
 #include "R3000A.h"
 #include "R5900OpcodeTables.h"
@@ -400,7 +401,10 @@ static void recEventTest()
 {
 	_cpuEventTest_Shared();
 
-	if (eeRecExitRequested)
+	// A netplay frame boundary leaves here too. Re-entry goes through EnterRecompiledCode, which jumps to
+	// DispatcherReg, where this function would have fallen through to: the same block at cpuRegs.pc.
+	const bool frame_boundary = cpuReachFrameBoundary();
+	if (eeRecExitRequested || frame_boundary)
 	{
 		eeRecExitRequested = false;
 		recExitExecution();
@@ -736,6 +740,10 @@ static void recResetEE()
 {
 	if (eeCpuExecuting)
 	{
+		// A netplay session leaves the CPU loop only at frame boundaries.
+		if (Netplay::IsActive())
+			Console.Warning("Netplay: a recompiler reset asked the CPU loop to leave outside a frame boundary.");
+
 		// get outta here as soon as we can
 		eeRecNeedsReset = true;
 		recSafeExitExecution();

@@ -12,6 +12,7 @@
 #include "GS.h"
 #include "GS/GS.h"
 #include "MTGS.h"
+#include "Netplay.h"
 #include "PerformanceMetrics.h"
 #include "Patch.h"
 #include "ps2/HwInternal.h"
@@ -543,9 +544,14 @@ static __fi void VSyncStart(u64 sCycle)
 	// Without the patch and fixing this, the games have other issues, so I'm not going to rush to fix it.
 	// Refraction
 
+	// A netplay session leaves the CPU loop at every VSync, a frame boundary, by setting a flag alone: the CPU leaves
+	// as the event test that holds this VSync returns, so no IOP slice is cut and no extra event test runs. A pause
+	// or a stop takes effect there too.
+	if (Netplay::IsActive())
+		eeFrameBoundary = FrameBoundary::Requested;
 	// Bail out before the next frame starts if we're paused, or the CPU has changed.
 	// Need to re-check this, because we might've paused during the sleep time.
-	if (VMManager::Internal::IsExecutionInterrupted())
+	else if (VMManager::Internal::IsExecutionInterrupted())
 		Cpu->ExitExecution();
 }
 
