@@ -19,9 +19,20 @@ commands of a message in order. A successful reply is
 command fails, the whole reply is `u32 5, u8 0xFF`; commands earlier in the
 same message have already run.
 
+## Netplay sessions
+
+During a netplay session, a live match or a replay, nothing but the
+session's input log reaches the console: the memory writes `0x04` through
+`0x07`, which would write EE memory from the PINE thread at any moment, fail,
+and so do `0x10` and `0x14`, which reload patches and reset the recompilers at
+a moment the host chose. Memory reads, screenshots, status, the netplay
+opcodes and [agent input](#agent-input-opcodes) work as outside a session;
+agent input reaches the console through the session's own input.
+
 ## VM control opcodes
 
-Each of these opcodes fails when no VM is running.
+Each of these opcodes fails when no VM is running, and `0x10` and `0x14` fail
+during a [netplay session](#netplay-sessions).
 
 | Opcode | Arguments | Reply payload | Behavior |
 | ---: | --- | --- | --- |

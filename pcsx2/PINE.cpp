@@ -1762,7 +1762,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgWrite8:
 			{
-				if (!VMManager::HasValidVM())
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 				if (!SafetyChecks(buf_cnt, 1 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
@@ -1773,7 +1773,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgWrite16:
 			{
-				if (!VMManager::HasValidVM())
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 				if (!SafetyChecks(buf_cnt, 2 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
@@ -1784,7 +1784,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgWrite32:
 			{
-				if (!VMManager::HasValidVM())
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 				if (!SafetyChecks(buf_cnt, 4 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
@@ -1795,7 +1795,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgWrite64:
 			{
-				if (!VMManager::HasValidVM())
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 				if (!SafetyChecks(buf_cnt, 8 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
@@ -1925,7 +1925,8 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgReloadPatches:
 			{
-				if (!VMManager::HasValidVM())
+				// In a session, as clearing the caches below: a reload and a recompiler reset at a moment the host chose.
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 
 				Host::RunOnCPUThread([]() {
@@ -1964,7 +1965,8 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 			}
 			case MsgClearExecutionCaches:
 			{
-				if (!VMManager::HasValidVM())
+				// A reset of microVU zeroes its pipeline state, which a session's console must keep.
+				if (!VMManager::HasValidVM() || Netplay::IsActive())
 					goto error;
 
 				Host::RunOnCPUThread([]() { VMManager::Internal::ClearCPUExecutionCaches(); }, true);

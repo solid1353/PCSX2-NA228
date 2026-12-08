@@ -4790,6 +4790,13 @@ void VMManager::PollDiscordPresence()
 
 bool VMManager::WriteBytesToEESIORXFIFO(const std::span<const u8> data)
 {
+	// Typing reaches one PC's console only, outside the session's input log.
+	if (Netplay::IsActive())
+	{
+		Console.Warning("Netplay: input to the EE's serial port is refused during a session.");
+		return false;
+	}
+
 	if (ee_sio_rx_fifo.size() + data.size() > 1024)
 	{
 		Console.Warning("EE RX FIFO is full, not appending more bytes.");

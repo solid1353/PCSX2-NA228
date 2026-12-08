@@ -2364,6 +2364,8 @@ namespace Netplay
 
 		const Pcsx2Config defaults;
 		config.Cpu = defaults.Cpu;
+		// A change to it resets the recompilers, at a moment the host chose.
+		config.Profiler = defaults.Profiler;
 		config.Speedhacks = defaults.Speedhacks;
 		config.Gamefixes = defaults.Gamefixes;
 		config.EnableGameFixes = defaults.EnableGameFixes;
@@ -2383,8 +2385,13 @@ namespace Netplay
 		config.Pad.MultitapPort1_Enabled = false;
 		for (u32 port = 0; port < config.Pad.Ports.size(); port++)
 			config.Pad.Ports[port].Type = port < 2 ? Pad::ControllerType::DualShock2 : Pad::ControllerType::NotConnected;
-		for (Pcsx2Config::McdOptions& card : config.Mcd)
-			card.Enabled = false;
+		// A card whose file changes is ejected for a moment, which the console sees even with the card out: every card
+		// keeps its default file.
+		for (size_t card = 0; card < std::size(config.Mcd); card++)
+		{
+			config.Mcd[card] = defaults.Mcd[card];
+			config.Mcd[card].Enabled = false;
+		}
 
 		// A state comes out the same on any PC: the GS draws nothing, so its memory holds no pixels a GPU drew, and
 		// the state is compressed the one way.

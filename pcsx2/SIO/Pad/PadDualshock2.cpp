@@ -9,6 +9,7 @@
 
 #include "Common.h"
 #include "Input/InputManager.h"
+#include "Netplay.h"
 #include "Host.h"
 
 #include "IconsPromptFont.h"
@@ -561,6 +562,12 @@ void PadDualshock2::Set(u32 index, float value)
 		return;
 	}
 
+	// A netplay session's pads take only the session's inputs, which have no Analog button or pressure modifier:
+	// a controller's press of either changes neither the pad's mode nor its pressures.
+	const bool session = Netplay::IsActive();
+	if (session && (index == Inputs::PAD_ANALOG || index == Inputs::PAD_PRESSURE))
+		return;
+
 	if (IsAnalogKey(index))
 	{
 		this->rawInputs[index] = static_cast<u8>(std::clamp(value * this->axisScale * 255.0f, 0.0f, 255.0f));
@@ -637,7 +644,7 @@ void PadDualshock2::Set(u32 index, float value)
 	else
 	{
 		// Don't affect L2/R2, since they are analog on most pads.
-		const float pMod = ((this->buttons & (1u << Inputs::PAD_PRESSURE)) == 0 && !IsTriggerKey(index)) ? this->pressureModifier : 1.0f;
+		const float pMod = (!session && (this->buttons & (1u << Inputs::PAD_PRESSURE)) == 0 && !IsTriggerKey(index)) ? this->pressureModifier : 1.0f;
 		const float dzValue = (value < this->buttonDeadzone) ? 0.0f : value;
 		this->rawInputs[index] = static_cast<u8>(std::clamp(dzValue * pMod * 255.0f, 0.0f, 255.0f));
 
