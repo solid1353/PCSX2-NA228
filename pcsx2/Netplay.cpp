@@ -14,6 +14,7 @@
 #include "R3000A.h"
 #include "R5900.h"
 #include "StateDigest.h"
+#include "vtlb.h"
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
 #include "WaitingRoom.h"
@@ -188,8 +189,10 @@ namespace Netplay
 	// How many matching checks between log lines, about a minute's worth.
 	static constexpr u32 CHECKS_PER_LOG = 30;
 
-	// The rollback proof's digest hashes each 64 KB block of EE and IOP RAM at its detail frame.
+	// The rollback proof's digest hashes each 64 KB block of EE and IOP RAM at its detail frame, and its cache test
+	// clears the recompilers' caches at about one frame boundary in this many.
 	static constexpr u32 DIGEST_BLOCK_SIZE = 0x10000;
+	static constexpr u64 CACHE_CLEAR_ODDS = 60;
 
 	enum class Phase
 	{
@@ -1848,6 +1851,11 @@ namespace Netplay
 			s_state_digest = std::make_unique<StateDigest>();
 			Console.WriteLnFmt("Netplay: writing a digest of every frame to {}.", s_config.digest_path);
 		}
+		if (s_config.test_caches_seed)
+		{
+			Console.WriteLnFmt("Netplay test: every recompiler cache is cleared at the frames seed {} picks.",
+				*s_config.test_caches_seed);
+		}
 		s_replay = std::move(replay);
 		Console.WriteLnFmt("Netplay: replaying {}: {} frames, {} sync checks.", s_config.replay_path, s_replay_frames,
 			s_replay_checks.size());
@@ -2520,6 +2528,15 @@ namespace Netplay
 
 		if (s_digest_file)
 			WriteDigest(frame);
+
+		// For the cache test: what a state load drops, at frames the seed picks, the same ones every run.
+		if (s_config.test_caches_seed &&
+			XXH3_64bits_withSeed(&frame, sizeof(frame), *s_config.test_caches_seed) % CACHE_CLEAR_ODDS == 0)
+		{
+			mmap_ResetBlockTracking();
+			VMManager::Internal::ClearCPUExecutionCaches();
+			Console.WriteLnFmt("Netplay test: cleared every recompiler cache at frame {}.", frame);
+		}
 	}
 
 	bool IsMakingState()

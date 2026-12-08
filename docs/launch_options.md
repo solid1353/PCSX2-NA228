@@ -120,6 +120,12 @@ with an error.
 | --- | --- |
 | `-netplay-digest <file>` | At every frame boundary writes one line to the file: the frame that starts there, then `name=hash` for each part of the console's state, separated by spaces. |
 | `-netplay-digest-detail <frame>` | With `-netplay-digest`, at that frame also writes `<file>.<frame>.blocks`: one line per 64 KB block, `ee <address> <hash>` for EE RAM, then `iop <address> <hash>` for IOP RAM, the address in 8 hex digits. |
+| `-netplay-test <mode>=<value>` | Runs one of the proof's tests. `caches=<seed>`, the seed decimal or `0x` hex: at the frame boundaries the seed picks, about one in sixty and the same frames every run, clears every recompiler cache as a state load does (the block tracking, then `ClearCPUExecutionCaches`), logging a line each time. |
+
+An unknown `-netplay-test` mode makes PCSX2 quit at once with
+`Unknown -netplay-test mode: '<mode>'`, on stderr when it runs hidden, which
+is how the proof learns what a build supports. The modes `restore` and
+`rollback` come with later steps.
 
 A frame boundary is where a session's CPU loop leaves at each VSync, as the
 event test that held the VSync returns. The frame written there is the one

@@ -139,10 +139,11 @@ static std::string s_netplay_record;
 static std::string s_netplay_state;
 // The command line plays back a recorded match.
 static bool s_netplay_replay = false;
-// For the rollback proof, with a replay: where the digest of each frame goes, and the frame whose RAM blocks it also
-// hashes.
+// For the rollback proof, with a replay: where the digest of each frame goes, the frame whose RAM blocks it also
+// hashes, and the cache test's seed.
 static std::string s_netplay_digest;
 static std::optional<u32> s_netplay_digest_detail;
+static std::optional<u64> s_netplay_test_caches;
 // A plain game starts from this state in place of booting, as NA228's fast start does.
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
@@ -2670,6 +2671,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    hash of each part of the console's state.\n");
 	std::fprintf(stderr, "  -netplay-digest-detail <frame>: With -netplay-digest, also writes <file>.<frame>.blocks at that frame,\n"
 						 "    a hash of each 64 KB block of EE and IOP RAM.\n");
+	std::fprintf(stderr, "  -netplay-test <mode>=<value>: With -netplay-replay, a rollback proof test: caches=<seed> clears every\n"
+						 "    recompiler cache at the frame boundaries the seed picks. An unknown mode is an error.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
@@ -3278,6 +3281,28 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				}
 				continue;
 			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-test")))
+			{
+				// A mode and its value; a build that doesn't know the mode says so and quits, which is how the proof
+				// learns what a build supports.
+				const QString test = *++it;
+				const qsizetype equals = test.indexOf(QLatin1Char('='));
+				const QString mode = equals < 0 ? test : test.left(equals);
+				bool ok = false;
+				if (mode == QStringLiteral("caches"))
+					s_netplay_test_caches = test.mid(equals + 1).toULongLong(&ok, 0);
+				else
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("Unknown -netplay-test mode: '%1'").arg(mode));
+					return false;
+				}
+				if (equals < 0 || !ok)
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("Invalid -netplay-test value: '%1'").arg(test));
+					return false;
+				}
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-players")) && std::next(it, 2) != args.end())
 			{
 				s_netplay_players[0] = (++it)->toStdString();
@@ -3511,6 +3536,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->player_names = s_netplay_players;
 		s_netplay->digest_path = s_netplay_digest;
 		s_netplay->digest_detail_frame = s_netplay_digest_detail;
+		s_netplay->test_caches_seed = s_netplay_test_caches;
 		if (!s_netplay_state.empty())
 		{
 			if (!s_netplay->replay_path.empty() || !s_netplay->make_state_path.empty())
@@ -3523,9 +3549,9 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		}
 	}
 
-	if (!s_netplay_digest.empty() && !s_netplay_replay)
+	if ((!s_netplay_digest.empty() || s_netplay_test_caches) && !s_netplay_replay)
 	{
-		ReportStartupError(QStringLiteral("Error"), QStringLiteral("-netplay-digest goes with -netplay-replay."));
+		ReportStartupError(QStringLiteral("Error"), QStringLiteral("-netplay-digest and -netplay-test go with -netplay-replay."));
 		return false;
 	}
 	if (s_netplay_digest_detail && s_netplay_digest.empty())

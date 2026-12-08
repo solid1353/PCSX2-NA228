@@ -85,6 +85,9 @@ namespace Netplay
 		// With digest_path, at this frame `<digest_path>.<frame>.blocks` also gets a hash of each 64 KB block of EE and
 		// IOP RAM.
 		std::optional<u32> digest_detail_frame;
+		// For the rollback proof, with a replay: at the frame boundaries this seed picks, about one in sixty, every
+		// recompiler cache is cleared, as a state load clears them.
+		std::optional<u64> test_caches_seed;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room
