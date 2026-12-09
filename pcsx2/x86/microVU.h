@@ -150,6 +150,7 @@ private:
 
 public:
 	inline int getFullListCount() const { return fListI; }
+	inline int getBlockCount() const { return qListI + fListI; }
 	microBlockManager()
 	{
 		qListI = fListI = 0;

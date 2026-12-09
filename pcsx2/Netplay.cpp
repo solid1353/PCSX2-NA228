@@ -71,7 +71,7 @@
 // How much of a recompiler's code buffer is in use, and its size: the EE's, the IOP's and each microVU's.
 extern void recCodeUsage(size_t& used, size_t& size);
 extern void iopRecCodeUsage(size_t& used, size_t& size);
-extern void mVUCodeUsage(int vu, size_t& used, size_t& size);
+extern void mVUCodeUsage(int vu, size_t& used, size_t& size, int& programs, int& blocks);
 #endif
 
 namespace Netplay
@@ -1936,14 +1936,17 @@ namespace Netplay
 			if (s_digest_file)
 			{
 				size_t used[4], size[4];
+				int programs[2], blocks[2];
 				recCodeUsage(used[0], size[0]);
 				iopRecCodeUsage(used[1], size[1]);
-				mVUCodeUsage(0, used[2], size[2]);
-				mVUCodeUsage(1, used[3], size[3]);
+				mVUCodeUsage(0, used[2], size[2], programs[0], blocks[0]);
+				mVUCodeUsage(1, used[3], size[3], programs[1], blocks[1]);
 				const auto mb = [](size_t bytes) { return static_cast<double>(bytes) / _1mb; };
 				Console.WriteLnFmt("Netplay: recompiled code at the replay's end: EE {:.2f} of {:.0f} MB, IOP {:.2f} of {:.0f} MB, "
-								   "VU0 {:.2f} of {:.0f} MB, VU1 {:.2f} of {:.0f} MB.",
-					mb(used[0]), mb(size[0]), mb(used[1]), mb(size[1]), mb(used[2]), mb(size[2]), mb(used[3]), mb(size[3]));
+								   "VU0 {:.2f} of {:.0f} MB in {} programs and {} blocks, "
+								   "VU1 {:.2f} of {:.0f} MB in {} programs and {} blocks.",
+					mb(used[0]), mb(size[0]), mb(used[1]), mb(size[1]), mb(used[2]), mb(size[2]), programs[0], blocks[0],
+					mb(used[3]), mb(size[3]), programs[1], blocks[1]);
 			}
 #endif
 			End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));

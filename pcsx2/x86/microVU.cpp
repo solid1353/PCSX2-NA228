@@ -436,12 +436,33 @@ void recMicroVU1::ResumeXGkick()
 	((mVUrecCallXG)microVU1.startFunctXG)();
 }
 
-// How much of a VU's code buffer is in use, and how much there is before a reset.
-void mVUCodeUsage(int vu, size_t& used, size_t& size)
+// How much of a VU's code buffer is in use, how much there is before a reset, and how many programs and blocks
+// that code is.
+void mVUCodeUsage(int vu, size_t& used, size_t& size, int& programs, int& blocks)
 {
+	// The VU1 thread compiles into VU1's lists.
+	if (vu && THREAD_VU1)
+		vu1Thread.WaitVU();
+
 	const microVU& mVU = vu ? microVU1 : microVU0;
 	used = mVU.prog.x86ptr ? static_cast<size_t>(mVU.prog.x86ptr - mVU.cache) : 0;
 	size = mVU.prog.x86end ? static_cast<size_t>(mVU.prog.x86end - mVU.cache) : 0;
+	programs = 0;
+	blocks = 0;
+	for (u32 i = 0; i < (mVU.progSize / 2); i++)
+	{
+		if (!mVU.prog.prog[i])
+			continue;
+		for (const microProgram* prog : *mVU.prog.prog[i])
+		{
+			programs++;
+			for (u32 j = 0; j < (mVU.progSize / 2); j++)
+			{
+				if (prog->block[j])
+					blocks += prog->block[j]->getBlockCount();
+			}
+		}
+	}
 }
 
 void mVUDigestLpState(StateDigest& digest, int vu)
