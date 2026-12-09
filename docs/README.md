@@ -31,9 +31,9 @@ allows, it behaves as these documents describe.
 
 On Windows the build writes two programs from one link: the app's
 `pcsx2-qtx64-avx2.exe`, with the NA2.28 icon, and the research copy
-`pcsx2-qtx64-avx2-dev.exe`, with PCSX2's icon and a mark that lets it run
-without the app (`common/vsprops/ResearchCopy.targets`). Each shows its own
-icon on its file, its windows and the taskbar. Started without
+`pcsx2-qtx64-avx2-dev.exe`, named PCSX2, with PCSX2's icon and a mark that lets
+it run without the app (`common/vsprops/ResearchCopy.targets`). Each shows its
+own name and icon on its file, its windows and the taskbar. Started without
 `-na228-app`, the app's program refuses to run. On macOS one bundle, with the
 NA2.28 icon, serves both.
 
