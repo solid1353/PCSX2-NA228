@@ -1048,8 +1048,17 @@ void* GSAllocateWrappedMemory(size_t size, size_t repeat)
 {
 	pxAssert(s_shm_fd == -1);
 
-	const char* file_name = "/GS.mem";
-	s_shm_fd = shm_open(file_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+	// Parallel instances can overlap before shm_unlink. A reused PID may also have a stale name.
+	const unsigned pid = static_cast<unsigned>(getpid());
+	char file_name[32];
+	for (unsigned attempt = 0; attempt < 8; attempt++)
+	{
+		std::snprintf(file_name, sizeof(file_name), "/GS.%u.%u", pid, attempt);
+		s_shm_fd = shm_open(file_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+		if (s_shm_fd != -1 || errno != EEXIST)
+			break;
+	}
+
 	if (s_shm_fd != -1)
 	{
 		shm_unlink(file_name); // file is deleted but descriptor is still open
