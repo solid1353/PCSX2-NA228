@@ -7,8 +7,8 @@
 
 #include <algorithm>
 
-RollbackCore::RollbackCore(Execute execute, PublishCheck publish)
-	: m_execute(execute), m_publish(publish)
+RollbackCore::RollbackCore(Execute execute, PublishCheck publish, u32 capacity)
+	: m_snapshots(capacity), m_execute(execute), m_publish(publish)
 {
 }
 
@@ -16,7 +16,7 @@ RollbackCore::Correction RollbackCore::Correct(u32 frame, const Inputs& inputs)
 {
 	if (frame >= m_frame)
 		return Correction::Unplayed;
-	if (m_frame - frame > CAPACITY)
+	if (m_frame - frame > m_snapshots.Capacity())
 		return Correction::OutsideRing;
 	if (frame < m_requested)
 		return Correction::Confirmed;
@@ -60,32 +60,55 @@ bool RollbackCore::Capture()
 	return m_captured;
 }
 
-bool RollbackCore::Run(Entry& entry, bool repeated)
+bool RollbackCore::BeginFrame(const Inputs& inputs)
 {
-	entry.check.reset();
-	if (entry.frame != m_frame || !m_execute(m_frame, entry.inputs, repeated, entry.check))
+	if (m_running || m_dirty || m_frame - m_confirmed >= m_snapshots.Capacity() || !Capture())
 		return false;
+	m_log[m_frame % CAPACITY] = {m_frame, inputs, std::nullopt};
+	m_running = true;
+	return true;
+}
+
+bool RollbackCore::FinishFrame(std::optional<u64> check)
+{
+	if (!m_running)
+		return false;
+	m_log[m_frame % CAPACITY].check = check;
+	m_running = false;
 	m_frame++;
 	m_captured = false;
+	Publish();
+	return true;
+}
+
+bool RollbackCore::Run(Entry& entry, bool repeated)
+{
+	std::optional<u64> check;
+	m_running = true;
+	if (entry.frame != m_frame || !m_execute(m_frame, entry.inputs, repeated, check) || !FinishFrame(check))
+		return false;
 	if (repeated)
 		m_repeated++;
-	Publish();
 
 	// At full depth the next boundary aliases the oldest unconfirmed input.
 	// Keep that input's snapshot until a confirmation makes room for this one.
-	return m_frame - m_confirmed == CAPACITY || Capture();
+	return m_frame - m_confirmed == m_snapshots.Capacity() || Capture();
 }
 
 bool RollbackCore::Advance(const std::optional<Inputs>& inputs)
 {
+	if (m_running)
+		return false;
 	if (m_dirty)
 	{
 		const u32 end = m_frame;
 		const u32 first = *m_dirty;
+		Depth& depth = m_depths[end - first - 1];
 		const auto start = Common::Timer::GetCurrentValue();
 		if (!m_snapshots.Restore(first))
 			return false;
 		m_restored++;
+		depth.restored++;
 		m_frame = first;
 		m_captured = true;
 		m_dirty.reset();
@@ -93,22 +116,19 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs)
 		{
 			if (!Run(m_log[m_frame % CAPACITY], true))
 				return false;
+			depth.repeated++;
 		}
-		m_correction_time[end - first - 1].Add(first, start);
+		depth.timing.Add(first, start);
 	}
 
 	if (!inputs)
 		return true;
-	if (m_frame - m_confirmed >= CAPACITY || !Capture())
-		return false;
-	Entry& entry = m_log[m_frame % CAPACITY];
-	entry = {m_frame, *inputs, std::nullopt};
-	return Run(entry, false);
+	return BeginFrame(*inputs) && Run(m_log[m_frame % CAPACITY], false);
 }
 
 bool RollbackCore::ReturnToConfirmed()
 {
-	if (m_dirty || m_confirmed != m_requested)
+	if (m_running || m_dirty || m_confirmed != m_requested)
 		return false;
 	if (m_frame == m_confirmed)
 		return true;
@@ -124,7 +144,7 @@ void RollbackCore::ReportMetrics() const
 	m_snapshots.ReportMetrics();
 	for (u32 depth = 1; depth <= CAPACITY; depth++)
 	{
-		const auto& timing = m_correction_time[depth - 1];
+		const auto& timing = AtDepth(depth).timing;
 		if (timing.count)
 			timing.Report(fmt::format("correction_depth_{}", depth).c_str());
 	}

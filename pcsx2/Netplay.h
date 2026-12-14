@@ -14,21 +14,13 @@
 struct Pcsx2Config;
 class SettingsInterface;
 
-// Delay-based lockstep netplay between two PCs. The host opens a room on the matchmaking server and waits, without
-// running the game, until a guest joins with the room's code; the server passes each PC's connection details to the
-// other, and the two connect through their routers with ICE (libjuice, with Cloudflare's STUN, and Cloudflare's TURN
-// relay when a direct path fails). Each checks that the other has the same emulator build, game, BIOS and starting state, the host
-// picks the input delay from the ping it measures, and both boot the game from power-on, or both load the same savestate. From the first VSync, both
-// send their own pad input for the frame `input_delay` VSyncs ahead, wait for the other's input for the current frame,
-// then run it with the host's input in pad 1 and the guest's in pad 2. During the match the host raises the delay when
-// frames keep waiting and lowers it when the ping allows, and the guest follows; the delay only decides how early each
-// input is sent, never what a frame gets. Both games stay identical because both run
-// every frame with the same inputs from the same start, with no memory cards and no other savestates; every 2 seconds
-// both compare a checksum of EE and IOP RAM, and the first difference ends the match.
+// Two PCs connect through ICE and agree on the emulator, game, BIOS and starting state.
+// A live match sends each input a fixed number of frames ahead. It predicts missing
+// remote input up to a limit and corrects earlier frames before showing the next.
+// Only confirmed inputs and their memory checks reach the recording or the peer's
+// sync comparison. A replay uses the same host and guest pad order as the match.
 namespace Netplay
 {
-	inline constexpr u32 MAX_INPUT_DELAY = 30;
-
 	// The matchmaking server, matchmaking.js in NA228's scripts/online, deployed by `na online deploy`.
 	inline constexpr const char* MATCHMAKING_URL = "https://matchmaking.na228.com";
 
@@ -111,7 +103,7 @@ namespace Netplay
 		// The two PCs pass each other their connection details through the room.
 		Matching,
 		Connecting,
-		// The host times round trips and sets the delay from them.
+		// The host measures the ping before both PCs start.
 		Measuring,
 		// Both PCs are ready, and the game boots.
 		Starting,

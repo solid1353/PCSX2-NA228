@@ -37,8 +37,10 @@ void RollbackSnapshots::Timing::Report(const char* label) const
 		Timer::ConvertValueToMilliseconds(total), longest_frame);
 }
 
-RollbackSnapshots::RollbackSnapshots()
+RollbackSnapshots::RollbackSnapshots(u32 capacity)
+	: m_slots(capacity)
 {
+	pxAssertRel(capacity > 0 && capacity <= CAPACITY, "Invalid rollback ring capacity");
 	// Reserve the possible tails too. Only the live bytes are touched on each pass. The CPU
 	// can own an unfinished packet on each GIF path. The GS can hold a whole transfer and
 	// three buffers of vertices (16-bit indices, at most six indices per vertex).
@@ -62,7 +64,7 @@ RollbackSnapshots::~RollbackSnapshots()
 
 bool RollbackSnapshots::Capture(u32 frame)
 {
-	Slot& slot = m_slots[frame % CAPACITY];
+	Slot& slot = m_slots[frame % Capacity()];
 	const auto start = Timer::GetCurrentValue();
 	// Only the GS touches slot.gs here. Marker order handles reuse even if the GS trails
 	// the CPU by more than a ring. No drain or wait for the renderer in the capture path.
@@ -123,7 +125,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 {
 	FPControlRegisterBackup fp(FPControlRegister::GetCurrent());
 	const auto start = Timer::GetCurrentValue();
-	Slot& slot = m_slots[frame % CAPACITY];
+	Slot& slot = m_slots[frame % Capacity()];
 	if (slot.cpu.frame != frame)
 		return false;
 
@@ -213,7 +215,7 @@ void RollbackSnapshots::ReportMetrics() const
 		used += slot.cpu.high_water + slot.gs.high_water;
 	}
 	Console.WriteLnFmt("Netplay snapshot: slots={} cpu_peak_bytes={} gs_peak_bytes={} ring_used_bytes={} ring_reserved_bytes={}",
-		CAPACITY, cpu, gs, used, (m_cpu_capacity + m_gs_capacity) * CAPACITY);
+		Capacity(), cpu, gs, used, (m_cpu_capacity + m_gs_capacity) * Capacity());
 	m_capture_cpu.Report("capture_cpu");
 	m_capture_gs.Report("capture_gs");
 	m_drain.Report("gs_drain");

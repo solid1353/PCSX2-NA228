@@ -5,6 +5,8 @@
 
 #include "RollbackSnapshot.h"
 
+#include <array>
+
 // A session supplies one frame executor and receives checks only for the confirmed
 // prefix. No knowledge of prediction, packets, input delay or replay scheduling.
 class RollbackCore final
@@ -25,17 +27,29 @@ public:
 		Unplayed,
 	};
 
-	RollbackCore(Execute execute, PublishCheck publish);
+	RollbackCore(Execute execute, PublishCheck publish, u32 capacity = CAPACITY);
 	Correction Correct(u32 frame, const Inputs& inputs);
 	// Inputs strictly before boundary are final. Checks waiting on a correction
 	// become publishable only after the corrected frame actually returns.
 	bool Confirm(u32 boundary);
 	// A session with no further input can finish pending corrections at its current boundary.
 	bool Advance(const std::optional<Inputs>& inputs);
+	// A presented frame runs in the normal dispatcher. Begin after draining any
+	// corrections, then finish at the next returned event test with its VSync check.
+	bool BeginFrame(const Inputs& inputs);
+	bool FinishFrame(std::optional<u64> check);
 
 	u32 Frame() const { return m_frame; }
+	u32 Confirmed() const { return m_confirmed; }
 	u32 Restored() const { return m_restored; }
 	u64 Repeated() const { return m_repeated; }
+	struct Depth
+	{
+		u32 restored = 0;
+		u64 repeated = 0;
+		RollbackSnapshots::Timing timing;
+	};
+	const Depth& AtDepth(u32 depth) const { return m_depths[depth - 1]; }
 	bool ReturnToConfirmed();
 	bool GraphicsCaptured() const { return m_snapshots.GraphicsCaptured(); }
 	void ReportMetrics() const;
@@ -60,7 +74,8 @@ private:
 	u32 m_requested = 0;
 	std::optional<u32> m_dirty;
 	bool m_captured = false;
+	bool m_running = false;
 	u32 m_restored = 0;
 	u64 m_repeated = 0;
-	std::array<RollbackSnapshots::Timing, CAPACITY> m_correction_time = {};
+	std::array<Depth, CAPACITY> m_depths = {};
 };

@@ -6,9 +6,9 @@
 #include "common/Pcsx2Defs.h"
 #include "common/Timer.h"
 
-#include <array>
 #include <memory>
 #include <optional>
+#include <vector>
 
 // CPU-owned ring. The GS owns each graphics half until the queue drains. A slot is identified
 // by its full frame number on both threads, not just its position in the ring.
@@ -16,7 +16,7 @@ class RollbackSnapshots final
 {
 public:
 	static constexpr u32 CAPACITY = 8;
-	RollbackSnapshots();
+	explicit RollbackSnapshots(u32 capacity = CAPACITY);
 	~RollbackSnapshots();
 
 	bool Capture(u32 frame);
@@ -29,6 +29,7 @@ public:
 	void ReportMetrics() const;
 	// Query only after the final GS queue drain.
 	bool GraphicsCaptured() const { return !m_graphics_error; }
+	u32 Capacity() const { return static_cast<u32>(m_slots.size()); }
 
 	using Timer = Common::Timer;
 	struct Timing
@@ -61,7 +62,7 @@ private:
 	};
 
 	bool Restore(u32 frame, Evidence* proof, bool positioning = false);
-	std::array<Slot, CAPACITY> m_slots;
+	std::vector<Slot> m_slots;
 	size_t m_cpu_capacity;
 	size_t m_gs_capacity;
 	bool m_graphics_error = false;
