@@ -234,7 +234,7 @@ struct RingCmdPacket_Vsync
 	GSRegSIGBLID siglblid;
 
 	// must be 16 byte aligned
-	u32 registers_written;
+	u32 flags;
 	u32 pad[3];
 };
 
@@ -253,7 +253,8 @@ void MTGS::PostVsyncStart(bool registers_written)
 	remainder[0] = GSCSRr;
 	remainder[1] = GSIMR._u32;
 	(GSRegSIGBLID&)remainder[2] = GSSIGLBLID;
-	remainder[4] = static_cast<u32>(registers_written);
+	// The CPU may be several frames ahead by the time the GS consumes this packet.
+	remainder[4] = static_cast<u32>(registers_written) | (Netplay::IsSilentFrame() ? 2u : 0u);
 	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
 
 	SendDataPacket();
@@ -514,7 +515,7 @@ void MTGS::MainLoop()
 							((GSRegSIGBLID&)RingBuffer.Regs[0x1080]) = (GSRegSIGBLID&)remainder[2];
 
 							// CSR & 0x2000; is the pageflip id.
-							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, remainder[4] != 0);
+							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (remainder[4] & 1) != 0, (remainder[4] & 2) != 0);
 
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))

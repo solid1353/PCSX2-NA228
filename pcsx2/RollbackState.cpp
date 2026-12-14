@@ -232,9 +232,6 @@ void TransferConsole(RollbackState& state)
 	state.AddValue(AllowParams2);
 	state.AddValue(configParams1);
 	state.AddValue(configParams2);
-	state.AddValue(g_eeloadMain);
-	state.AddValue(g_eeloadExec);
-	state.AddValue(g_osdsys_str);
 	vmBootState(state);
 	// The BIOS uses instant DMA. At ELF entry this game also changes both VU clamp
 	// modes. Only that transition can change the session's locked CPU configuration.
@@ -253,6 +250,12 @@ void TransferConsole(RollbackState& state)
 	state.AddValue(EEsCycle);
 	state.AddValue(EEoCycle);
 	state.AddValue(PSXCLK);
+	if (state.Digest())
+	{
+		// Also compare the two clocks independently of the layout of the native registers.
+		state.AddValue(cpuRegs.cycle);
+		state.AddValue(psxRegs.cycle);
+	}
 
 	state.Begin("ee_counters");
 	rcntState(state);

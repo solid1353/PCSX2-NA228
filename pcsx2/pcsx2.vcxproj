@@ -428,6 +428,7 @@
     <ClCompile Include="StateDigest.cpp" />
     <ClCompile Include="RollbackState.cpp" />
     <ClCompile Include="RollbackSnapshot.cpp" />
+    <ClCompile Include="RollbackCore.cpp" />
     <ClCompile Include="GS\GSRollback.cpp" />
     <ClCompile Include="SourceLog.cpp" />
     <ClCompile Include="Elfheader.cpp" />
@@ -901,6 +902,7 @@
     <ClInclude Include="StateDigest.h" />
     <ClInclude Include="RollbackState.h" />
     <ClInclude Include="RollbackSnapshot.h" />
+    <ClInclude Include="RollbackCore.h" />
     <ClInclude Include="Counters.h" />
     <ClInclude Include="Dmac.h" />
     <ClInclude Include="Hardware.h" />

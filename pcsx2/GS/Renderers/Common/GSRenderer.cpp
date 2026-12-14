@@ -599,7 +599,7 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
-void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
+void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool silent)
 {
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -625,7 +625,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	const bool fb_sprite_frame = (fb_sprite_blits > 0);
 
 	bool skip_frame = false;
-	if (GSConfig.SkipDuplicateFrames && !GSCapture::IsCapturingVideo())
+	if (!silent && GSConfig.SkipDuplicateFrames && !GSCapture::IsCapturingVideo())
 	{
 		bool is_unique_frame;
 		switch (PerformanceMetrics::GetInternalFPSMethod())
@@ -653,7 +653,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	}
 
 	const bool blank_frame = !Merge(field);
-	if (m_replay_capture_start)
+	if (!silent && m_replay_capture_start)
 	{
 		// Merge has established this selected frame's internal size, even at counter zero.
 		std::function<void()> callback = std::move(m_replay_capture_start);
@@ -663,6 +663,22 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 
 	m_last_draw_n = s_n;
 	m_last_transfer_n = s_transfer_n;
+	if (silent)
+	{
+		// Process the draw, display merge and render queue as usual. The host sees
+		// neither a presentation nor a capture, including any queued screenshot.
+		if (!idle_frame)
+			g_gs_device->AgePool();
+		g_perfmon.EndFrame(idle_frame);
+		g_gs_device->SubmitWithoutPresent();
+		// RecordRecentGSDumpFrame normally also finishes buffered draws and
+		// updates the live GIF tags. Keep those effects without serializing an
+		// internal frame or appending its packets to an old capture indefinitely.
+		m_recent_gs_dump_frames.clear();
+		if (EmuConfig.SaveStateGSDump)
+			PrepareDumpState();
+		return;
+	}
 
 	// Skip presentation when running uncapped while vsync is on.
 	if (skip_frame || g_gs_device->ShouldSkipPresentingFrame())

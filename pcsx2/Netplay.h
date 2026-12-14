@@ -87,6 +87,9 @@ namespace Netplay
 		std::optional<u32> digest_detail_frame;
 		// In the restore proof, save and restore the whole console before each pair of replay inputs.
 		bool test_restore = false;
+		// In a rollback replay, depth sweeps up to this limit and the seed varies both pads.
+		u32 rollback_cap = 0;
+		u64 rollback_seed = 0;
 		// For the rollback proof, with a replay: at the frame boundaries this seed picks, one in test_caches_odds,
 		// recompiler caches are cleared, as a state load clears them. test_caches_parts names which, a letter each:
 		// e the EE's with its page tracking, b the EE's blocks alone, as a restore of some pages would leave the
@@ -230,7 +233,12 @@ namespace Netplay
 
 	/// Runs on the CPU thread at each frame boundary of a session: the CPU loop left as the event test that held a VSync
 	/// returned. The snapshot precedes both pad writes. The CPU then goes on exactly where it left.
-	void AtFrameBoundary();
+	/// Returns true if the session has already run or finished the frame.
+	bool AtFrameBoundary();
+
+	/// CPU-thread frame executed internally by the rollback core, with no host side effects.
+	bool IsSilentFrame();
+	void OnSilentVSync();
 
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
 	/// as it does when its code buffer is full. Each asks where it checks its buffer.

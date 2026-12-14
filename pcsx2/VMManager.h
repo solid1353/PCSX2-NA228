@@ -405,6 +405,8 @@ namespace VMManager
 		void CancelFrameAdvanceHotkeyHold();
 		void VSyncOnCPUThread();
 		void PollInputOnCPUThread();
+		/// Execute one complete internal frame from a returned event test, consuming its boundary.
+		bool ExecuteRollbackFrame();
 	} // namespace Internal
 } // namespace VMManager
 

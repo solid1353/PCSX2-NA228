@@ -7,13 +7,14 @@
 #include "CDVD/CDVDcommon.h"
 #include "CDVD/IsoReader.h"
 #include "Config.h"
+#include "Counters.h"
 #include "Host.h"
 #include "MemoryTypes.h"
 #include "MTGS.h"
 #include "NA228Detection.h"
 #include "R3000A.h"
 #include "R5900.h"
-#include "RollbackSnapshot.h"
+#include "RollbackCore.h"
 #include "StateDigest.h"
 #include "Vif_Dynarec.h"
 #include "VUmicro.h"
@@ -81,7 +82,8 @@ namespace Netplay
 
 
 	// One pad's state, in the 18-byte layout input recordings use (InputRecordingFile::writePadData).
-	using Input = std::array<u8, 18>;
+	using Input = RollbackCore::Input;
+	using Inputs = RollbackCore::Inputs;
 
 	// Every packet starts with magic, version, the sender's input delay, an input count and its type. During a match
 	// the host's delay is the one both use, and the guest takes it from the host's packets.
@@ -360,8 +362,33 @@ namespace Netplay
 	static std::map<u32, u64> s_replay_checks;
 	// The rollback proof's digest of each frame, while a replay writes one.
 	static std::FILE* s_digest_file = nullptr;
+	static std::FILE* s_end_digest_file = nullptr;
+	static bool s_terminal_pending = false;
 	static std::unique_ptr<StateDigest> s_state_digest;
 	static std::unique_ptr<RollbackSnapshots> s_snapshots;
+	static u32 s_replay_checks_matched = 0;
+	static void CheckReplayVSync(u32 frame, u64 checksum);
+	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, bool repeated, std::optional<u64>& check);
+
+	struct RollbackReplay
+	{
+		RollbackCore core{ExecuteSilentFrame, CheckReplayVSync};
+		u32 trials = 0;
+		u32 full = 0;
+		u32 changed = 0;
+		u64 wrong = 0;
+		u64 corrected = 0;
+		bool rejected = false;
+	};
+	static std::unique_ptr<RollbackReplay> s_rollback;
+
+	struct SilentFrame
+	{
+		u32 frame;
+		std::optional<u64>& check;
+		u32 vsyncs = 0;
+	};
+	static thread_local SilentFrame* s_internal = nullptr;
 	// Whether a replay that writes a digest has logged a sync check that came out differently.
 	static bool s_replay_check_differed = false;
 	// How often each recompiler has asked TestCacheFull this session: the cache test's seed picks by it.
@@ -443,6 +470,17 @@ namespace Netplay
 	{
 		PadData(0, 0, pad1).OverrideActualController();
 		PadData(1, 0, pad2).OverrideActualController();
+	}
+
+	static void RecordInputs(u32 frame, const Inputs& inputs)
+	{
+		// InputRecordingFile seeks by frame and port, so a correction replaces the
+		// pair already there. A replay has no writer and never edits its own source.
+		if (s_recording)
+		{
+			s_recording->writePadData(frame, PadData(0, 0, inputs[0]));
+			s_recording->writePadData(frame, PadData(1, 0, inputs[1]));
+		}
 	}
 
 	// The delay a round trip needs: half of it, in VSyncs, and one more for slack.
@@ -1808,7 +1846,14 @@ namespace Netplay
 			std::fclose(s_digest_file);
 			s_digest_file = nullptr;
 		}
+		if (s_end_digest_file)
+		{
+			std::fclose(s_end_digest_file);
+			s_end_digest_file = nullptr;
+		}
+		s_terminal_pending = false;
 		s_snapshots.reset();
+		s_rollback.reset();
 		s_state_digest.reset();
 	}
 
@@ -1858,6 +1903,7 @@ namespace Netplay
 		s_replay_frames = replay->getTotalFrames();
 		s_replay_checks.clear();
 		s_replay_check_differed = false;
+		s_replay_checks_matched = 0;
 		if (std::FILE* checks = FileSystem::OpenCFile((s_config.replay_path + ".sync").c_str(), "rb"))
 		{
 			unsigned frame = 0;
@@ -1868,9 +1914,13 @@ namespace Netplay
 		}
 		if (!s_config.digest_path.empty())
 		{
-			s_digest_file = FileSystem::OpenCFile(s_config.digest_path.c_str(), "wb");
-			if (!s_digest_file)
+			s_digest_file = FileSystem::OpenSharedCFile(s_config.digest_path.c_str(), "wb", FileSystem::FileShareMode::DenyWrite);
+			const bool endpoints = !s_config.test_restore && !s_config.test_caches_seed;
+			if (endpoints && s_digest_file)
+				s_end_digest_file = FileSystem::OpenSharedCFile((s_config.digest_path + ".ends").c_str(), "wb", FileSystem::FileShareMode::DenyWrite);
+			if (!s_digest_file || (endpoints && !s_end_digest_file))
 			{
+				CloseDigest();
 				SetSessionError("digest_unwritable", "the digest could not be written");
 				return;
 			}
@@ -1893,6 +1943,87 @@ namespace Netplay
 		s_room.stage = Stage::Starting;
 		s_room.status = "Starting the replay...";
 		s_room.ready = true;
+	}
+
+	static void CheckReplayVSync(u32 frame, u64 checksum)
+	{
+		const auto check = s_replay_checks.find(frame);
+		if (check == s_replay_checks.end())
+			return;
+		if (check->second == checksum)
+		{
+			s_replay_checks_matched++;
+			return;
+		}
+		if (!s_digest_file)
+		{
+			EndAtVSync("replay_differs", TRANSLATE_NOOP("Netplay", "the replay no longer matches the match at VSync {}"), frame);
+			return;
+		}
+		if (!s_replay_check_differed)
+		{
+			s_replay_check_differed = true;
+			Console.WarningFmt("Netplay: the replay's sync check at VSync {} differs from the match's; it goes on, since it writes a digest.", frame);
+		}
+	}
+
+	static void FinishReplay()
+	{
+#ifdef _M_X86
+		// For the rollback proof: what the recompilers hold after the whole replay, since blocks that overlap and
+		// microVU blocks matched on their whole entry state take more code.
+		if (s_digest_file)
+		{
+			size_t used[4], size[4];
+			int programs[2], blocks[2];
+			recCodeUsage(used[0], size[0]);
+			iopRecCodeUsage(used[1], size[1]);
+			mVUCodeUsage(0, used[2], size[2], programs[0], blocks[0]);
+			mVUCodeUsage(1, used[3], size[3], programs[1], blocks[1]);
+			const auto mb = [](size_t bytes) { return static_cast<double>(bytes) / _1mb; };
+			Console.WriteLnFmt("Netplay: recompiled code at the replay's end: EE {:.2f} of {:.0f} MB, IOP {:.2f} of {:.0f} MB, "
+							   "VU0 {:.2f} of {:.0f} MB in {} programs and {} blocks, "
+							   "VU1 {:.2f} of {:.0f} MB in {} programs and {} blocks.",
+				mb(used[0]), mb(size[0]), mb(used[1]), mb(size[1]), mb(used[2]), mb(size[2]), programs[0], blocks[0],
+				mb(used[3]), mb(size[3]), programs[1], blocks[1]);
+		}
+#endif
+		if (s_digest_file)
+		{
+			MTGS::WaitGS(false);
+			// The very last endpoint can have a queued capture and no subsequent restore.
+			if (s_rollback && !s_rollback->core.GraphicsCaptured())
+			{
+				End("rollback_failed", TRANSLATE_NOOP("Netplay", "a rollback graphics snapshot did not fit"));
+				VMManager::SetPaused(true);
+				return;
+			}
+			Console.WriteLnFmt("Netplay: replay sync checks matched={}", s_replay_checks_matched);
+		}
+		if (s_snapshots)
+			s_snapshots->ReportProof(s_replay_frames);
+		if (s_rollback)
+		{
+			const RollbackReplay& replay = *s_rollback;
+			replay.core.ReportMetrics();
+			Console.WriteLnFmt("Netplay proof: rollback frames={} trials={} wrong={} corrected={} restored={} resimulated={} full={} rejected={} changed={}",
+				s_replay_frames, replay.trials, replay.wrong, replay.corrected, replay.core.Restored(), replay.core.Repeated(),
+				replay.full, static_cast<int>(replay.rejected), replay.changed);
+		}
+		End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
+		VMManager::SetPaused(true);
+	}
+
+	static bool ReadReplayInputs(u32 frame, Inputs& inputs)
+	{
+		for (u32 port = 0; port < 2; port++)
+		{
+			const std::optional<PadData> pad = s_replay->readPadData(frame, port, 0);
+			if (!pad && s_digest_file)
+				return false;
+			inputs[port] = pad ? pad->ToArray() : PadData(port, 0).ToArray();
+		}
+		return true;
 	}
 
 	// One frame of a replay: the sync check due, then the pair of inputs for the next boundary.
@@ -1919,64 +2050,28 @@ namespace Netplay
 			s_stats.speed_percent = PerformanceMetrics::GetSpeed();
 		}
 
-		if (s_frame % CHECK_INTERVAL == 0)
+		// During the exercise, only frame zero arrives here via the ordinary VSync.
+		// All later checks are sampled at the corrected VSync and published by Confirm.
+		if ((!s_rollback || s_frame == 0) && s_frame % CHECK_INTERVAL == 0)
 		{
-			const u64 checksum = MemoryChecksum(s_local_blocks[0]);
-			if (const auto check = s_replay_checks.find(s_frame); check != s_replay_checks.end() && check->second != checksum)
-			{
-				if (!s_digest_file)
-				{
-					EndAtVSync("replay_differs", TRANSLATE_NOOP("Netplay", "the replay no longer matches the match at VSync {}"), s_frame);
-					return;
-				}
-				if (!s_replay_check_differed)
-				{
-					s_replay_check_differed = true;
-					Console.WarningFmt("Netplay: the replay's sync check at VSync {} differs from the match's; it goes on, since it writes a digest.", s_frame);
-				}
-			}
+			CheckReplayVSync(s_frame, MemoryChecksum(s_local_blocks[0]));
+			if (!IsActive())
+				return;
 		}
 		if (s_frame >= s_replay_frames)
 		{
-#ifdef _M_X86
-			// For the rollback proof: what the recompilers hold after the whole replay, since blocks that overlap and
-			// microVU blocks matched on their whole entry state take more code.
-			if (s_digest_file)
-			{
-				size_t used[4], size[4];
-				int programs[2], blocks[2];
-				recCodeUsage(used[0], size[0]);
-				iopRecCodeUsage(used[1], size[1]);
-				mVUCodeUsage(0, used[2], size[2], programs[0], blocks[0]);
-				mVUCodeUsage(1, used[3], size[3], programs[1], blocks[1]);
-				const auto mb = [](size_t bytes) { return static_cast<double>(bytes) / _1mb; };
-				Console.WriteLnFmt("Netplay: recompiled code at the replay's end: EE {:.2f} of {:.0f} MB, IOP {:.2f} of {:.0f} MB, "
-								   "VU0 {:.2f} of {:.0f} MB in {} programs and {} blocks, "
-								   "VU1 {:.2f} of {:.0f} MB in {} programs and {} blocks.",
-					mb(used[0]), mb(size[0]), mb(used[1]), mb(size[1]), mb(used[2]), mb(size[2]), programs[0], blocks[0],
-					mb(used[3]), mb(size[3]), programs[1], blocks[1]);
-			}
-#endif
-			if (s_snapshots)
-			{
-				MTGS::WaitGS(false);
-				s_snapshots->ReportProof(s_replay_frames);
-			}
-			End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
-			// The replay stops on its last frame, paused as the player pauses a game, as an input recording's playback
-			// does at its end: the player can look, close it, or resume, and the game plays on from there.
-			VMManager::SetPaused(true);
+			// A straight digest needs the real post-event boundary for the last input.
+			// A correction trial has already reached it in ExecuteRollbackFrame.
+			if (s_end_digest_file && !s_rollback)
+				s_terminal_pending = true;
+			else
+				FinishReplay();
 			return;
 		}
-		for (u32 port = 0; port < 2; port++)
+		if (!ReadReplayInputs(s_frame, s_pending_inputs))
 		{
-			const std::optional<PadData> pad = s_replay->readPadData(s_frame, port, 0);
-			if (!pad && s_digest_file)
-			{
-				EndAtVSync("replay_incomplete", TRANSLATE_NOOP("Netplay", "the replay is missing input at VSync {}"), s_frame);
-				return;
-			}
-			s_pending_inputs[port] = pad ? pad->ToArray() : PadData(port, 0).ToArray();
+			EndAtVSync("replay_incomplete", TRANSLATE_NOOP("Netplay", "the replay is missing input at VSync {}"), s_frame);
+			return;
 		}
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
@@ -2203,11 +2298,7 @@ namespace Netplay
 		const Input& pad1 = s_config.host ? local : remote;
 		const Input& pad2 = s_config.host ? remote : local;
 		s_pending_inputs = {pad1, pad2};
-		if (s_recording)
-		{
-			s_recording->writePadData(s_frame, PadData(0, 0, pad1));
-			s_recording->writePadData(s_frame, PadData(1, 0, pad2));
-		}
+		RecordInputs(s_frame, s_pending_inputs);
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
 	}
@@ -2527,6 +2618,51 @@ namespace Netplay
 		s_offline_frame.store(frame + 1, std::memory_order_release);
 	}
 
+	bool IsSilentFrame()
+	{
+		return s_internal != nullptr;
+	}
+
+	static void WritePlayerNames()
+	{
+		NA228Detection::WritePlayerNames(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam), s_player_names);
+	}
+
+	void OnSilentVSync()
+	{
+		// The match sampled its check here, before the VBlank interrupt and the
+		// remainder of the event test. Store a candidate with this execution only.
+		WritePlayerNames();
+		s_internal->vsyncs++;
+		if ((s_internal->frame + 1) % CHECK_INTERVAL == 0)
+			s_internal->check = MemoryChecksum(s_local_blocks[0]);
+	}
+
+	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, bool repeated, std::optional<u64>& check)
+	{
+		SetBothPads(inputs[0], inputs[1]);
+		for (u32 port = 0; port < inputs.size(); port++)
+		{
+			// Read back the live pads. A different pair in the log alone proves nothing.
+			if (PadData(port, 0).ToArray() != inputs[port])
+			{
+				Console.ErrorFmt("Netplay: {} pad {} did not apply at frame {}.", repeated ? "corrected" : "wrong", port, frame);
+				return false;
+			}
+		}
+		RecordInputs(frame, inputs);
+		SilentFrame current{frame, check};
+		s_internal = &current;
+		const bool reached = VMManager::Internal::ExecuteRollbackFrame();
+		s_internal = nullptr;
+		if (!reached || current.vsyncs != 1)
+		{
+			Console.ErrorFmt("Netplay: internal frame {} reached={} vsyncs={}.", frame, reached, current.vsyncs);
+			return false;
+		}
+		return true;
+	}
+
 	void OnVSync()
 	{
 		if (!IsActive())
@@ -2538,7 +2674,7 @@ namespace Netplay
 		{
 			// The players' names, at the same VSyncs on both PCs, which find 228.BIN loaded at the same VSyncs, so
 			// their games stay alike.
-			NA228Detection::WritePlayerNames(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam), s_player_names);
+			WritePlayerNames();
 			if (s_replay)
 				ReplayFrame();
 			else if (s_making_state)
@@ -2558,6 +2694,8 @@ namespace Netplay
 		s_offline_frame.store(0, std::memory_order_release);
 		if (IsActive() && s_config.test_restore && s_digest_file)
 			s_snapshots = std::make_unique<RollbackSnapshots>();
+		if (IsActive() && s_config.rollback_cap && s_digest_file)
+			s_rollback = std::make_unique<RollbackReplay>();
 		if (!IsActive() || s_config.held_pad.size() != std::tuple_size_v<Input>)
 			return;
 		// For a test: what a controller the player touched while the match connected leaves in pad 1.
@@ -2581,21 +2719,25 @@ namespace Netplay
 
 	// A line of the digest for the frame that starts here, and at its detail frame the hash of each 64 KB block of EE
 	// and IOP RAM.
-	static void WriteDigest(u32 frame)
+	static void WriteDigest(u32 frame, std::optional<u32> endpoint = std::nullopt)
 	{
 		DigestConsole(*s_state_digest);
 		// Read both live machines, including after a restore. The GS thread sees this
 		// marker after the matching VSync and before any packets from the next frame.
-		MTGS::RunOnGSThread([frame, file = s_digest_file, cpu = s_state_digest->TakeLine()]() {
+		std::FILE* file = endpoint ? s_end_digest_file : s_digest_file;
+		MTGS::RunOnGSThread([frame, endpoint, file, cpu = s_state_digest->TakeLine()]() {
 			StateDigest gs;
 			DigestGraphics(gs);
-			std::fprintf(file, "%u %s %s\n", frame, cpu.c_str(), gs.TakeLine().c_str());
+			if (endpoint)
+				std::fprintf(file, "%u %u %s %s\n", frame, *endpoint, cpu.c_str(), gs.TakeLine().c_str());
+			else
+				std::fprintf(file, "%u %s %s\n", frame, cpu.c_str(), gs.TakeLine().c_str());
 			std::fflush(file);
 		});
 
 		if (s_config.digest_detail_frame != frame)
 			return;
-		const std::string path = fmt::format("{}.{}.blocks", s_config.digest_path, frame);
+		const std::string path = fmt::format("{}{}.{}.blocks", s_config.digest_path, (endpoint && s_rollback) ? ".ends" : "", frame);
 		std::FILE* blocks = FileSystem::OpenCFile(path.c_str(), "wb");
 		if (!blocks)
 		{
@@ -2611,14 +2753,14 @@ namespace Netplay
 
 	void OnGSDownload(u32 bytes)
 	{
-		if (s_gs_download_logged == s_frame)
+		const u32 frame = s_internal ? s_internal->frame + 1 : s_frame;
+		if (s_gs_download_logged == frame)
 			return;
-		s_gs_download_logged = s_frame;
-		// The frame that runs is the one whose inputs the last VSync wrote, s_frame - 1.
-		if (s_frame == 0)
+		s_gs_download_logged = frame;
+		if (frame == 0)
 			Console.WriteLnFmt("Netplay: before frame 0, the console read {} bytes back from the GS, which a session gives as zeros.", bytes);
 		else
-			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", s_frame - 1, bytes);
+			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", frame - 1, bytes);
 	}
 
 	bool TestCacheFullPicked(char recompiler)
@@ -2660,23 +2802,122 @@ namespace Netplay
 		}
 	}
 
-	void AtFrameBoundary()
+	static Inputs WrongInputs(u32 frame, Inputs inputs)
 	{
-		// VSync sampled and counted frame s_frame - 1. Its poll used the pads as host
-		// input scratch. The console still holds the previous frame until both writes below.
-		if (!IsActive() || s_phase != Phase::Playing || s_frame == 0)
-			return;
-		const u32 frame = s_frame - 1;
+		// Invert one face button and its pressure on each pad. Vary the button by
+		// seed, frame and port, even when the real players have released everything.
+		const u64 bits = XXH3_64bits_withSeed(&frame, sizeof(frame), s_config.rollback_seed);
+		for (u32 port = 0; port < inputs.size(); port++)
+		{
+			const u32 face = (bits >> (2 * port)) & 3;
+			const u8 mask = static_cast<u8>(0x10 << face);
+			inputs[port][1] ^= mask;
+			inputs[port][10 + face] = (inputs[port][1] & mask) ? 0 : 0xff;
+		}
+		return inputs;
+	}
 
-		SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
+	static bool RunRollbackTrial(u32 frame)
+	{
+		RollbackReplay& replay = *s_rollback;
+		RollbackCore& core = replay.core;
+		if (core.Frame() != frame || replay.trials != frame || frame >= s_replay_frames)
+			return false;
+		const u32 depth = std::min(1 + frame % s_config.rollback_cap, s_replay_frames - frame);
+		const u32 end = frame + depth;
+		std::array<Inputs, RollbackCore::CAPACITY> real;
+		real[0] = s_pending_inputs;
+		const u32 host_frame = g_FrameCount;
+		for (u32 i = 0; i < depth; i++)
+		{
+			if (i && !ReadReplayInputs(frame + i, real[i]))
+				return false;
+			const Inputs wrong = WrongInputs(frame + i, real[i]);
+			if (wrong[0] == real[i][0] || wrong[1] == real[i][1] || !core.Advance(wrong))
+				return false;
+			replay.wrong++;
+		}
+		if (core.Frame() != end)
+			return false;
+
+		if (!replay.rejected && end > RollbackCore::CAPACITY)
+		{
+			// A real past input, one frame beyond the oldest possible resident slot.
+			if (core.Correct(end - RollbackCore::CAPACITY - 1, real[0]) != RollbackCore::Correction::OutsideRing)
+				return false;
+			replay.rejected = true;
+		}
+		BlockHashes blocks;
+		const u64 wrong_ram = MemoryChecksum(blocks);
+		// Supply the corrections backwards to exercise the earliest-dirty selection.
+		for (u32 i = depth; i != 0; i--)
+		{
+			if (core.Correct(frame + i - 1, real[i - 1]) != RollbackCore::Correction::Changed)
+				return false;
+			replay.corrected++;
+		}
+
+		// Only the first input becomes permanent. Advance must finish the whole
+		// corrected interval before we can examine its endpoint or move back to n+1.
+		const u64 repeated = core.Repeated();
+		if (!core.Confirm(frame + 1) || !core.Advance(std::nullopt) || core.Frame() != end ||
+			core.Repeated() - repeated != depth || core.Restored() != frame + 1)
+			return false;
+		replay.changed += MemoryChecksum(blocks) != wrong_ram;
+		WriteDigest(frame, end);
+		if (!core.ReturnToConfirmed() || core.Frame() != frame + 1)
+			return false;
+
+		g_FrameCount = host_frame + 1;
+		s_applied_inputs = real[0];
+		replay.full += depth == s_config.rollback_cap;
+		replay.trials++;
+		return true;
+	}
+
+	bool AtFrameBoundary()
+	{
+		if (!IsActive() || s_phase != Phase::Playing)
+			return false;
+		if (s_terminal_pending)
+		{
+			SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
+			WriteDigest(s_replay_frames, s_replay_frames);
+			FinishReplay();
+			return true;
+		}
+		if (s_frame == 0)
+			return false;
+
+		// Only a host poll uses the pads as scratch. Subsequent rollback trials must
+		// observe the real state left by the preceding correction, including both pads.
+		const u32 frame = s_frame - 1;
+		if (!s_rollback || frame == 0)
+			SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 		if (s_snapshots && !s_snapshots->ProveRestore(frame))
 		{
 			EndAtVSync("restore_failed", TRANSLATE_NOOP("Netplay", "snapshot restore failed at VSync {}"), frame);
 			VMManager::SetPaused(true);
-			return;
+			return true;
 		}
 		if (s_digest_file)
 			WriteDigest(frame);
+
+		if (s_rollback)
+		{
+			if (!RunRollbackTrial(frame))
+			{
+				EndAtVSync("rollback_failed", TRANSLATE_NOOP("Netplay", "rollback trial failed at VSync {}"), frame);
+				VMManager::SetPaused(true);
+				return true;
+			}
+			// The core is at the returned event test of corrected frame n+1. Let
+			// the outer dispatcher process commands once before the next trial.
+			ReplayFrame();
+			if (IsActive())
+				eeFrameBoundary = FrameBoundary::Reached;
+			return true;
+		}
 
 		SetBothPads(s_pending_inputs[0], s_pending_inputs[1]);
 		s_applied_inputs = s_pending_inputs;
@@ -2690,6 +2931,7 @@ namespace Netplay
 			if (s_config.test_caches_odds >= CACHE_CLEAR_LOGGED_ODDS)
 				Console.WriteLnFmt("Netplay test: cleared the recompiler caches {} at frame {}.", s_config.test_caches_parts, frame);
 		}
+		return false;
 	}
 
 	bool IsMakingState()

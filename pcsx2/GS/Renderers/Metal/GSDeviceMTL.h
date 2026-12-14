@@ -416,6 +416,7 @@ public:
 	void UpdateTexture(id<MTLTexture> texture, u32 x, u32 y, u32 width, u32 height, const void* data, u32 data_stride);
 
 	PresentResult BeginPresent(bool frame_skip) override;
+	void SubmitWithoutPresent() override { FlushEncoders(); }
 	void EndPresent() override;
 	void SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle) override;
 

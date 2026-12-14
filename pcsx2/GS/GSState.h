@@ -305,6 +305,7 @@ public:
 	// While SaveStateGSDump is on, the last RECENT_GS_DUMP_FRAMES completed frames and the frame in progress,
 	// oldest first, so a savestate's GS dump ends on the saved frame.
 	std::deque<std::unique_ptr<RecentGSDumpFrame>> m_recent_gs_dump_frames;
+	void PrepareDumpState();
 	void RecordRecentGSDumpFrame(int field);
 	bool m_scissor_invalid = false;
 	bool m_quad_check_valid = false;
@@ -333,6 +334,9 @@ public:
 	static u64 s_n;
 	static u64 s_last_transfer_draw_n;
 	static u64 s_transfer_n;
+	// The previous VSync determines whether this frame ages the pending upload history.
+	u64 m_last_draw_n = 0;
+	u64 m_last_transfer_n = 0;
 
 	GSPerfMon m_perfmon_frame; // Track stat across a frame.
 	GSPerfMon m_perfmon_draw;  // Track stat across a draw.

@@ -34,10 +34,6 @@ private:
 	void SaveOSDSnapshot();
 	u32 m_skipped_duplicate_frames = 0;
 
-	// Tracking draw counters for idle frame detection.
-	u64 m_last_draw_n = 0;
-	u64 m_last_transfer_n = 0;
-
 protected:
 	GSVector2i m_real_size{0, 0};
 
@@ -54,7 +50,7 @@ public:
 
 	virtual void UpdateRenderFixes();
 
-	virtual void VSync(u32 field, bool registers_written, bool idle_frame);
+	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent);
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

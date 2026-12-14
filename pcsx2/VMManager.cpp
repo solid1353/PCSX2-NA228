@@ -3587,16 +3587,33 @@ void VMManager::Internal::ClearCPUExecutionCaches()
 	}
 }
 
-void VMManager::Execute()
+static void CheckCPUImplementations()
 {
 	// Check for interpreter<->recompiler switches.
 	if (std::exchange(s_cpu_implementation_changed, false))
 	{
 		// We need to switch the cpus out, and reset the new ones if so.
-		UpdateCPUImplementations();
-		Internal::ClearCPUExecutionCaches();
+		VMManager::UpdateCPUImplementations();
+		VMManager::Internal::ClearCPUExecutionCaches();
 		vtlb_ResetFastmem();
 	}
+}
+
+bool VMManager::Internal::ExecuteRollbackFrame()
+{
+	// No outer boundary hook, controller poll or host event processing. ELF entry can
+	// reset the recompilers and return to the dispatcher before reaching the next VSync.
+	while (GetState() == VMState::Running && eeFrameBoundary == FrameBoundary::None)
+	{
+		CheckCPUImplementations();
+		Cpu->Execute();
+	}
+	return std::exchange(eeFrameBoundary, FrameBoundary::None) == FrameBoundary::Reached;
+}
+
+void VMManager::Execute()
+{
+	CheckCPUImplementations();
 
 	Netplay::BeforeExecute();
 
@@ -3604,7 +3621,8 @@ void VMManager::Execute()
 	if (eeFrameBoundary == FrameBoundary::Reached)
 	{
 		eeFrameBoundary = FrameBoundary::None;
-		Netplay::AtFrameBoundary();
+		if (Netplay::AtFrameBoundary())
+			return;
 	}
 
 	// Execute until we're asked to stop.
@@ -3745,6 +3763,12 @@ void vmBootState(RollbackState& state)
 	std::unique_lock lock(s_info_mutex);
 	const bool was_executed = s_elf_executed;
 	const u32 old_entry = s_elf_entry_point;
+	const bool old_fast_boot = s_fast_boot_requested;
+	const u32 old_main = g_eeloadMain;
+	const u32 old_exec = g_eeloadExec;
+	state.AddValue(g_eeloadMain);
+	state.AddValue(g_eeloadExec);
+	state.AddValue(g_osdsys_str);
 	state.AddValue(s_fast_boot_requested);
 	state.AddValue(s_current_crc);
 	state.AddValue(s_elf_entry_point);
@@ -3756,7 +3780,10 @@ void vmBootState(RollbackState& state)
 	if (state.Restoring())
 		s_elf_path.resize(length);
 	state.Add(s_elf_path.data(), length);
-	if (state.Restoring() && (old_entry != s_elf_entry_point || was_executed != s_elf_executed))
+	// EELOAD discovers the two hook addresses while compiling blocks. A cache hit
+	// after rewinding past that discovery would skip it, even with identical RAM.
+	if (state.Restoring() && (old_entry != s_elf_entry_point || was_executed != s_elf_executed ||
+		old_fast_boot != s_fast_boot_requested || old_main != g_eeloadMain || old_exec != g_eeloadExec))
 		Cpu->ClearAll();
 }
 
@@ -3847,6 +3874,11 @@ void VMManager::UpdateNA228Widescreen()
 
 void VMManager::Internal::VSyncOnCPUThread()
 {
+	if (Netplay::IsSilentFrame())
+	{
+		Patch::ApplyVsyncPatches();
+		return;
+	}
 	Pad::UpdateMacroButtons();
 
 	Patch::ApplyVsyncPatches();

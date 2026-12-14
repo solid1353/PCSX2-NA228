@@ -572,6 +572,7 @@ public:
 	void SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle) override;
 
 	PresentResult BeginPresent(bool frame_skip) override;
+	void SubmitWithoutPresent() override { ExecuteCommandBuffer(false); }
 	void EndPresent() override;
 	bool IsPresenting() const;
 

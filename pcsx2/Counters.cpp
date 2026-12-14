@@ -510,20 +510,27 @@ static __fi void VSyncStart(u64 sCycle)
 	DoFMVSwitch();
 	VMManager::Internal::VSyncOnCPUThread();
 
-	// Don't bother throttling if we're going to pause.
-	if (!VMManager::Internal::IsExecutionInterrupted())
-		VMManager::Internal::Throttle();
+	const bool silent = Netplay::IsSilentFrame();
+	if (!silent)
+	{
+		if (!VMManager::Internal::IsExecutionInterrupted())
+			VMManager::Internal::Throttle();
 
-	// Put capture commands on the same GS queue as this completed recording frame.
-	g_InputRecording.prepareVideoFrame();
-	CaptureScript::Runtime::PrepareVideoFrame();
+		// Put capture commands on the same GS queue as this completed recording frame.
+		g_InputRecording.prepareVideoFrame();
+		CaptureScript::Runtime::PrepareVideoFrame();
+	}
 	gsPostVsyncStart(); // MUST be after framelimit; doing so before causes funk with frame times!
 
-	g_InputRecording.finishVideoFrame();
-	CaptureScript::Runtime::EndFrame();
-
-	// Poll input after MTGS frame push, just in case it has to stall to catch up.
-	VMManager::Internal::PollInputOnCPUThread();
+	if (silent)
+		Netplay::OnSilentVSync();
+	else
+	{
+		g_InputRecording.finishVideoFrame();
+		CaptureScript::Runtime::EndFrame();
+		// Poll input after MTGS frame push, just in case it has to stall to catch up.
+		VMManager::Internal::PollInputOnCPUThread();
+	}
 
 	EECNT_LOG("    ================  EE COUNTER VSYNC START (frame: %d)  ================", g_FrameCount);
 

@@ -9,6 +9,7 @@
 #include "Host.h"
 #include "GS/GSCapture.h"
 #include "MTGS.h"
+#include "Netplay.h"
 #include "Recording/InputRecording.h"
 #include "Recording/CaptureScript.h"
 #include "R3000A.h"
@@ -484,6 +485,10 @@ static void DCFilter(float *input)
 
 __forceinline void spu2Output(StereoOut32 out)
 {
+	// Mixing advances the console. The output filter belongs to the audio already heard.
+	if (Netplay::IsSilentFrame())
+		return;
+
 	float conv[2];
 
 	conv[0] = static_cast<float>(clamp_mix(out.Left)) / INT16_MAX;

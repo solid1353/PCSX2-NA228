@@ -1614,6 +1614,9 @@ public:
 	/// displayed, but the GPU command queue will still be flushed.
 	virtual PresentResult BeginPresent(bool frame_skip) = 0;
 
+	/// Submit queued rendering on explicit APIs even when a whole run has no presentations.
+	virtual void SubmitWithoutPresent() {}
+
 	/// Presents the frame to the display.
 	virtual void EndPresent() = 0;
 

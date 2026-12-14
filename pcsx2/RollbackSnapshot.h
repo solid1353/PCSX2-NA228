@@ -15,15 +15,21 @@
 class RollbackSnapshots final
 {
 public:
+	static constexpr u32 CAPACITY = 8;
 	RollbackSnapshots();
 	~RollbackSnapshots();
 
 	bool Capture(u32 frame);
 	bool Restore(u32 frame);
+	// A replay can rewind to its confirmed prefix to begin an overlapping trial.
+	// Account for that extra restore separately from the corrections being measured.
+	bool RestorePosition(u32 frame);
 	bool ProveRestore(u32 frame);
 	void ReportProof(u32 frames) const;
+	void ReportMetrics() const;
+	// Query only after the final GS queue drain.
+	bool GraphicsCaptured() const { return !m_graphics_error; }
 
-private:
 	using Timer = Common::Timer;
 	struct Timing
 	{
@@ -34,6 +40,8 @@ private:
 		Timer::Value Add(u32 frame, Timer::Value start, Timer::Value excluded = 0);
 		void Report(const char* label) const;
 	};
+
+private:
 	struct Image
 	{
 		std::unique_ptr<u8[]> data;
@@ -52,12 +60,13 @@ private:
 		bool gs = false;
 	};
 
-	bool Restore(u32 frame, Evidence* proof);
-	static constexpr size_t CAPACITY = 8;
+	bool Restore(u32 frame, Evidence* proof, bool positioning = false);
 	std::array<Slot, CAPACITY> m_slots;
 	size_t m_cpu_capacity;
 	size_t m_gs_capacity;
+	bool m_graphics_error = false;
 	Timing m_capture_cpu, m_capture_gs, m_drain, m_probe_setup, m_restore_cpu, m_restore_gs, m_join, m_restore;
+	Timing m_position;
 	u32 m_restored = 0;
 	u32 m_cpu_overwrites = 0;
 	u32 m_gs_overwrites = 0;

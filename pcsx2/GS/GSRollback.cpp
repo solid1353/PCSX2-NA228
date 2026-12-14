@@ -142,6 +142,32 @@ void GSState::TransferRollbackState(RollbackState& state)
 	state.AddValue(s_n);
 	state.AddValue(s_last_transfer_draw_n);
 	state.AddValue(s_transfer_n);
+	state.AddValue(m_last_draw_n);
+	state.AddValue(m_last_transfer_n);
+	// SetRects uses the previous framebuffer and offsets while choosing the next
+	// display rectangles. Buffered draws can consult those rectangles before VSync.
+	state.AddValue(PCRTCDisplays.videomode);
+	state.AddValue(PCRTCDisplays.interlaced);
+	state.AddValue(PCRTCDisplays.FFMD);
+	state.AddValue(PCRTCDisplays.PCRTCSameSrc);
+	state.AddValue(PCRTCDisplays.toggling_field);
+	for (auto& display : PCRTCDisplays.PCRTCDisplays)
+	{
+		state.AddValue(display.enabled);
+		state.AddValue(display.FBP);
+		state.AddValue(display.FBW);
+		state.AddValue(display.PSM);
+		state.AddValue(display.DBY);
+		state.AddValue(display.DBX);
+		state.AddValue(display.prevFramebufferReg);
+		state.AddValue(display.prevDisplayOffset);
+		state.AddValue(display.displayOffset);
+		state.AddValue(display.displayRect);
+		state.AddValue(display.magnification);
+		state.AddValue(display.prevFramebufferOffsets);
+		state.AddValue(display.framebufferOffsets);
+		state.AddValue(display.framebufferRect);
+	}
 	size_t count = m_draw_transfers.size();
 	state.AddValue(count);
 	if (state.Restoring())

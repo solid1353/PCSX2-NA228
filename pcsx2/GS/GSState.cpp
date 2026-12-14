@@ -3556,6 +3556,25 @@ static void ReadState(T* dst, u8*& src, size_t len = sizeof(T))
 	src += len;
 }
 
+void GSState::PrepareDumpState()
+{
+	Flush(GSFlushReason::SAVESTATE);
+
+	if (GSConfig.UserHacks_ReadTCOnClose)
+		ReadbackTextureCache();
+
+	// SetTag decodes REGS into the parser. Keep the tag and cursor in sync when
+	// the frame is prepared, independently of whether a host dump is written.
+	for (GIFPath& path : m_path)
+	{
+		path.tag.NREG = path.nreg;
+		path.tag.NLOOP = path.nloop;
+		path.tag.REGS = 0;
+		for (size_t j = 0; j < std::size(path.regs.U8); j++)
+			path.tag.U32[2 + (j >> 3)] |= static_cast<u32>(path.regs.U8[j]) << ((j & 7) << 2);
+	}
+}
+
 int GSState::Freeze(freezeData* fd, bool sizeonly)
 {
 	const u32 version = STATE_VERSION;
@@ -3568,10 +3587,7 @@ int GSState::Freeze(freezeData* fd, bool sizeonly)
 	if (!fd->data || fd->size < GetSaveStateSize(version))
 		return -1;
 
-	Flush(GSFlushReason::SAVESTATE);
-
-	if (GSConfig.UserHacks_ReadTCOnClose)
-		ReadbackTextureCache();
+	PrepareDumpState();
 
 	u8* data = fd->data;
 
@@ -3632,15 +3648,6 @@ int GSState::Freeze(freezeData* fd, bool sizeonly)
 
 	for (GIFPath& path : m_path)
 	{
-		path.tag.NREG = path.nreg;
-		path.tag.NLOOP = path.nloop;
-		path.tag.REGS = 0;
-
-		for (size_t j = 0; j < std::size(path.regs.U8); j++)
-		{
-			path.tag.U32[2 + (j >> 3)] |= path.regs.U8[j] << ((j & 7) << 2);
-		}
-
 		WriteState(data, &path.tag);
 		WriteState(data, &path.reg);
 	}

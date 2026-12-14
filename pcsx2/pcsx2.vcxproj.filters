@@ -434,6 +434,9 @@
     <ClCompile Include="RollbackSnapshot.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="RollbackCore.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="GS\GSRollback.cpp">
       <Filter>System\Ps2\GS</Filter>
     </ClCompile>
@@ -1521,6 +1524,9 @@
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="RollbackSnapshot.h">
+      <Filter>System\Include</Filter>
+    </ClInclude>
+    <ClInclude Include="RollbackCore.h">
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="Dmac.h">

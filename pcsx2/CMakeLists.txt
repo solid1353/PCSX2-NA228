@@ -113,6 +113,7 @@ set(pcsx2Sources
 	StateDigest.cpp
 	RollbackState.cpp
 	RollbackSnapshot.cpp
+	RollbackCore.cpp
 	GS/GSRollback.cpp
 	Sif.cpp
 	Sif0.cpp
@@ -199,6 +200,7 @@ set(pcsx2Headers
 	StateDigest.h
 	RollbackState.h
 	RollbackSnapshot.h
+	RollbackCore.h
 	ShaderCacheVersion.h
 	Sifcmd.h
 	Sif.h
