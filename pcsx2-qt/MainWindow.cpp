@@ -487,18 +487,25 @@ void MainWindow::setupAdditionalUi()
 	setupStatusBarWidgets();
 	setupNetplayMenu();
 
-	// Run by the NA2.28 app, the window shows the game with the toolbar and status bar, and leaves out what would
-	// start another game or reach PCSX2's settings, and video capture: the menu bar, and the toolbar's Start File,
-	// Start Disc, Start BIOS, Big Picture, Change Disc, Settings and Video.
+	// Run by the NA2.28 app, the window shows the game with the toolbar and status bar, leaving out the menu bar and
+	// keeping only the toolbar actions meant for the app.
 	const bool na228_app = Host::RunByNA228App();
 	if (na228_app)
 	{
 		menuBar()->clear();
 		menuBar()->hide();
-		for (QAction* action : {m_ui.actionToolbarStartFile, m_ui.actionToolbarStartDisc, m_ui.actionToolbarStartBios,
-				 m_ui.actionToolbarStartFullscreenUI, m_ui.actionToolbarChangeDisc, m_ui.actionToolbarSettings,
-				 m_ui.actionVideoCapture})
-			m_ui.toolBar->removeAction(action);
+		const std::initializer_list<QAction*> app_actions = {
+			m_ui.actionToolbarPowerOff, m_ui.actionToolbarReset, m_ui.actionToolbarPause,
+			m_ui.actionToolbarScreenshot, m_ui.actionToolbarLoadState, m_ui.actionToolbarSaveState,
+			m_ui.actionToolbarFullscreen, m_ui.actionToolbarRecenter, m_ui.actionToolbarControllerSettings,
+			m_ui.actionToolbarHotkeySettings,
+		};
+		for (QAction* action : m_ui.toolBar->actions())
+		{
+			if (!action->isSeparator() &&
+				std::find(app_actions.begin(), app_actions.end(), action) == app_actions.end())
+				m_ui.toolBar->removeAction(action);
+		}
 
 		// Close ends the game, and Restart takes it back to wherever it started: the state it stood in for a boot with,
 		// power-on, or the replay's start.
