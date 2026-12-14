@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "microVU.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 #include "common/AlignedMalloc.h"
 #include "common/Perf.h"
@@ -465,9 +465,25 @@ void mVUCodeUsage(int vu, size_t& used, size_t& size, int& programs, int& blocks
 	}
 }
 
-void mVUDigestLpState(StateDigest& digest, int vu)
+void mVUState(RollbackState& state, int vu)
 {
-	digest.AddValue((vu ? microVU1 : microVU0).prog.lpState);
+	microVU& unit = vu ? microVU1 : microVU0;
+	// Invalidate program lookups first. mVUclear also clears lpState.
+	if (state.Restoring())
+		mVUclear(unit, 0, unit.microMemSize);
+	state.Begin(vu ? "mvu1_lpstate" : "mvu0_lpstate");
+	state.AddValue(unit.prog.lpState);
+
+	// Generated code carries these outside VURegs. A cycle exit may separate a producer
+	// from a delayed flag update, a kick, or a chain of branches in delay slots.
+	state.Begin(vu ? "mvu1_pending" : "mvu0_pending");
+	state.AddValue(unit.divFlag);
+	state.AddValue(unit.VIbackup);
+	state.AddValue(unit.VIxgkick);
+	state.AddValue(unit.branch);
+	state.AddValue(unit.badBranch);
+	state.AddValue(unit.evilBranch);
+	state.AddValue(unit.evilevilBranch);
 }
 
 bool SaveStateBase::vuJITFreeze()

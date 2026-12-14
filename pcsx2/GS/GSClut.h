@@ -10,6 +10,7 @@
 
 class GSLocalMemory;
 class GSTexture;
+class RollbackState;
 
 class alignas(32) GSClut final : public GSAlignedClass<32>
 {
@@ -111,6 +112,7 @@ public:
 		}
 	}
 	void Reset();
+	void TransferRollbackState(RollbackState& state);
 	bool InvalidateRange(u32 start_block, u32 end_block, bool is_draw = false);
 	u8 IsInvalid();
 	void ClearDrawInvalidity();

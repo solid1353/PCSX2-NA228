@@ -9,7 +9,7 @@
 
 #include <array>
 
-class StateDigest;
+class RollbackState;
 
 class PadBase
 {
@@ -63,9 +63,9 @@ public: // Public members
 
 	virtual bool Freeze(StateWrapper& sw);
 
-	/// For a netplay digest: what Freeze saves, and the held input and eject ticks it leaves out.
-	virtual void DigestSaved(StateDigest& digest) const;
-	virtual void DigestInputs(StateDigest& digest) const;
+	/// Rollback saves the controller protocol, held inputs and eject ticks separately.
+	virtual void StateSaved(RollbackState& state);
+	virtual void StateInputs(RollbackState& state);
 
 	virtual u8 SendCommandByte(u8 commandByte) = 0;
 };

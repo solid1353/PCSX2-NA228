@@ -13,7 +13,7 @@
 #include "GS/GS.h"
 #include "MTGS.h"
 #include "Netplay.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 #include "PerformanceMetrics.h"
 #include "Patch.h"
 #include "ps2/HwInternal.h"
@@ -487,21 +487,21 @@ static __fi void DoFMVSwitch()
 	}
 }
 
-void rcntDigest(StateDigest& digest)
+void rcntState(RollbackState& state)
 {
-	digest.Add(counters, sizeof(counters));
-	digest.AddValue(hsyncCounter);
-	digest.AddValue(vsyncCounter);
-	digest.AddValue(nextStartCounter);
-	digest.AddValue(nextDeltaCounter);
-	digest.AddValue(vSyncInfo);
-	digest.AddValue(gsVideoMode);
-	digest.AddValue(gsIsInterlaced);
+	state.Add(counters, sizeof(counters));
+	state.AddValue(hsyncCounter);
+	state.AddValue(vsyncCounter);
+	state.AddValue(nextStartCounter);
+	state.AddValue(nextDeltaCounter);
+	state.AddValue(vSyncInfo);
+	state.AddValue(gsVideoMode);
+	state.AddValue(gsIsInterlaced);
 }
 
-void rcntDigestFMV(StateDigest& digest)
+void rcntStateFMV(RollbackState& state)
 {
-	digest.AddValue(s_last_fmv_state);
+	state.AddValue(s_last_fmv_state);
 }
 
 static __fi void VSyncStart(u64 sCycle)

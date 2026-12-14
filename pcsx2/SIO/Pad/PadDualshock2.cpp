@@ -5,7 +5,7 @@
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "SIO/Sio0.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 #include "Common.h"
 #include "Input/InputManager.h"
@@ -859,28 +859,28 @@ bool PadDualshock2::IsAnalogLocked() const
 	return this->analogLocked;
 }
 
-void PadDualshock2::DigestSaved(StateDigest& digest) const
+void PadDualshock2::StateSaved(RollbackState& state)
 {
-	PadBase::DigestSaved(digest);
-	digest.AddValue(analogLight);
-	digest.AddValue(analogLocked);
-	digest.AddValue(analogPressed);
-	digest.AddValue(commandStage);
-	digest.AddValue(responseBytes);
-	digest.AddValue(vibrationMotors);
-	digest.AddValue(smallMotorLastConfig);
-	digest.AddValue(largeMotorLastConfig);
+	PadBase::StateSaved(state);
+	state.AddValue(analogLight);
+	state.AddValue(analogLocked);
+	state.AddValue(analogPressed);
+	state.AddValue(commandStage);
+	state.AddValue(responseBytes);
+	state.AddValue(vibrationMotors);
+	state.AddValue(smallMotorLastConfig);
+	state.AddValue(largeMotorLastConfig);
 }
 
-void PadDualshock2::DigestInputs(StateDigest& digest) const
+void PadDualshock2::StateInputs(RollbackState& state)
 {
-	PadBase::DigestInputs(digest);
-	digest.AddValue(buttons);
+	PadBase::StateInputs(state);
+	state.AddValue(buttons);
 	// The sticks; their invert flags are the player's settings, which only shape a controller's input.
-	digest.AddValue(analogs.lx);
-	digest.AddValue(analogs.ly);
-	digest.AddValue(analogs.rx);
-	digest.AddValue(analogs.ry);
+	state.AddValue(analogs.lx);
+	state.AddValue(analogs.ly);
+	state.AddValue(analogs.rx);
+	state.AddValue(analogs.ry);
 }
 
 bool PadDualshock2::Freeze(StateWrapper& sw)

@@ -30,7 +30,7 @@ BIOS
 #include "MTVU.h"
 #include "SPU2/spu2.h"
 #include "SaveState.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 #include "VUmicro.h"
 
 #include "ps2/HwInternal.h"
@@ -74,13 +74,13 @@ static bool s_ba_error_detected = false;
 static u16 s_ba_current_reg = 0;
 static bool s_extra_memory = false;
 
-void memDigestBA(StateDigest& digest)
+void memStateBA(RollbackState& state)
 {
-	digest.Add(s_ba, sizeof(s_ba));
-	digest.Add(s_dve_regs, sizeof(s_dve_regs));
-	digest.AddValue(s_ba_command_executing);
-	digest.AddValue(s_ba_error_detected);
-	digest.AddValue(s_ba_current_reg);
+	state.Add(s_ba, sizeof(s_ba));
+	state.Add(s_dve_regs, sizeof(s_dve_regs));
+	state.AddValue(s_ba_command_executing);
+	state.AddValue(s_ba_error_detected);
+	state.AddValue(s_ba_current_reg);
 }
 
 namespace HostMemoryMap

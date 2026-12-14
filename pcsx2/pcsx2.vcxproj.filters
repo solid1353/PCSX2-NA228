@@ -428,6 +428,15 @@
     <ClCompile Include="StateDigest.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="RollbackState.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="RollbackSnapshot.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="GS\GSRollback.cpp">
+      <Filter>System\Ps2\GS</Filter>
+    </ClCompile>
     <ClCompile Include="SourceLog.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -1506,6 +1515,12 @@
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="StateDigest.h">
+      <Filter>System\Include</Filter>
+    </ClInclude>
+    <ClInclude Include="RollbackState.h">
+      <Filter>System\Include</Filter>
+    </ClInclude>
+    <ClInclude Include="RollbackSnapshot.h">
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="Dmac.h">

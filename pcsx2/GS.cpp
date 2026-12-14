@@ -6,12 +6,18 @@
 #include "Config.h"
 #include "Gif_Unit.h"
 #include "MTGS.h"
+#include "RollbackState.h"
 #include "VMManager.h"
 
 #include <list>
 
 alignas(16) u8 g_RealGSMem[Ps2MemSize::GSregs];
 static bool s_GSRegistersWritten = false;
+
+void gsStateWritten(RollbackState& state)
+{
+	state.AddValue(s_GSRegistersWritten);
+}
 
 void gsSetVideoMode(GS_VideoMode mode)
 {

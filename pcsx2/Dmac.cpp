@@ -7,7 +7,7 @@
 
 #include "IPU/IPUdma.h"
 #include "ps2/HwInternal.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 bool DMACh::transfer(const char *s, tDMA_TAG* ptag)
 {
@@ -196,9 +196,9 @@ static bool QuickDmaExec( void (*func)(), u32 mem)
 
 static tDMAC_QUEUE QueuedDMA(0);
 
-void dmacDigestQueued(StateDigest& digest)
+void dmacStateQueued(RollbackState& state)
 {
-	digest.AddValue(QueuedDMA);
+	state.AddValue(QueuedDMA);
 }
 static u32 oldvalue = 0;
 

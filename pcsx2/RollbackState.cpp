@@ -1,0 +1,429 @@
+// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0+
+
+#include "RollbackState.h"
+
+#include "Common.h"
+#include "CDVD/CDVD.h"
+#include "CDVD/Ps1CD.h"
+#include "COP0.h"
+#include "Counters.h"
+#include "GS.h"
+#include "Gif.h"
+#include "Gif_Unit.h"
+#include "Hw.h"
+#include "IopCounters.h"
+#include "IopHw.h"
+#include "IPU/IPU.h"
+#include "IPU/IPU_Fifo.h"
+#include "IPU/IPU_MultiISA.h"
+#include "IPU/IPUdma.h"
+#include "R3000A.h"
+#include "R5900.h"
+#include "Sif.h"
+#include "SIO/Memcard/MemoryCardProtocol.h"
+#include "SIO/Multitap/MultitapProtocol.h"
+#include "SIO/Pad/Pad.h"
+#include "SIO/Pad/PadBase.h"
+#include "SIO/Sio.h"
+#include "SIO/Sio0.h"
+#include "SIO/Sio2.h"
+#include "SPU2/defs.h"
+#include "SPU2/spu2.h"
+#include "Vif_Dma.h"
+#include "Vif_Dynarec.h"
+#include "VUmicro.h"
+#include "ps2/BiosTools.h"
+#include "vtlb.h"
+
+#include <algorithm>
+#include <vector>
+
+extern bool hBlanking;
+extern bool vBlanking;
+
+// A host pointer into a block, as an offset from the block's start, or all ones when it is null.
+static u64 OffsetIn(const void* pointer, const void* block)
+{
+	return pointer ? static_cast<u64>(static_cast<const u8*>(pointer) - static_cast<const u8*>(block)) : ~u64(0);
+}
+
+static void TransferGifPath(RollbackState& state, Gif_Path& path)
+{
+	// The path's parse state and the packet bytes the CPU still owns, from the start of the packet being assembled:
+	// what it queued to the GS thread before that, how far the GS thread has read (readAmount) and where the host
+	// buffer lies are not the console's.
+	state.AddValue(path.buffSize);
+	state.AddValue(path.buffLimit);
+	state.AddValue(path.curSize);
+	state.AddValue(path.curOffset);
+	state.AddValue(path.dmaRewind);
+	state.AddValue(path.gifTag);
+	state.AddValue(path.gsPack);
+	state.AddValue(path.idx);
+	state.AddValue(path.state);
+	const u32 start = std::min(path.gsPack.offset, path.curSize);
+	state.Add(path.buffer + start, path.curSize - start);
+}
+
+static void TransferVU(RollbackState& state, VURegs& vu)
+{
+	if (state.Digest())
+		state.Digest()->AddPatched(&vu, sizeof(vu), {{&vu.Mem, 0}, {&vu.Micro, 0}});
+	else
+		state.AddValue(vu);
+}
+
+static void TransferRAM(RollbackState& state, bool ee)
+{
+	u8* const ram = ee ? eeMem->Main : iopMem->Main;
+	const u32 size = ee ? Ps2MemSize::ExposedRam : Ps2MemSize::ExposedIopRam;
+	state.Begin(ee ? "ee_ram" : "iop_ram");
+	if (!state.Restoring())
+	{
+		state.Add(ram, size);
+		return;
+	}
+
+	const u8* const saved = state.Take(size);
+	if (!saved)
+		return;
+	constexpr u32 page = 4096;
+	for (u32 offset = 0; offset < size; offset += page)
+	{
+		if (std::memcmp(ram + offset, saved + offset, page) == 0)
+			continue;
+		if (ee)
+			mmap_PrepareRamRestore(offset);
+		else
+		{
+			// A compiled IOP import stub can depend on a library header up to 0x2000 bytes earlier.
+			psxCpu->Clear(offset, std::min(page + 0x2000, size - offset) / 4);
+		}
+		std::memcpy(ram + offset, saved + offset, page);
+	}
+}
+
+static void TransferTLB(RollbackState& state)
+{
+	state.Begin("tlb");
+	if (state.Restoring())
+	{
+		tlbs saved[std::size(tlb)];
+		state.AddValue(saved);
+		if (state.Good() && std::memcmp(tlb, saved, sizeof(tlb)) != 0)
+		{
+			// Remove old mappings before installing any new ones, including exchanged entries.
+			for (int i = 0; i < static_cast<int>(std::size(tlb)); i++)
+			{
+				if (std::memcmp(&tlb[i], &saved[i], sizeof(tlbs)) != 0)
+					UnmapTLB(tlb[i], i);
+			}
+			for (int i = 0; i < static_cast<int>(std::size(tlb)); i++)
+			{
+				if (std::memcmp(&tlb[i], &saved[i], sizeof(tlbs)) != 0)
+				{
+					tlb[i] = saved[i];
+					MapTLB(tlb[i], i);
+				}
+			}
+			Cpu->ClearAll();
+		}
+	}
+	else
+		state.AddValue(tlb);
+	state.AddValue(cachedTlbs);
+}
+
+static void TransferFIFO(RollbackState& state, std::deque<u8>& fifo)
+{
+	size_t size = fifo.size();
+	state.AddValue(size);
+	if (state.Restoring())
+		fifo.resize(size);
+	for (u8& byte : fifo)
+		state.AddValue(byte);
+}
+
+static void TransferPeripheralState(RollbackState& state)
+{
+	// Even a disconnected slot accepts protocol commands, e.g. SET_TERMINATOR.
+	// Cards themselves are disabled for the whole session.
+	state.AddValue(g_MultitapArr);
+	state.AddValue(g_MemoryCardProtocol);
+	for (auto& port : mcds)
+	{
+		for (_mcd& card : port)
+		{
+			bool selected = mcd == &card;
+			state.AddValue(selected);
+			if (state.Restoring() && selected)
+				mcd = &card;
+			state.AddValue(card.currentCommand);
+			state.AddValue(card.term);
+			state.AddValue(card.goodSector);
+			state.AddValue(card.msb);
+			state.AddValue(card.lsb);
+			state.AddValue(card.sectorAddr);
+			state.AddValue(card.transferAddr);
+			state.AddValue(card.FLAG);
+			state.AddValue(card.autoEjectTicks);
+			size_t size = card.buf.size();
+			state.AddValue(size);
+			if (state.Restoring())
+				card.buf.resize(size);
+			state.Add(card.buf.data(), size);
+		}
+	}
+}
+
+void TransferConsole(RollbackState& state)
+{
+	// The memories.
+	TransferRAM(state, true);
+	TransferRAM(state, false);
+	state.Part("scratchpad", eeMem->Scratch, Ps2MemSize::Scratch);
+	state.Part("ee_hw", eeHw, Ps2MemSize::Hardware);
+	state.AddValue(rdram_sdevid);
+	TransferFIFO(state, ee_sio_rx_fifo);
+	deci2State(state);
+	const u32 old_icfg = psxHu32(HW_ICFG);
+	state.Part("iop_hw", iopHw, Ps2MemSize::IopHardware);
+	firewireState(state);
+	if (state.Restoring() && ((old_icfg ^ psxHu32(HW_ICFG)) & 8))
+		psxCpu->Reset();
+	state.Part("iop_page", iopMem->P, sizeof(iopMem->P));
+	state.Part("sif_regs", iopMem->Sif, sizeof(iopMem->Sif));
+	state.Part("gs_regs", g_RealGSMem, Ps2MemSize::GSregs);
+	gsStateWritten(state);
+	state.Part("vu0_data", vuRegs[0].Mem, VU0_MEMSIZE);
+	state.Part("vu0_code", vuRegs[0].Micro, VU0_PROGSIZE);
+	state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
+	state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
+	state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
+	state.Part("spu2_regs", spu2regs, sizeof(spu2regs));
+
+	// Both recompilers decode into .code and write it before interpreter fallbacks.
+	// Keep it in the local copy. Its value at a dispatcher return depends on cache hits.
+	if (state.Digest())
+	{
+		cpuRegisters cpu = cpuRegs;
+		cpu.code = 0;
+		state.Part("cpu", &cpu, sizeof(cpu));
+		psxRegisters iop = psxRegs;
+		iop.code = 0;
+		state.Part("iop", &iop, sizeof(iop));
+	}
+	else
+	{
+		const u32 config = cpuRegs.CP0.n.Config;
+		state.AddValue(cpuRegs);
+		state.AddValue(psxRegs);
+		if (state.Restoring() && ((config ^ cpuRegs.CP0.n.Config) & (1u << 18)))
+			Cpu->ClearAll();
+	}
+	state.Part("fpu", &fpuRegs, sizeof(fpuRegs));
+	TransferTLB(state);
+
+	state.Begin("boot");
+	state.AddValue(NoOSD);
+	state.AddValue(ParamsRead);
+	state.AddValue(AllowParams1);
+	state.AddValue(AllowParams2);
+	state.AddValue(configParams1);
+	state.AddValue(configParams2);
+	state.AddValue(g_eeloadMain);
+	state.AddValue(g_eeloadExec);
+	state.AddValue(g_osdsys_str);
+	vmBootState(state);
+	// The BIOS uses instant DMA. At ELF entry this game also changes both VU clamp
+	// modes. Only that transition can change the session's locked CPU configuration.
+	const auto old_fixes = EmuConfig.Gamefixes;
+	const auto old_recompiler = EmuConfig.Cpu.Recompiler;
+	state.AddValue(EmuConfig.Gamefixes);
+	state.AddValue(EmuConfig.Cpu.Recompiler);
+	if (state.Restoring() && (old_fixes != EmuConfig.Gamefixes || old_recompiler != EmuConfig.Cpu.Recompiler))
+	{
+		Cpu->ClearAll();
+		CpuVU0->Reset();
+		CpuVU1->Reset();
+	}
+
+	state.Begin("cycles");
+	state.AddValue(EEsCycle);
+	state.AddValue(EEoCycle);
+	state.AddValue(PSXCLK);
+
+	state.Begin("ee_counters");
+	rcntState(state);
+
+	state.Begin("iop_counters");
+	state.Add(psxCounters, sizeof(psxCounters));
+	state.AddValue(psxNextStartCounter);
+	state.AddValue(psxNextDeltaCounter);
+	state.AddValue(hBlanking);
+	state.AddValue(vBlanking);
+
+	state.Begin("spr_dma");
+	sprState(state);
+
+	state.Begin("vif");
+	state.AddValue(vif0);
+	state.AddValue(vif1);
+	state.AddValue(g_vif0Cycles);
+	state.AddValue(g_vif1Cycles);
+	for (nVifStruct& unpack : nVif)
+	{
+		// A partial unpack waiting for its next transfer; the rest of the struct is the unpack recompiler's cache.
+		state.AddValue(unpack.bSize);
+		state.Add(unpack.buffer, unpack.bSize);
+	}
+
+	state.Begin("gif");
+	state.AddValue(gifUnit.stat);
+	state.AddValue(gifUnit.gsSIGNAL);
+	state.AddValue(gifUnit.gsFINISH);
+	state.AddValue(gifUnit.lastTranType);
+	for (Gif_Path& path : gifUnit.gifPath)
+		TransferGifPath(state, path);
+	state.AddValue(gif);
+	state.AddValue(gif_fifo);
+
+	state.Begin("ipu");
+	state.AddValue(ipu_fifo);
+	state.AddValue(g_BP);
+	state.Add(g_ipu_vqclut, sizeof(g_ipu_vqclut));
+	state.Add(g_ipu_thresh, sizeof(g_ipu_thresh));
+	state.AddValue(coded_block_pattern);
+	state.AddValue(decoder);
+	state.AddValue(ipu_cmd);
+	state.AddValue(IPUCoreStatus);
+	state.AddValue(IPU1Status);
+
+	state.Begin("sif");
+	state.AddValue(sif0);
+	state.AddValue(sif1);
+	state.AddValue(sif2);
+
+	state.Part("sio0", &g_Sio0, sizeof(g_Sio0));
+
+	state.Begin("sio2");
+	state.AddValue(g_Sio2);
+	// Heap containers: their bytes, not the container.
+	TransferFIFO(state, g_Sio2FifoIn);
+	TransferFIFO(state, g_Sio2FifoOut);
+	TransferPeripheralState(state);
+
+	state.Begin("pads");
+	for (u32 slot = 0; slot < Pad::NUM_CONTROLLER_PORTS; slot++)
+	{
+		if (PadBase* pad = Pad::GetPad(static_cast<u8>(slot)))
+			pad->StateSaved(state);
+	}
+
+	if (state.Restoring() && CDVDsys_GetSourceType() == CDVD_SourceType::Iso)
+		DrainISORead();
+	state.Part("cdvd", &cdvd, sizeof(cdvd));
+	if (state.Restoring() && cdvd.Reading && cdvd.ReadErr == 0)
+		cdvd.ReadErr = DoCDVDreadTrack(cdvd.SeekCompleted ? cdvd.CurrentSector : cdvd.SeekToSector, cdvd.ReadMode);
+	state.Begin("cdr");
+	if (state.Digest())
+		state.Digest()->AddPatched(&cdr, sizeof(cdr), {{&cdr.pTransfer, OffsetIn(cdr.pTransfer, cdr.Transfer)}});
+	else
+		state.AddValue(cdr);
+
+	state.Begin("spu2");
+	for (V_Core& core : Cores)
+	{
+		if (!state.Digest())
+		{
+			state.AddValue(core);
+			continue;
+		}
+		// Host pointers: DMA positions as offsets into IOP RAM, each voice's decoded block as its cache line.
+		std::vector<u8> copy(reinterpret_cast<const u8*>(&core), reinterpret_cast<const u8*>(&core) + sizeof(core));
+		const auto patch = [&copy, &core](const void* field, u64 value) {
+			std::memcpy(&copy[static_cast<const u8*>(field) - reinterpret_cast<const u8*>(&core)], &value, sizeof(void*));
+		};
+		patch(&core.DMAPtr, OffsetIn(core.DMAPtr, iopMem->Main));
+		patch(&core.DMARPtr, OffsetIn(core.DMARPtr, iopMem->Main));
+		for (V_Voice& voice : core.Voices)
+			patch(&voice.SBuffer, OffsetIn(voice.SBuffer, pcm_cache_data));
+		state.Add(copy.data(), copy.size());
+	}
+	state.AddValue(Spdif);
+	state.AddValue(OutPos);
+	state.AddValue(InputPos);
+	state.AddValue(Cycles);
+	state.AddValue(PlayMode);
+	state.AddValue(lClocks);
+
+	state.Begin("vu0");
+	TransferVU(state, vuRegs[0]);
+	state.Begin("vu1");
+	TransferVU(state, vuRegs[1]);
+#ifdef _M_X86
+	mVUState(state, 0);
+	mVUState(state, 1);
+#endif
+
+	state.Begin("ba_dve");
+	memStateBA(state);
+
+	// What the snapshot holds that savestates leave out.
+	state.Begin("iop_event_action");
+	state.AddValue(iopEventAction);
+
+	state.Begin("queued_dma");
+	dmacStateQueued(state);
+
+	state.Begin("sif1_dma_stall");
+	sif1StateStall(state);
+
+	state.Begin("ipu_carried");
+	state.Add(g_ipu_indx4, sizeof(g_ipu_indx4));
+	ipuStateCarried(state);
+
+	state.Begin("fmv");
+	rcntStateFMV(state);
+	state.AddValue(FMVstarted);
+	state.AddValue(EnableFMV);
+	state.AddValue(eecount_on_last_vdec);
+	ipuStateFMV(state);
+
+	state.Begin("spu2_irq_dma");
+	spu2StateIrqDMA(state);
+
+	// Decoded samples can still be in use after their cache entry was invalidated.
+	// Discard the cache keys before putting those active samples back through SBuffer.
+	if (state.Restoring())
+	{
+		for (PcmCacheEntry& entry : pcm_cache_data)
+			entry.Validated = false;
+	}
+	state.Begin("spu2_voice_blocks");
+	for (V_Core& core : Cores)
+	{
+		for (V_Voice& voice : core.Voices)
+		{
+			if (voice.SBuffer)
+				state.Add(voice.SBuffer, pcm_DecodedSamplesPerBlock * sizeof(s16));
+		}
+	}
+
+	state.Begin("nvram");
+	cdvdStateNVRAM(state);
+
+	state.Begin("pad_inputs");
+	for (u32 slot = 0; slot < Pad::NUM_CONTROLLER_PORTS; slot++)
+	{
+		if (PadBase* pad = Pad::GetPad(static_cast<u8>(slot)))
+			pad->StateInputs(state);
+	}
+}
+
+void DigestConsole(StateDigest& digest)
+{
+	RollbackState state(digest);
+	TransferConsole(state);
+}

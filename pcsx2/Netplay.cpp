@@ -13,6 +13,7 @@
 #include "NA228Detection.h"
 #include "R3000A.h"
 #include "R5900.h"
+#include "RollbackSnapshot.h"
 #include "StateDigest.h"
 #include "Vif_Dynarec.h"
 #include "VUmicro.h"
@@ -360,6 +361,7 @@ namespace Netplay
 	// The rollback proof's digest of each frame, while a replay writes one.
 	static std::FILE* s_digest_file = nullptr;
 	static std::unique_ptr<StateDigest> s_state_digest;
+	static std::unique_ptr<RollbackSnapshots> s_snapshots;
 	// Whether a replay that writes a digest has logged a sync check that came out differently.
 	static bool s_replay_check_differed = false;
 	// How often each recompiler has asked TestCacheFull this session: the cache test's seed picks by it.
@@ -377,6 +379,8 @@ namespace Netplay
 	// Every button released (a set flag bit means released), both sticks centred, no pressure.
 	static constexpr Input NEUTRAL_INPUT = {0xff, 0xff, PadData::ANALOG_VECTOR_NEUTRAL, PadData::ANALOG_VECTOR_NEUTRAL,
 		PadData::ANALOG_VECTOR_NEUTRAL, PadData::ANALOG_VECTOR_NEUTRAL};
+	static std::array<Input, 2> s_applied_inputs;
+	static std::array<Input, 2> s_pending_inputs;
 
 	static Input ToInput(const PadData& pad)
 	{
@@ -1798,9 +1802,13 @@ namespace Netplay
 	{
 		if (s_digest_file)
 		{
+			// The graphics thread completes the lines in marker order.
+			if (MTGS::IsOpen())
+				MTGS::WaitGS(false);
 			std::fclose(s_digest_file);
 			s_digest_file = nullptr;
 		}
+		s_snapshots.reset();
 		s_state_digest.reset();
 	}
 
@@ -1887,8 +1895,8 @@ namespace Netplay
 		s_room.ready = true;
 	}
 
-	// One frame of a replay: the sync check due, which must come out as in the match, then both pads as the match had
-	// them. A replay that writes a digest goes on past a check that differs, to the recording's end: the rollback
+	// One frame of a replay: the sync check due, then the pair of inputs for the next boundary.
+	// A replay that writes a digest goes on past a check that differs, to the recording's end: the rollback
 	// proof compares its digest with another replay's on the same build, and a build that times the game otherwise
 	// than the recording's would end at its first check.
 	static void ReplayFrame()
@@ -1949,6 +1957,11 @@ namespace Netplay
 					mb(used[3]), mb(size[3]), programs[1], blocks[1]);
 			}
 #endif
+			if (s_snapshots)
+			{
+				MTGS::WaitGS(false);
+				s_snapshots->ReportProof(s_replay_frames);
+			}
 			End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
 			// The replay stops on its last frame, paused as the player pauses a game, as an input recording's playback
 			// does at its end: the player can look, close it, or resume, and the game plays on from there.
@@ -1957,8 +1970,13 @@ namespace Netplay
 		}
 		for (u32 port = 0; port < 2; port++)
 		{
-			if (std::optional<PadData> pad = s_replay->readPadData(s_frame, port, 0))
-				pad->OverrideActualController();
+			const std::optional<PadData> pad = s_replay->readPadData(s_frame, port, 0);
+			if (!pad && s_digest_file)
+			{
+				EndAtVSync("replay_incomplete", TRANSLATE_NOOP("Netplay", "the replay is missing input at VSync {}"), s_frame);
+				return;
+			}
+			s_pending_inputs[port] = pad ? pad->ToArray() : PadData(port, 0).ToArray();
 		}
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
@@ -2052,7 +2070,7 @@ namespace Netplay
 			if (auto entry = s_agent_inputs.upper_bound(s_frame); entry != s_agent_inputs.begin() && (--entry)->second)
 				input = *entry->second;
 		}
-		SetBothPads(input, NEUTRAL_INPUT);
+		s_pending_inputs = {input, NEUTRAL_INPUT};
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
 	}
@@ -2184,7 +2202,7 @@ namespace Netplay
 		const Input& remote = s_remote[s_frame % RING_SIZE].input;
 		const Input& pad1 = s_config.host ? local : remote;
 		const Input& pad2 = s_config.host ? remote : local;
-		SetBothPads(pad1, pad2);
+		s_pending_inputs = {pad1, pad2};
 		if (s_recording)
 		{
 			s_recording->writePadData(s_frame, PadData(0, 0, pad1));
@@ -2538,6 +2556,8 @@ namespace Netplay
 	void OnVMStarted()
 	{
 		s_offline_frame.store(0, std::memory_order_release);
+		if (IsActive() && s_config.test_restore && s_digest_file)
+			s_snapshots = std::make_unique<RollbackSnapshots>();
 		if (!IsActive() || s_config.held_pad.size() != std::tuple_size_v<Input>)
 			return;
 		// For a test: what a controller the player touched while the match connected leaves in pad 1.
@@ -2553,7 +2573,10 @@ namespace Netplay
 		// and a state holds no button or stick. The game reads the pads in the frame before the first VSync, which is
 		// before the session first writes them, so both start released, or the two PCs part right there.
 		if (IsActive() && s_frame == 0)
+		{
+			s_applied_inputs = {NEUTRAL_INPUT, NEUTRAL_INPUT};
 			SetBothPads(NEUTRAL_INPUT, NEUTRAL_INPUT);
+		}
 	}
 
 	// A line of the digest for the frame that starts here, and at its detail frame the hash of each 64 KB block of EE
@@ -2561,8 +2584,14 @@ namespace Netplay
 	static void WriteDigest(u32 frame)
 	{
 		DigestConsole(*s_state_digest);
-		std::fprintf(s_digest_file, "%u %s\n", frame, s_state_digest->TakeLine().c_str());
-		std::fflush(s_digest_file);
+		// Read both live machines, including after a restore. The GS thread sees this
+		// marker after the matching VSync and before any packets from the next frame.
+		MTGS::RunOnGSThread([frame, file = s_digest_file, cpu = s_state_digest->TakeLine()]() {
+			StateDigest gs;
+			DigestGraphics(gs);
+			std::fprintf(file, "%u %s %s\n", frame, cpu.c_str(), gs.TakeLine().c_str());
+			std::fflush(file);
+		});
 
 		if (s_config.digest_detail_frame != frame)
 			return;
@@ -2633,13 +2662,24 @@ namespace Netplay
 
 	void AtFrameBoundary()
 	{
-		// The VSync handler that asked for this boundary wrote the pads for frame s_frame - 1 and counted it.
+		// VSync sampled and counted frame s_frame - 1. Its poll used the pads as host
+		// input scratch. The console still holds the previous frame until both writes below.
 		if (!IsActive() || s_phase != Phase::Playing || s_frame == 0)
 			return;
 		const u32 frame = s_frame - 1;
 
+		SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
+		if (s_snapshots && !s_snapshots->ProveRestore(frame))
+		{
+			EndAtVSync("restore_failed", TRANSLATE_NOOP("Netplay", "snapshot restore failed at VSync {}"), frame);
+			VMManager::SetPaused(true);
+			return;
+		}
 		if (s_digest_file)
 			WriteDigest(frame);
+
+		SetBothPads(s_pending_inputs[0], s_pending_inputs[1]);
+		s_applied_inputs = s_pending_inputs;
 
 		// For the cache test: at frames the seed picks, the same ones every run. Capital parts are emptied by their
 		// recompilers, inside frames.

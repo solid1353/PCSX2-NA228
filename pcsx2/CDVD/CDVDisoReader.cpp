@@ -13,6 +13,11 @@
 
 static InputIsoFile iso;
 
+void DrainISORead()
+{
+	iso.DrainRead();
+}
+
 static int pmode, cdtype;
 
 static s32 layer1start = -1;

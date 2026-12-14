@@ -48,16 +48,5 @@ private:
 
 /// Every part of the console's CPU side that the rollback design's snapshot holds, in a fixed order.
 void DigestConsole(StateDigest& digest);
-
-// Add the state that only their own files can reach to the current part.
-void rcntDigest(StateDigest& digest);
-void rcntDigestFMV(StateDigest& digest);
-void sprDigest(StateDigest& digest);
-void dmacDigestQueued(StateDigest& digest);
-void sif1DigestStall(StateDigest& digest);
-void ipuDigestCarried(StateDigest& digest);
-void ipuDigestFMV(StateDigest& digest);
-void memDigestBA(StateDigest& digest);
-void cdvdDigestNVRAM(StateDigest& digest);
-void spu2DigestIrqDMA(StateDigest& digest);
-void mVUDigestLpState(StateDigest& digest, int vu);
+/// Live emulated graphics state. Call only on the GS thread.
+void DigestGraphics(StateDigest& digest);

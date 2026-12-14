@@ -18,6 +18,7 @@
 #include <deque>
 
 class GSDumpBase;
+class RollbackState;
 
 class GSState : public GSAlignedClass<32>
 {
@@ -489,6 +490,9 @@ public:
 	static const char* GetFlushReasonString(GSFlushReason reason);
 
 	void ResetHandlers();
+	// On the GS queue, between frames. Finish software raster work without flushing pending draws.
+	virtual void FinishRasterWork() {}
+	void TransferRollbackState(RollbackState& state);
 	void ResetPCRTC();
 
 	GSVideoMode GetVideoMode();

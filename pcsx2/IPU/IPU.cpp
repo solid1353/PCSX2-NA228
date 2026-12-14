@@ -6,7 +6,7 @@
 #include "IPU.h"
 #include "IPU_MultiISA.h"
 #include "IPUdma.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 #include <limits.h>
 #include "Config.h"
@@ -88,14 +88,14 @@ __fi void IPUProcessInterrupt()
 /////////////////////////////////////////////////////////
 // Register accesses (run on EE thread)
 
-void ipuDigestCarried(StateDigest& digest)
+void ipuStateCarried(RollbackState& state)
 {
-	MULTI_ISA_SELECT(IPUDigestCarried)(digest);
+	MULTI_ISA_SELECT(IPUStateCarried)(state);
 }
 
-void ipuDigestFMV(StateDigest& digest)
+void ipuStateFMV(RollbackState& state)
 {
-	MULTI_ISA_SELECT(IPUDigestFMV)(digest);
+	MULTI_ISA_SELECT(IPUStateFMV)(state);
 }
 
 void ipuReset()

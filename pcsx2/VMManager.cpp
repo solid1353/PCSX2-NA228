@@ -27,6 +27,7 @@
 #include "MTVU.h"
 #include "NA228Detection.h"
 #include "Netplay.h"
+#include "RollbackState.h"
 #include "WaitingRoom.h"
 #include "PINE.h"
 #include "NA228Widescreen.h"
@@ -3735,6 +3736,28 @@ bool VMManager::Internal::IsLoadingStateAsBoot()
 bool VMManager::Internal::HasBootedELF()
 {
 	return VMManager::HasBootedELF();
+}
+
+// The EE loader and recompiler use these to decide when to run the entry hook. A snapshot
+// may predate the hook. Restoring this bookkeeping must not run a game-change callback.
+void vmBootState(RollbackState& state)
+{
+	std::unique_lock lock(s_info_mutex);
+	const bool was_executed = s_elf_executed;
+	const u32 old_entry = s_elf_entry_point;
+	state.AddValue(s_fast_boot_requested);
+	state.AddValue(s_current_crc);
+	state.AddValue(s_elf_entry_point);
+	state.AddValue(s_elf_executed);
+	state.AddValue(s_elf_text_range.first);
+	state.AddValue(s_elf_text_range.second);
+	size_t length = s_elf_path.size();
+	state.AddValue(length);
+	if (state.Restoring())
+		s_elf_path.resize(length);
+	state.Add(s_elf_path.data(), length);
+	if (state.Restoring() && (old_entry != s_elf_entry_point || was_executed != s_elf_executed))
+		Cpu->ClearAll();
 }
 
 u32 VMManager::Internal::GetCurrentELFEntryPoint()

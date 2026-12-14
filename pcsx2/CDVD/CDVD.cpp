@@ -20,7 +20,7 @@
 #include "IopHw.h"
 #include "IopDma.h"
 #include "VMManager.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 #include "common/BitUtils.h"
 #include "common/Error.h"
@@ -49,9 +49,9 @@ static constexpr u8 cdvdParamLength[16] = { 0, 0, 0, 0, 0, 4, 11, 11, 11, 1, 255
 static constexpr size_t NVRAM_SIZE = 1024;
 static u8 s_nvram[NVRAM_SIZE];
 
-void cdvdDigestNVRAM(StateDigest& digest)
+void cdvdStateNVRAM(RollbackState& state)
 {
-	digest.Add(s_nvram, sizeof(s_nvram));
+	state.Add(s_nvram, sizeof(s_nvram));
 }
 
 static constexpr u32 DEFAULT_MECHA_VERSION = 0x00020603;

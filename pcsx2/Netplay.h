@@ -85,6 +85,8 @@ namespace Netplay
 		// With digest_path, at this frame `<digest_path>.<frame>.blocks` also gets a hash of each 64 KB block of EE and
 		// IOP RAM.
 		std::optional<u32> digest_detail_frame;
+		// In the restore proof, save and restore the whole console before each pair of replay inputs.
+		bool test_restore = false;
 		// For the rollback proof, with a replay: at the frame boundaries this seed picks, one in test_caches_odds,
 		// recompiler caches are cleared, as a state load clears them. test_caches_parts names which, a letter each:
 		// e the EE's with its page tracking, b the EE's blocks alone, as a restore of some pages would leave the
@@ -205,7 +207,7 @@ namespace Netplay
 	/// VSync's input changes apply to what the player holds. Runs on the CPU thread once per VSync, before input is read.
 	void BeforeInputPoll();
 
-	/// Exchanges this VSync's input with the other PC and writes both players' inputs into pads 1 and 2.
+	/// Selects both players' inputs for the next boundary, after exchanging them in a live match.
 	/// Runs on the CPU thread once per VSync, after local input has been read.
 	void OnVSync();
 
@@ -227,7 +229,7 @@ namespace Netplay
 	void OnGSDownload(u32 bytes);
 
 	/// Runs on the CPU thread at each frame boundary of a session: the CPU loop left as the event test that held a VSync
-	/// returned, and the CPU goes on right after this, exactly where it left.
+	/// returned. The snapshot precedes both pad writes. The CPU then goes on exactly where it left.
 	void AtFrameBoundary();
 
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now

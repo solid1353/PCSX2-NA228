@@ -234,6 +234,7 @@ enum vtlb_ProtectionMode
 
 extern vtlb_ProtectionMode mmap_GetRamPageInfo(u32 paddr);
 extern void mmap_MarkCountedRamPage(u32 paddr);
+extern void mmap_PrepareRamRestore(u32 offset);
 extern void mmap_ResetBlockTracking();
 
 // --------------------------------------------------------------------------------------

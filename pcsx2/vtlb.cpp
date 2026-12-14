@@ -1539,6 +1539,26 @@ static __fi void mmap_ClearCpuBlock(uint offset)
 	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, __pagesize);
 }
 
+// A snapshot writes through the physical RAM view. Only release protection on the page
+// about to change. Its next compile can then protect it again like any other fresh page.
+void mmap_PrepareRamRestore(u32 offset)
+{
+	const u32 page = offset >> __pageshift;
+	auto& info = m_PageProtectInfo[page];
+	if (info.Mode == ProtMode_Write)
+	{
+		const u32 base = page << __pageshift;
+		HostSys::MemProtect(&eeMem->Main[base], __pagesize, PageAccess_ReadWrite());
+		vtlb_UpdateFastmemProtection(base, __pagesize, PageAccess_ReadWrite());
+		Cpu->Clear(info.ReverseRamMap, __pagesize / 4);
+		info.Mode = ProtMode_None;
+	}
+	else if (info.Mode == ProtMode_Manual)
+	{
+		Cpu->Clear(info.ReverseRamMap, __pagesize / 4);
+	}
+}
+
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)
 {
 	pxAssert(eeMem);

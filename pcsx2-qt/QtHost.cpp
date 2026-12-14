@@ -143,6 +143,7 @@ static bool s_netplay_replay = false;
 // hashes, and the cache test's seed.
 static std::string s_netplay_digest;
 static std::optional<u32> s_netplay_digest_detail;
+static bool s_netplay_test_restore = false;
 static std::optional<u64> s_netplay_test_caches;
 static u32 s_netplay_test_caches_odds = 60;
 static std::string s_netplay_test_caches_parts = "eiv";
@@ -2673,6 +2674,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    hash of each part of the console's state.\n");
 	std::fprintf(stderr, "  -netplay-digest-detail <frame>: With -netplay-digest, also writes <file>.<frame>.blocks at that frame,\n"
 						 "    a hash of each 64 KB block of EE and IOP RAM.\n");
+	std::fprintf(stderr, "  -netplay-test restore: With -netplay-replay and -netplay-digest, save and restore every input frame.\n");
 	std::fprintf(stderr, "  -netplay-test <mode>=<value>: With -netplay-replay, a rollback proof test: caches=<seed> clears every\n"
 						 "    recompiler cache at the frame boundaries the seed picks. caches=<seed>,<odds>,<parts> picks one\n"
 						 "    boundary in <odds>, 60 unless given, and clears the caches <parts> names, a letter each: e the EE's\n"
@@ -3293,6 +3295,11 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				// A mode and its value; a build that doesn't know the mode says so and quits, which is how the proof
 				// learns what a build supports.
 				const QString test = *++it;
+				if (test == QStringLiteral("restore"))
+				{
+					s_netplay_test_restore = true;
+					continue;
+				}
 				const qsizetype equals = test.indexOf(QLatin1Char('='));
 				const QString mode = equals < 0 ? test : test.left(equals);
 				bool ok = false;
@@ -3561,6 +3568,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->player_names = s_netplay_players;
 		s_netplay->digest_path = s_netplay_digest;
 		s_netplay->digest_detail_frame = s_netplay_digest_detail;
+		s_netplay->test_restore = s_netplay_test_restore;
 		s_netplay->test_caches_seed = s_netplay_test_caches;
 		s_netplay->test_caches_odds = s_netplay_test_caches_odds;
 		s_netplay->test_caches_parts = s_netplay_test_caches_parts;
@@ -3576,6 +3584,12 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		}
 	}
 
+	if (s_netplay_test_restore && (s_netplay_digest.empty() || s_netplay_test_caches))
+	{
+		ReportStartupError(QStringLiteral("Error"),
+			QStringLiteral("-netplay-test restore requires -netplay-digest and cannot be combined with caches."));
+		return false;
+	}
 	if ((!s_netplay_digest.empty() || s_netplay_test_caches) && !s_netplay_replay)
 	{
 		ReportStartupError(QStringLiteral("Error"), QStringLiteral("-netplay-digest and -netplay-test go with -netplay-replay."));

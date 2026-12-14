@@ -375,6 +375,8 @@ void GSState::ResetDrawBuffers()
 {
 	m_used_buffers_idx = 1;
 	m_max_vertex_count = 0;
+	// Flush copies this into the draw buffer even before the first primitive.
+	temp_draw_rect = GSVector4i::zero();
 
 	for (int i = 0; i < MAX_DRAW_BUFFERS; i++)
 	{

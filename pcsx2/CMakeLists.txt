@@ -111,6 +111,9 @@ set(pcsx2Sources
 	SaveState.cpp
 	ShiftJisToUnicode.cpp
 	StateDigest.cpp
+	RollbackState.cpp
+	RollbackSnapshot.cpp
+	GS/GSRollback.cpp
 	Sif.cpp
 	Sif0.cpp
 	Sif1.cpp
@@ -194,6 +197,8 @@ set(pcsx2Headers
 	R5900OpcodeTables.h
 	SaveState.h
 	StateDigest.h
+	RollbackState.h
+	RollbackSnapshot.h
 	ShaderCacheVersion.h
 	Sifcmd.h
 	Sif.h

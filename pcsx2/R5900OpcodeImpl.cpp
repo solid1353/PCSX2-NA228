@@ -7,6 +7,7 @@
 
 #include "R5900.h"
 #include "R5900OpcodeTables.h"
+#include "RollbackState.h"
 #include "GS.h"
 #include "ps2/BiosTools.h"
 #include "DebugTools/DebugInterface.h"
@@ -140,6 +141,14 @@ void Deci2Reset()
 	deci2handler	= 0;
 	deci2addr		= 0;
 	std::memset(deci2buffer, 0, sizeof(deci2buffer));
+}
+
+// ReqSend also clears a word in EE RAM at the address established by Open.
+void deci2State(RollbackState& state)
+{
+	state.AddValue(deci2addr);
+	state.AddValue(deci2handler);
+	state.AddValue(deci2buffer);
 }
 
 bool SaveStateBase::deci2Freeze()

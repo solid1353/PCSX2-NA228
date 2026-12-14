@@ -13,7 +13,7 @@
 #include "IPU/IPUdma.h"
 #include "IPU/yuv2rgb.h"
 #include "IPU/IPU_MultiISA.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 // the IPU is fixed to 16 byte strides (128-bit / QWC resolution):
 static const uint decoder_stride = 16;
@@ -2011,16 +2011,16 @@ __noinline void IPUWorker()
 	hwIntcIrq(INTC_IPU);
 }
 
-void IPUDigestCarried(StateDigest& digest)
+void IPUStateCarried(RollbackState& state)
 {
-	digest.AddValue(mbaCount);
-	digest.AddValue(s_idec_ready_to_decode);
-	digest.AddValue(s_bdec_ready_to_decode);
+	state.AddValue(mbaCount);
+	state.AddValue(s_idec_ready_to_decode);
+	state.AddValue(s_bdec_ready_to_decode);
 }
 
-void IPUDigestFMV(StateDigest& digest)
+void IPUStateFMV(RollbackState& state)
 {
-	digest.AddValue(s_vdec_count);
+	state.AddValue(s_vdec_count);
 }
 
 MULTI_ISA_UNSHARED_END

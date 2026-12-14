@@ -4,6 +4,7 @@
 #include "IopDma.h"
 #include "R3000A.h"
 #include "FW.h"
+#include "RollbackState.h"
 
 #include "common/Console.h"
 
@@ -12,6 +13,12 @@
 
 static u8 phyregs[16];
 s8* fwregs;
+
+void firewireState(RollbackState& state)
+{
+	state.AddValue(phyregs);
+	state.Add(fwregs, 0x10000);
+}
 
 s32 FWopen()
 {

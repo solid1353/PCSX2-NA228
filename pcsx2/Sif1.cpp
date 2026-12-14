@@ -7,16 +7,16 @@
 #include "Common.h"
 #include "Sif.h"
 #include "IopHw.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 _sif sif1;
 
 static bool done = false;
 static bool sif1_dma_stall = false;
 
-void sif1DigestStall(StateDigest& digest)
+void sif1StateStall(RollbackState& state)
 {
-	digest.AddValue(sif1_dma_stall);
+	state.AddValue(sif1_dma_stall);
 }
 
 static __fi void Sif1Init()

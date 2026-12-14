@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "SIO/Pad/PadBase.h"
-#include "StateDigest.h"
+#include "RollbackState.h"
 
 PadBase::PadBase(u8 unifiedSlot, size_t ejectTicks)
 {
@@ -23,19 +23,19 @@ void PadBase::FullReset()
 	this->currentMode = Pad::Mode::DIGITAL;
 }
 
-void PadBase::DigestSaved(StateDigest& digest) const
+void PadBase::StateSaved(RollbackState& state)
 {
-	digest.AddValue(unifiedSlot);
-	digest.AddValue(isInConfig);
-	digest.AddValue(currentMode);
-	digest.AddValue(currentCommand);
-	digest.AddValue(commandBytesReceived);
+	state.AddValue(unifiedSlot);
+	state.AddValue(isInConfig);
+	state.AddValue(currentMode);
+	state.AddValue(currentCommand);
+	state.AddValue(commandBytesReceived);
 }
 
-void PadBase::DigestInputs(StateDigest& digest) const
+void PadBase::StateInputs(RollbackState& state)
 {
-	digest.AddValue(rawInputs);
-	digest.AddValue(ejectTicks);
+	state.AddValue(rawInputs);
+	state.AddValue(ejectTicks);
 }
 
 bool PadBase::Freeze(StateWrapper& sw)

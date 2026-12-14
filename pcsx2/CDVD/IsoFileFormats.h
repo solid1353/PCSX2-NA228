@@ -73,6 +73,7 @@ public:
 	int ReadSync(u8* dst, uint lsn);
 
 	void BeginRead2(uint lsn);
+	void DrainRead();
 	int FinishRead3(u8* dest, uint mode);
 
 protected:

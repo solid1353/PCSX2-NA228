@@ -89,6 +89,18 @@ void InputIsoFile::BeginRead2(uint lsn)
 	m_read_inprogress = true;
 }
 
+void InputIsoFile::DrainRead()
+{
+	if (m_read_inprogress)
+	{
+		// The outstanding operation owns m_readbuffer until FinishRead returns. Forget
+		// its sector even on success so the replacement read cannot hit that request.
+		m_reader->FinishRead();
+		m_read_inprogress = false;
+		m_read_lsn = static_cast<uint>(-1);
+	}
+}
+
 int InputIsoFile::FinishRead3(u8* dst, uint mode)
 {
 	// Do nothing for out of bounds disc sector reads. It prevents some games
