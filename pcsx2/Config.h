@@ -1504,7 +1504,7 @@ namespace EmuFolders
 	std::string GetContentAlias(std::string_view serial, u32 crc);
 	std::string GetContentIdentitySerial(std::string_view serial, u32 crc);
 	bool IsContentAlias(std::string_view alias);
-	std::string FindContentAliasFile(std::string_view alias, std::string_view extension);
+	std::string FindContentAliasFile(std::string_view alias, std::string_view extension, bool* duplicate = nullptr);
 	std::vector<std::string> GetContentSearchFolders(const std::string& primary_folder);
 	std::string FindPathInContentFolders(const std::string& primary_folder, std::string_view relative_path);
 	bool IsInputRecordingPathValid(std::string_view path);

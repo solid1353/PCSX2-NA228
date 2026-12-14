@@ -61,8 +61,10 @@ Alias files live directly in an additional content folder's `games/` directory:
 
 Each file is looked up separately across the additional content folders, so
 `games/<alias>.ini` and `games/<alias>.pnach` may be in different folders.
-A file found in more than one folder is refused with an error. A missing file
-means no game settings or no automatic cheat file; the alias still works with
+A file found in more than one folder is refused with an error. If
+`games/<alias>.ini` is missing from all additional content folders, game
+settings fall back to `<GameSettings folder>/<alias>.ini`. A missing
+`games/<alias>.pnach` means no automatic cheat file; the alias still works with
 no files. The old `games/<alias>/` layout is not supported. Game patch files
 and the GameDB still use the detected serial.
 

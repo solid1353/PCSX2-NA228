@@ -994,7 +994,14 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
 	if (!sanitized_serial.empty())
 	{
 		if (const std::string content_alias = EmuFolders::GetContentAlias(game_serial, game_crc); !content_alias.empty())
-			return EmuFolders::FindContentAliasFile(content_alias, ".ini");
+		{
+			bool duplicate = false;
+			if (std::string path = EmuFolders::FindContentAliasFile(content_alias, ".ini", &duplicate); !path.empty())
+				return path;
+			if (duplicate)
+				return {};
+			return Path::Combine(EmuFolders::GameSettings, fmt::format("{}.ini", content_alias));
+		}
 
 		const std::string serial_filename = fmt::format("{}.ini", sanitized_serial);
 		const std::string exact_filename = fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc);
