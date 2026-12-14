@@ -4374,9 +4374,9 @@ void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_
 	QSize chrome_size = size() - m_ui.mainContainer->size();
 	QSize display_size = get_display_size(screen(), frameGeometry().size(), geometry().size(), chrome_size);
 
-	// Run by the NA2.28 app, the window is sized for the toolbar it will show, unless it shows none: labelled when
-	// those buttons fit the window Recenter makes with them, icons only otherwise.
-	if (center_window && !game_list && Host::RunByNA228App() && m_labelled_toolbar_width > 0 && !m_ui.toolBar->isHidden())
+	// The window is sized for the toolbar it will show, unless it shows none: labelled when those buttons fit the
+	// window Recenter makes with them, icons only otherwise.
+	if (center_window && !game_list && m_labelled_toolbar_width > 0 && !m_ui.toolBar->isHidden())
 	{
 		for (const Qt::ToolButtonStyle style : {Qt::ToolButtonTextUnderIcon, Qt::ToolButtonIconOnly})
 		{
