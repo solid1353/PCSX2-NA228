@@ -2289,8 +2289,7 @@ namespace Netplay
 		// Sample the local controller once for a fixed future frame. The PINE
 		// schedule is keyed by the frame on which that input will be played.
 		const u32 target = s_frame + INPUT_DELAY;
-		s_own_input = ToInput(PadData(0, 0));
-		Input input = s_own_input;
+		Input input = ToInput(PadData(0, 0));
 		{
 			std::lock_guard lock(s_agent_mutex);
 			if (auto entry = s_agent_inputs.upper_bound(target); entry != s_agent_inputs.begin() && (--entry)->second)
@@ -2321,9 +2320,6 @@ namespace Netplay
 			}
 			if (!KeepWaiting(now, waiting_since, timeout_ms))
 				return;
-			// Waiting handles the window's input too, which lands in pad 1 before the players' inputs go in, so the
-			// next VSync starts from it.
-			s_own_input = ToInput(PadData(0, 0));
 		}
 
 		{
@@ -2439,8 +2435,9 @@ namespace Netplay
 	static bool BeginLiveFrame(u32 frame)
 	{
 		LiveMatch& live = *s_live;
-		// The host input poll borrowed pad 1. Put back the emulated pads before
-		// finishing the previous frame or taking any new snapshot.
+		// The wait loop and Qt's outer event loop can deliver key changes after
+		// we send our input. Keep them for the next poll before restoring the emulated pads.
+		s_own_input = ToInput(PadData(0, 0));
 		SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 		std::optional<u64> check;
 		if (frame % CHECK_INTERVAL == 0)
