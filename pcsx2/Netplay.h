@@ -161,6 +161,8 @@ namespace Netplay
 		// The latest round trip to the other PC.
 		float ping_ms = 0.0f;
 		u32 input_delay = 0;
+		// Deepest completed correction in the last full second, in frames. Absent during replay.
+		std::optional<u32> rollback_depth;
 		// Whether the two PCs talk through Cloudflare's relay rather than directly.
 		bool relayed = false;
 		// How long a VSync waits for the other player's input, averaged over about a second.

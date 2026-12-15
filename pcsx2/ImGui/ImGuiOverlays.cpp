@@ -1295,8 +1295,8 @@ __ri void ImGuiManager::DrawInputRecordingOverlay(float& position_y, float scale
 #undef DRAW_LINE
 }
 
-// While a netplay match plays: the ping, the input delay, whether the PCs talk directly or through the relay, and
-// how long each frame waits for the other player, which turns orange once the wait shows as stutter.
+// The live connection line distinguishes fixed input delay from recent rollback depth.
+// The wait turns orange once it shows as stutter.
 __ri void ImGuiManager::DrawNetplayOverlay(float& position_y, float scale, float margin, float spacing)
 {
 	static constexpr float STUTTER_WAIT_MS = 2.0f;
@@ -1322,9 +1322,13 @@ __ri void ImGuiManager::DrawNetplayOverlay(float& position_y, float scale, float
 		position_y += text_size.y + spacing;
 	};
 
-	draw_line(TinyString::from_format(TRANSLATE_FS("Netplay", "Netplay: ping {:.0f} ms, delay {}, {}"), stats->ping_ms, stats->input_delay,
-				  stats->relayed ? TRANSLATE_SV("Netplay", "relayed") : TRANSLATE_SV("Netplay", "direct")),
-		IM_COL32(117, 255, 241, 255));
+	const TinyString summary = stats->rollback_depth.has_value() ?
+		TinyString::from_format(TRANSLATE_FS("Netplay", "Ping {:.0f} ms · Delay {}f · Rollback {}f · {}"),
+			stats->ping_ms, stats->input_delay, *stats->rollback_depth,
+			stats->relayed ? TRANSLATE_SV("Netplay", "Relay") : TRANSLATE_SV("Netplay", "Direct")) :
+		TinyString::from_format(TRANSLATE_FS("Netplay", "Netplay: ping {:.0f} ms, delay {}, {}"), stats->ping_ms, stats->input_delay,
+			stats->relayed ? TRANSLATE_SV("Netplay", "relayed") : TRANSLATE_SV("Netplay", "direct"));
+	draw_line(summary, IM_COL32(117, 255, 241, 255));
 	draw_line(TinyString::from_format(TRANSLATE_FS("Netplay", "Waiting for the other player: {:.1f} ms a frame"), stats->wait_ms),
 		stats->wait_ms >= STUTTER_WAIT_MS ? IM_COL32(255, 160, 0, 255) : white_color);
 }

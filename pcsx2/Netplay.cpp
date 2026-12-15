@@ -62,6 +62,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -392,6 +393,7 @@ namespace Netplay
 		std::optional<u32> first_correction;
 		u32 max_unconfirmed = 0;
 		u32 max_depth = 0;
+		u32 window_max_depth = 0;
 		u32 checks = 0;
 		u32 pending_checks = 0;
 		u32 repeated_checks = 0;
@@ -1731,6 +1733,7 @@ namespace Netplay
 			s_stats.late_frames += s_window_late;
 			s_stats.longest_late_ms = std::max(s_stats.longest_late_ms, s_window_longest_late_ms);
 			s_stats.speed_percent = speed;
+			s_stats.rollback_depth = std::exchange(s_live->window_max_depth, 0u);
 			ping_ms = s_stats.ping_ms;
 		}
 		if (s_window_waits != 0 || s_window_late != 0 || total_wait_ms >= LOGGED_WAIT_MS || speed < LOGGED_SPEED_PERCENT)
@@ -2247,7 +2250,7 @@ namespace Netplay
 			s_live_ping_ms = room.ping_ms;
 			{
 				std::lock_guard lock(s_stats_mutex);
-				s_stats = {static_cast<float>(room.ping_ms), INPUT_DELAY, false, 0.0f};
+				s_stats = {static_cast<float>(room.ping_ms), INPUT_DELAY, 0};
 				s_stats_live = true;
 			}
 			UpdateRoute();
@@ -2412,6 +2415,7 @@ namespace Netplay
 			if (!live.first_correction)
 				live.first_correction = earliest;
 			live.max_depth = std::max(live.max_depth, depth);
+			live.window_max_depth = std::max(live.window_max_depth, depth);
 		}
 
 		// Write only after the complete rerun. No guessed bytes reach the file

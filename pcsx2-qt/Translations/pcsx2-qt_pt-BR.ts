@@ -27658,6 +27658,18 @@ O PCSX2 será capaz de executar uma vez que você colocou sua imagem da BIOS den
       <translation>o replay terminou</translation>
     </message>
     <message>
+      <source>Ping {:.0f} ms · Delay {}f · Rollback {}f · {}</source>
+      <translation>Ping {:.0f} ms · Atraso {}f · Rollback {}f · {}</translation>
+    </message>
+    <message>
+      <source>Relay</source>
+      <translation>Relay</translation>
+    </message>
+    <message>
+      <source>Direct</source>
+      <translation>Direta</translation>
+    </message>
+    <message>
       <source>Netplay: ping {:.0f} ms, delay {}, {}</source>
       <translation>Netplay: ping {:.0f} ms, atraso {}, {}</translation>
     </message>
