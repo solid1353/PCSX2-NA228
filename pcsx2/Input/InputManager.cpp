@@ -1016,6 +1016,10 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 	// and showing nothing where it doesn't work as the game plays then.
 	if (Host::RunByNA228App())
 	{
+		// The launcher handles these chords. Let them cancel shorter bindings as any other hotkey would.
+		for (const std::string& chord : si.GetStringList("NA228", "ReservedHotkey"))
+			AddBinding(chord, InputButtonEventHandler{[](s32) {}});
+
 		for (const HotkeyInfo& hotkey : NA228AppHotkeyInfos(false))
 		{
 			const std::vector<std::string> bindings(si.GetStringList("Hotkeys", hotkey.name));
