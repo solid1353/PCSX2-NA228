@@ -2625,6 +2625,19 @@ namespace Netplay
 		return true;
 	}
 
+	bool SetSimulatedLag(u16 lag_ms, u16 jitter_ms)
+	{
+		// OnJuiceReceived assigns each packet its arrival time under the inbox lock.
+		// Packets already in the queue keep their times when the delay changes.
+		std::scoped_lock lock(s_room_mutex, s_inbox_mutex);
+		if (!IsActive() || s_room.stage != Stage::Playing || !s_connected.load(std::memory_order_acquire))
+			return false;
+
+		s_config.lag_ms = lag_ms;
+		s_config.jitter_ms = jitter_ms;
+		return true;
+	}
+
 	bool IsEndReported()
 	{
 		return s_end_reported.load(std::memory_order_acquire);

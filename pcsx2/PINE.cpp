@@ -1244,6 +1244,7 @@ namespace PINEServer
 		MsgWindowScreenshotToFile = 0x85, /**< PCSX2-NA228's own: writes a PCSX2 window, by name, as PNG. */
 		MsgPressHotkey = 0x86, /**< PCSX2-NA228's own: presses and releases a hotkey by name, as a key bound to it. */
 		MsgClickStatusBar = 0x87, /**< PCSX2-NA228's own: clicks a status bar field by name, as a player would. */
+		MsgNetplayLag = 0x88, /**< Changes the simulated one-way delay of incoming netplay packets. */
 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
 	};
 
@@ -2348,6 +2349,16 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				buf_cnt += 1;
 				ret_buffer[ret_cnt] = 1;
 				ret_cnt += 1;
+				break;
+			}
+			case MsgNetplayLag:
+			{
+				if (!SafetyChecks(buf_cnt, 5, ret_cnt, 1, buf_size) || buf[buf_cnt] != 1) [[unlikely]]
+					goto error;
+				if (!Netplay::SetSimulatedLag(FromSpan<u16>(buf, buf_cnt + 1), FromSpan<u16>(buf, buf_cnt + 3)))
+					goto error;
+				buf_cnt += 5;
+				ret_buffer[ret_cnt++] = 1;
 				break;
 			}
 			case MsgNetplayInput:

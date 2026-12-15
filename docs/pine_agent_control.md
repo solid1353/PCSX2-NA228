@@ -1,6 +1,7 @@
 # PINE agent control
 
-The fork extends PINE protocol version 1 with opcodes `0x10` through `0x21`.
+The fork extends PINE protocol version 1 with opcodes `0x10` through `0x21`
+and `0x80` through `0x88`.
 Opcodes `0x00` through `0x0F` keep their upstream meaning. The server is in
 `pcsx2/PINE.cpp` and `pcsx2/PINE.h`.
 
@@ -28,6 +29,12 @@ and so do `0x10` and `0x14`, which reload patches and reset the recompilers at
 a moment the host chose. Memory reads, screenshots, status, the netplay
 opcodes and [agent input](#agent-input-opcodes) work as outside a session;
 agent input reaches the console through the session's own input.
+
+During a connected live match, `0x88` takes `u8 1, u16 lag_ms, u16 jitter_ms`
+and replies `u8 1`. Each new incoming packet waits for `lag_ms` plus a random
+delay from zero through `jitter_ms`. Queued packets keep their arrival times.
+Send the command to both peers to change both directions. Two zeros remove
+the added delay. The command fails outside live play.
 
 ## VM control opcodes
 

@@ -150,6 +150,9 @@ namespace Netplay
 	/// drives pad 1 alike, by frames counted from the console's start, which the status gives. Safe from any thread.
 	bool ScheduleAgentInput(u32 frame, const std::optional<std::array<u8, 18>>& state);
 
+	/// Change the simulated delay of incoming packets during live play. Safe from any thread.
+	bool SetSimulatedLag(u16 lag_ms, u16 jitter_ms);
+
 	/// Whether PINE has reported why the session ended; a hidden PCSX2 waits for it before quitting.
 	bool IsEndReported();
 
