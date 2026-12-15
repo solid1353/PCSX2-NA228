@@ -27,6 +27,15 @@ namespace Netplay
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
 	bool IsRoomCode(std::string_view code);
 
+	// Both players agree on these frame counts before boot. The cap bounds
+	// unconfirmed inputs even when all predictions turn out to be correct.
+	struct LiveTiming
+	{
+		static constexpr u32 MAX_DELAY = 8;
+		u32 delay = 2;
+		u32 cap = 4;
+	};
+
 	struct SessionConfig
 	{
 		bool host = false;
@@ -35,6 +44,7 @@ namespace Netplay
 		std::string room_code;
 		// The disc image this PC boots for the match.
 		std::string game_path;
+		LiveTiming timing;
 		// For tests: every packet from the other PC is held this long, plus up to `jitter_ms` more at random, as a
 		// slower or less steady connection would deliver it.
 		double lag_ms = 0.0;

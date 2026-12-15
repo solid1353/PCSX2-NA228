@@ -86,17 +86,14 @@ namespace Netplay
 	using Input = RollbackCore::Input;
 	using Inputs = RollbackCore::Inputs;
 
-	// Both values are fixed for the build. The cap bounds unconfirmed frames,
-	// independent of whether the remote pad actually changes.
-	static constexpr u32 INPUT_DELAY = 2;
-	static constexpr u32 PREDICTION_CAP = 4;
-	static_assert(PREDICTION_CAP > 0 && PREDICTION_CAP <= RollbackCore::CAPACITY);
+	static_assert(LiveTiming{}.delay <= LiveTiming::MAX_DELAY);
+	static_assert(LiveTiming{}.cap > 0 && LiveTiming{}.cap <= RollbackCore::CAPACITY);
 
 	// Every packet starts with magic, version, delay, input count and type.
 	static constexpr u32 MAGIC = 0x4e32414e; // "NA2N"
 	static constexpr u8 VERSION = 7;
 	static constexpr size_t COMMON_SIZE = 8;
-	// A Start: the common part, the delay and ping, and the players' names.
+	// A Start: the common part, the match timing and ping, and the players' names.
 	static constexpr size_t START_SIZE = COMMON_SIZE + 8 + NA228Detection::PLAYER_NAMES_SIZE;
 
 	enum class PacketType : u8
@@ -111,8 +108,8 @@ namespace Netplay
 		// value, which the Pong echoes with how many microseconds the Ping waited before being answered.
 		Ping = 1,
 		Pong = 2,
-		// The host's input delay for the match, with the ping it measured in the upper 32 bits; the guest
-		// acknowledges it with StartAck.
+		// The host's delay and rollback limit, with the ping it measured in the upper 32 bits.
+		// The guest echoes its own timing in StartAck.
 		Start = 3,
 		StartAck = 4,
 	};
@@ -123,6 +120,7 @@ namespace Netplay
 
 	// Keep both peers' packets, including delayed inputs and the entire predicted tail.
 	static constexpr u32 RING_SIZE = 256;
+	static_assert(LiveTiming::MAX_DELAY + RollbackCore::CAPACITY < RING_SIZE);
 	static constexpr double RESEND_MS = 5.0;
 	static constexpr double FIRST_CONTACT_TIMEOUT_MS = 60000.0;
 	// A match in play hears from the other PC every frame, so this long without a word means it has gone.
@@ -365,7 +363,7 @@ namespace Netplay
 
 	// At most one periodic check can be speculative at a time. Never use a
 	// confirmed block-history slot as scratch during a normal or repeated frame.
-	static_assert(PREDICTION_CAP < CHECK_INTERVAL);
+	static_assert(RollbackCore::CAPACITY < CHECK_INTERVAL);
 	struct LiveCheck
 	{
 		Check sample;
@@ -380,11 +378,13 @@ namespace Netplay
 
 	struct LiveMatch
 	{
-		RollbackCore core{ExecuteSilentFrame, QueueLiveCheck, PREDICTION_CAP};
+		explicit LiveMatch(u32 cap) : core(ExecuteSilentFrame, QueueLiveCheck, cap) {}
+
+		RollbackCore core;
 		LiveCheck candidate{};
 		Check ready;
 		u32 confirmed = 0;
-		std::array<Slot, PREDICTION_CAP> guesses{};
+		std::array<Slot, RollbackCore::CAPACITY> guesses{};
 		u32 predicted = 0;
 		u32 resolved = 0;
 		u32 wrong = 0;
@@ -1104,7 +1104,7 @@ namespace Netplay
 	{
 		Write32(&packet[0], MAGIC);
 		packet[4] = VERSION;
-		packet[5] = static_cast<u8>(INPUT_DELAY);
+		packet[5] = static_cast<u8>(s_config.timing.delay);
 		packet[6] = static_cast<u8>(count);
 		packet[7] = static_cast<u8>(type);
 	}
@@ -1131,7 +1131,7 @@ namespace Netplay
 		SendPacket(packet.data(), INPUT_HEADER_SIZE + count * sizeof(Input));
 	}
 
-	// A packet of the lobby: its type and one 64-bit value, a timer value or the input delay.
+	// A packet of the lobby: its type and one 64-bit value, a timer or the match timing and ping.
 	static void SendLobbyPacket(PacketType type, u64 value)
 	{
 		std::array<u8, COMMON_SIZE + 8> packet = {};
@@ -1140,7 +1140,15 @@ namespace Netplay
 		SendPacket(packet.data(), packet.size());
 	}
 
-	// The host's Start: the delay and ping, then the players' names as the game's bytes.
+	// Leave the standard Start and StartAck unchanged. The low byte is the
+	// delay, and the next byte carries a nondefault rollback limit.
+	static u32 StartTiming()
+	{
+		const LiveTiming& timing = s_config.timing;
+		return timing.delay | (timing.cap == LiveTiming{}.cap ? 0u : timing.cap << 8);
+	}
+
+	// The host's Start: the match timing and ping, then the players' names as the game's bytes.
 	static void SendStart(u64 value)
 	{
 		std::array<u8, START_SIZE> packet = {};
@@ -1218,7 +1226,7 @@ namespace Netplay
 			const u32 frame = first + i;
 			if (frame < s_remote_until)
 				continue;
-			if (frame >= s_frame && frame - s_frame >= RING_SIZE - PREDICTION_CAP - 1)
+			if (frame >= s_frame && frame - s_frame >= RING_SIZE - s_config.timing.cap - 1)
 				break;
 			Slot& slot = s_remote[frame % RING_SIZE];
 			if (slot.tag == frame + 1)
@@ -1283,25 +1291,36 @@ namespace Netplay
 				}
 				break;
 			case PacketType::Start:
-			{
-				const u32 delay = static_cast<u32>(value);
-				if (!s_config.host && delay == INPUT_DELAY && size >= START_SIZE)
-				{
-					if (s_phase == Phase::Lobby)
-					{
-						s_start_ping_ms = static_cast<u32>(value >> 32);
-						// The host's names, whatever this PC was given, so both write the same bytes.
-						std::memcpy(s_player_names.data(), &packet[COMMON_SIZE + 8], s_player_names.size());
-						s_start_received = true;
-					}
-					SendLobbyPacket(PacketType::StartAck, value);
-				}
-				break;
-			}
 			case PacketType::StartAck:
-				if (s_config.host && static_cast<u32>(value) == INPUT_DELAY)
+			{
+				const bool start = type == PacketType::Start;
+				if (start == s_config.host || size < (start ? START_SIZE : COMMON_SIZE + 8))
+					break;
+
+				// Repeat the acknowledgement if the first was lost, even after boot.
+				// On disagreement, tell the host our own settings so both can stop.
+				const u32 timing = StartTiming();
+				if (start)
+					SendLobbyPacket(PacketType::StartAck, (value & 0xffffffff00000000ULL) | timing);
+				if (s_phase != Phase::Lobby || Stopping())
+					break;
+				if (static_cast<u32>(value) != timing)
+				{
+					SetSessionError("setup_failed", "the players chose different input delays or rollback limits");
+					s_stop_session.store(true, std::memory_order_release);
+					break;
+				}
+				if (start)
+				{
+					s_start_ping_ms = static_cast<u32>(value >> 32);
+					// The host's names, whatever this PC was given, so both write the same bytes.
+					std::memcpy(s_player_names.data(), &packet[COMMON_SIZE + 8], s_player_names.size());
+					s_start_received = true;
+				}
+				else
 					s_start_acknowledged = true;
 				break;
+			}
 		}
 	}
 
@@ -1501,8 +1520,8 @@ namespace Netplay
 		return relayed == Attempt::Connected || (relayed == Attempt::NotConnected && NoRoute());
 	}
 
-	// Both PCs start with the same fixed input delay. The host still measures the
-	// ping for the room, connection display and clock adjustment.
+	// Both PCs agree on the delay and rollback limit. The host still measures
+	// the ping for the room, connection display and clock adjustment.
 	static bool AgreeAsHost()
 	{
 		SetStatus(Stage::Measuring, "Measuring the ping...");
@@ -1532,7 +1551,7 @@ namespace Netplay
 		{
 			std::lock_guard lock(s_room_mutex);
 			s_room.ping_ms = ping_ms;
-			s_room.input_delay = INPUT_DELAY;
+			s_room.input_delay = s_config.timing.delay;
 			s_room.stage = Stage::Starting;
 			s_room.status = "Starting the game...";
 		}
@@ -1551,15 +1570,15 @@ namespace Netplay
 			if (last_start == 0 || MillisecondsSince(last_start) >= START_RESEND_MS)
 			{
 				last_start = Common::Timer::GetCurrentValue();
-				SendStart(INPUT_DELAY | (u64(ping_ms) << 32));
+				SendStart(StartTiming() | (u64(ping_ms) << 32));
 			}
 			Receive(5.0);
 		}
-		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", std::lround(round_trip), INPUT_DELAY);
+		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", std::lround(round_trip), s_config.timing.delay);
 		return true;
 	}
 
-	// The session thread, guest: answers the host's pings until it sends the delay.
+	// The session thread, guest: answers the host's pings until it sends the match timing.
 	static bool AgreeAsGuest()
 	{
 		SetStatus(Stage::Measuring, "Measuring the ping...");
@@ -1578,11 +1597,11 @@ namespace Netplay
 		{
 			std::lock_guard lock(s_room_mutex);
 			s_room.ping_ms = s_start_ping_ms;
-			s_room.input_delay = INPUT_DELAY;
+			s_room.input_delay = s_config.timing.delay;
 			s_room.stage = Stage::Starting;
 			s_room.status = "Starting the game...";
 		}
-		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", s_start_ping_ms, INPUT_DELAY);
+		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", s_start_ping_ms, s_config.timing.delay);
 		return true;
 	}
 
@@ -1597,20 +1616,20 @@ namespace Netplay
 			return;
 		Console.WriteLnFmt("Netplay: this PC plays with {}.", s_identity);
 
-		if (!(s_config.host ? MatchAsHost() : MatchAsGuest()) || !(s_config.host ? AgreeAsHost() : AgreeAsGuest()))
+		if (!(s_config.host ? MatchAsHost() : MatchAsGuest()) || !(s_config.host ? AgreeAsHost() : AgreeAsGuest()) || Stopping())
 		{
 			return;
 		}
 
 		// Frames before the delay have no input from either player: both run them with released pads.
-		for (u32 frame = 0; frame < INPUT_DELAY; frame++)
+		for (u32 frame = 0; frame < s_config.timing.delay; frame++)
 		{
 			s_local[frame] = {frame + 1, NEUTRAL_INPUT};
 			s_remote[frame] = {frame + 1, NEUTRAL_INPUT};
 		}
-		s_remote_until = INPUT_DELAY;
-		s_peer_until = INPUT_DELAY;
-		s_local_until = INPUT_DELAY;
+		s_remote_until = s_config.timing.delay;
+		s_peer_until = s_config.timing.delay;
+		s_local_until = s_config.timing.delay;
 		s_own_input = NEUTRAL_INPUT;
 		StartRecording();
 		s_phase = Phase::Playing;
@@ -1675,7 +1694,8 @@ namespace Netplay
 						   "max_cap_wait_ms={:.3f} checks={} last_check={} matched={} last_matched={} "
 						   "pending_checks={} repeated_checks={} changed_checks={} ping_ms={:.2f} speed_pct={:.2f} "
 						   "lead_frames={:.2f} settles={} settled_ms={:.2f} peer_waits={} peer_longest_ms={}",
-			final ? "final" : "progress", INPUT_DELAY, PREDICTION_CAP, s_frame, live.core.Frame(), live.confirmed, s_remote_until,
+			final ? "final" : "progress", s_config.timing.delay, s_config.timing.cap, s_frame, live.core.Frame(),
+			live.confirmed, s_remote_until,
 			live.predicted, live.resolved, live.wrong, live.corrected, live.propagated,
 			live.first_correction ? static_cast<s64>(*live.first_correction) : -1,
 			live.core.Restored(), live.core.Repeated(), live.max_depth, live.max_unconfirmed,
@@ -1687,7 +1707,7 @@ namespace Netplay
 		if (!final)
 			return;
 
-		for (u32 depth = 1; depth <= PREDICTION_CAP; depth++)
+		for (u32 depth = 1; depth <= s_config.timing.cap; depth++)
 		{
 			const auto& counts = live.core.AtDepth(depth);
 			Console.WriteLnFmt("Netplay rollback: depth={} restored={} resimulated={}", depth, counts.restored, counts.repeated);
@@ -1742,7 +1762,7 @@ namespace Netplay
 							   "{} VSyncs waited noticeably, the longest {:.1f} ms, and {} ran late on this PC, the latest by "
 							   "{:.1f} ms (ping {:.0f} ms, input delay {}).",
 				s_window_first_frame, s_frame, speed, total_wait_ms, s_window_waits, s_window_longest_wait_ms, s_window_late,
-				s_window_longest_late_ms, ping_ms, INPUT_DELAY);
+				s_window_longest_late_ms, ping_ms, s_config.timing.delay);
 		}
 		if (settled_ms > 0.0)
 		{
@@ -2239,7 +2259,7 @@ namespace Netplay
 		{
 			s_live->started = Common::Timer::GetCurrentValue();
 			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
-				INPUT_DELAY, PREDICTION_CAP, s_config.lag_ms, s_config.jitter_ms);
+				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
 			Console.WriteLn("Netplay: the match starts.");
 			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
 			{
@@ -2250,7 +2270,7 @@ namespace Netplay
 			s_live_ping_ms = room.ping_ms;
 			{
 				std::lock_guard lock(s_stats_mutex);
-				s_stats = {static_cast<float>(room.ping_ms), INPUT_DELAY, 0};
+				s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
 				s_stats_live = true;
 			}
 			UpdateRoute();
@@ -2289,9 +2309,9 @@ namespace Netplay
 		if (!IsActive())
 			return;
 
-		// Sample the local controller once for a fixed future frame. The PINE
+		// Sample the local controller once, for this frame at zero delay. The PINE
 		// schedule is keyed by the frame on which that input will be played.
-		const u32 target = s_frame + INPUT_DELAY;
+		const u32 target = s_frame + s_config.timing.delay;
 		Input input = ToInput(PadData(0, 0));
 		{
 			std::lock_guard lock(s_agent_mutex);
@@ -2303,10 +2323,10 @@ namespace Netplay
 		SendInputs();
 
 		// Until the other PC's first input arrives, it may still be booting.
-		const double timeout_ms = s_remote_until > INPUT_DELAY ? PEER_TIMEOUT_MS : PREMATCH_TIMEOUT_MS;
+		const double timeout_ms = s_remote_until > s_config.timing.delay ? PEER_TIMEOUT_MS : PREMATCH_TIMEOUT_MS;
 		Common::Timer::Value last_send = Common::Timer::GetCurrentValue();
 		Common::Timer::Value waiting_since = last_send;
-		const auto at_cap = [] { return s_frame >= s_remote_until && s_frame - s_remote_until >= PREDICTION_CAP; };
+		const auto at_cap = [] { return s_frame >= s_remote_until && s_frame - s_remote_until >= s_config.timing.cap; };
 		if (at_cap())
 			s_live->waiting_since = last_send;
 		while (at_cap())
@@ -2358,7 +2378,7 @@ namespace Netplay
 		RollbackCore& core = live.core;
 		const u32 until = std::min(frame, s_remote_until);
 		if (core.Frame() != frame || core.Confirmed() != live.confirmed || until < live.confirmed ||
-			frame - live.confirmed > PREDICTION_CAP || frame - until >= PREDICTION_CAP)
+			frame - live.confirmed > s_config.timing.cap || frame - until >= s_config.timing.cap)
 			return false;
 
 		if (live.confirmed)
@@ -2379,7 +2399,7 @@ namespace Netplay
 			if (actual)
 			{
 				held = remote.input;
-				Slot& guess = live.guesses[f % PREDICTION_CAP];
+				Slot& guess = live.guesses[f % live.guesses.size()];
 				if (guess.tag == f + 1)
 				{
 					live.resolved++;
@@ -2465,7 +2485,7 @@ namespace Netplay
 			return false;
 		if (predicted)
 		{
-			live.guesses[frame % PREDICTION_CAP] = {frame + 1, held};
+			live.guesses[frame % live.guesses.size()] = {frame + 1, held};
 			live.predicted++;
 		}
 		const u32 outstanding = frame + 1 - std::min(frame + 1, s_remote_until);
@@ -2883,7 +2903,7 @@ namespace Netplay
 	{
 		s_offline_frame.store(0, std::memory_order_release);
 		if (IsLiveMatch() && s_phase == Phase::Playing && !s_live)
-			s_live = std::make_unique<LiveMatch>();
+			s_live = std::make_unique<LiveMatch>(s_config.timing.cap);
 		if (IsActive() && s_config.test_restore && s_digest_file)
 			s_snapshots = std::make_unique<RollbackSnapshots>();
 		if (IsActive() && s_config.rollback_cap && s_digest_file)

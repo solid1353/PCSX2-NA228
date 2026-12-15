@@ -125,6 +125,8 @@ static bool s_surfaceless_mode = false;
 static bool s_na228_app = false;
 // A netplay session from the command line, which the main window starts on the game to boot.
 static std::optional<Netplay::SessionConfig> s_netplay;
+// Optional live settings, parsed independently of the position of -netplay-host or -netplay-join.
+static std::optional<Netplay::LiveTiming> s_netplay_timing;
 // A simulated lag for its packets, for tests.
 static double s_netplay_lag_ms = 0.0;
 static double s_netplay_jitter_ms = 0.0;
@@ -2661,6 +2663,10 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -netplay-host <code>: Hosts the game given in the netplay room with this code, which the\n"
 						 "    matchmaking server opened; you are player 1.\n");
 	std::fprintf(stderr, "  -netplay-join <code>: Joins the netplay room with this code on the game given; you are player 2.\n");
+	std::fprintf(stderr, "  -netplay-delay <frames>: In a live development match, set input delay (0 to %u, default %u).\n",
+		Netplay::LiveTiming::MAX_DELAY, Netplay::LiveTiming{}.delay);
+	std::fprintf(stderr, "  -netplay-rollback <frames>: In a live development match, set the rollback limit (1 to %u, default %u).\n",
+		RollbackCore::CAPACITY, Netplay::LiveTiming{}.cap);
 	std::fprintf(stderr, "  -netplay-lag <ms> [-netplay-jitter <ms>]: For tests, holds every packet from the other PC this\n"
 						 "    long, plus up to the jitter more at random.\n");
 	std::fprintf(stderr, "  -netplay-stall <ms>: For tests, the answers to this PC's relay-login request and to its connection\n"
@@ -3369,6 +3375,25 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_input_recording = (++it)->toStdString();
 				continue;
 			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-delay")) || CHECK_ARG_PARAM(QStringLiteral("-netplay-rollback")))
+			{
+				const QString option = *it;
+				const bool delay = option == QStringLiteral("-netplay-delay");
+				const u32 minimum = delay ? 0 : 1;
+				const u32 maximum = delay ? Netplay::LiveTiming::MAX_DELAY : RollbackCore::CAPACITY;
+				bool ok = false;
+				const u32 frames = (++it)->toUInt(&ok);
+				if (!ok || frames < minimum || frames > maximum)
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("%1 takes a whole number of frames from %2 to %3.").arg(option).arg(minimum).arg(maximum));
+					return false;
+				}
+				if (!s_netplay_timing)
+					s_netplay_timing.emplace();
+				(delay ? s_netplay_timing->delay : s_netplay_timing->cap) = frames;
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-lag")) || CHECK_ARG_PARAM(QStringLiteral("-netplay-jitter")) ||
 					 CHECK_ARG_PARAM(QStringLiteral("-netplay-stall")))
 			{
@@ -3872,6 +3897,17 @@ int main(int argc, char* argv[])
 	// Bail out if we can't find any config.
 	if (!QtHost::InitializeConfig())
 		return EXIT_FAILURE;
+
+	if (s_netplay_timing)
+	{
+		if (!QtHost::PlaysLiveMatch() || !Host::GetBaseBoolSettingValue("NA228", "Development", false))
+		{
+			QtHost::ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("-netplay-delay and -netplay-rollback require a live development match."));
+			return EXIT_FAILURE;
+		}
+		s_netplay->timing = *s_netplay_timing;
+	}
 
 	// Are we just setting up the configuration?
 	if (s_test_config_and_exit)
