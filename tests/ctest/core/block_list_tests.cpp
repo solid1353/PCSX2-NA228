@@ -26,8 +26,9 @@ namespace
 
 		void Add(u32 startpc, u32 instructions)
 		{
-			BASEBLOCKEX* block = m_blocks.New(startpc, reinterpret_cast<uptr>(&m_code[m_count++]));
-			block->size = instructions;
+			m_blocks.New(startpc, reinterpret_cast<uptr>(&m_code[m_count++]));
+			m_blocks.Current().size = instructions;
+			m_blocks.Finish(1);
 			m_max_bytes = std::max(m_max_bytes, instructions * 4);
 		}
 
@@ -66,7 +67,7 @@ TEST(BlockList, RemovesALongBlockBehindAShortOne)
 	list.Add(0x200, 4);    // [0x200, 0x210)
 
 	std::vector<u32> removed;
-	list.m_blocks.RemoveOverlapping(0x1b8, 0x1bc, list.m_max_bytes, KeepNone, [&](u32 startpc) { removed.push_back(startpc); });
+	list.m_blocks.RemoveOverlapping(0x1b8, 0x1bc, list.m_max_bytes, false, KeepNone, [&](u32 startpc) { removed.push_back(startpc); });
 
 	EXPECT_EQ(removed, (std::vector<u32>{0x180, 0x100}));
 	EXPECT_EQ(list.Starts(), (std::vector<u32>{0x150, 0x200}));
@@ -80,7 +81,7 @@ TEST(BlockList, RemovesOnlyBlocksWithCodeInTheRange)
 	list.Add(0x11c, 4); // starts inside the range
 	list.Add(0x120, 4); // starts where the range ends
 
-	list.m_blocks.RemoveOverlapping(0x110, 0x120, list.m_max_bytes, KeepNone, [](u32) {});
+	list.m_blocks.RemoveOverlapping(0x110, 0x120, list.m_max_bytes, false, KeepNone, [](u32) {});
 
 	EXPECT_EQ(list.Starts(), (std::vector<u32>{0x100, 0x120}));
 }
@@ -92,7 +93,7 @@ TEST(BlockList, KeepsTheBlockItIsToldToKeep)
 	list.Add(0x104, 8);
 	list.Add(0x108, 8);
 
-	list.m_blocks.RemoveOverlapping(0x100, 0x200, list.m_max_bytes, [](u32 startpc) { return startpc == 0x104; }, [](u32) {});
+	list.m_blocks.RemoveOverlapping(0x100, 0x200, list.m_max_bytes, false, [](u32 startpc) { return startpc == 0x104; }, [](u32) {});
 
 	EXPECT_EQ(list.Starts(), (std::vector<u32>{0x104}));
 }
@@ -104,7 +105,7 @@ TEST(BlockList, RemovesEveryBlockOverTheWholeAddressSpace)
 	list.Add(0x00200000, 4);
 	list.Add(0x1fc00000, 4);
 
-	list.m_blocks.RemoveOverlapping(0, u64(1) << 32, 0xffffffffu, KeepNone, [](u32) {});
+	list.m_blocks.RemoveOverlapping(0, u64(1) << 32, 0xffffffffu, false, KeepNone, [](u32) {});
 
 	EXPECT_TRUE(list.Starts().empty());
 }
@@ -122,7 +123,7 @@ TEST(BlockList, RemovesTheGroupOfOverlappingBlocks)
 	list.Add(0x310, 4);    // [0x310, 0x320) starts where the group ends
 
 	u32 lower = 0, upper = 0;
-	list.m_blocks.RemoveGroup(0x260, list.m_max_bytes, lower, upper);
+	list.m_blocks.RemoveGroup(0x260, list.m_max_bytes, false, lower, upper);
 
 	EXPECT_EQ(lower, 0x100u);
 	EXPECT_EQ(upper, 0x310u);
@@ -136,7 +137,7 @@ TEST(BlockList, AGroupIsOneInstructionWhereNoBlockWasCompiled)
 	list.Add(0x120, 4);
 
 	u32 lower = 0, upper = 0;
-	list.m_blocks.RemoveGroup(0x110, list.m_max_bytes, lower, upper);
+	list.m_blocks.RemoveGroup(0x110, list.m_max_bytes, false, lower, upper);
 
 	EXPECT_EQ(lower, 0x110u);
 	EXPECT_EQ(upper, 0x114u);
