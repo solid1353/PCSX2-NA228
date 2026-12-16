@@ -20,6 +20,12 @@
 Common::Timer::Value RollbackSnapshots::Timing::Add(u32 frame, Timer::Value start, Timer::Value excluded)
 {
 	const Timer::Value elapsed = Timer::GetCurrentValue() - start - excluded;
+	Record(frame, elapsed);
+	return elapsed;
+}
+
+void RollbackSnapshots::Timing::Record(u32 frame, Timer::Value elapsed)
+{
 	total += elapsed;
 	if (elapsed > longest)
 	{
@@ -27,7 +33,6 @@ Common::Timer::Value RollbackSnapshots::Timing::Add(u32 frame, Timer::Value star
 		longest_frame = frame;
 	}
 	count++;
-	return elapsed;
 }
 
 void RollbackSnapshots::Timing::Report(const char* label) const
@@ -62,9 +67,57 @@ RollbackSnapshots::~RollbackSnapshots()
 		MTGS::WaitGS(false);
 }
 
-bool RollbackSnapshots::Capture(u32 frame)
+RollbackSnapshots::Slot* RollbackSnapshots::Find(u32 frame)
 {
-	Slot& slot = m_slots[frame % Capacity()];
+	for (Slot& slot : m_slots)
+	{
+		if (slot.cpu.frame == frame)
+			return &slot;
+	}
+	return nullptr;
+}
+
+bool RollbackSnapshots::Has(u32 frame) const
+{
+	return FindAnchor(frame) == frame;
+}
+
+std::optional<u32> RollbackSnapshots::FindAnchor(u32 frame) const
+{
+	std::optional<u32> anchor;
+	for (const Slot& slot : m_slots)
+	{
+		const auto tag = slot.cpu.frame;
+		if (tag && *tag <= frame && tag > anchor)
+			anchor = tag;
+	}
+	return anchor;
+}
+
+void RollbackSnapshots::InvalidateAfter(u32 frame)
+{
+	for (Slot& slot : m_slots)
+	{
+		if (slot.cpu.frame > frame)
+		{
+			slot.cpu.frame.reset();
+			slot.gs.frame.reset();
+		}
+	}
+}
+
+std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 keep_from)
+{
+	Slot* selected = Find(frame);
+	if (!selected)
+	{
+		// Empty tags sort before every frame, then the oldest evictable frame wins.
+		selected = &*std::min_element(m_slots.begin(), m_slots.end(),
+			[](const Slot& a, const Slot& b) { return a.cpu.frame < b.cpu.frame; });
+		if (selected->cpu.frame >= keep_from)
+			return std::nullopt;
+	}
+	Slot& slot = *selected;
 	const auto start = Timer::GetCurrentValue();
 	// Only the GS touches slot.gs here. Marker order handles reuse even if the GS trails
 	// the CPU by more than a ring. No drain or wait for the renderer in the capture path.
@@ -86,8 +139,10 @@ bool RollbackSnapshots::Capture(u32 frame)
 	cpu.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
 	cpu.size = state.Size();
 	cpu.high_water = std::max(cpu.high_water, cpu.size);
-	m_capture_cpu.Add(frame, start);
-	return state.Good();
+	const auto elapsed = m_capture_cpu.Add(frame, start);
+	if (!state.Good())
+		return std::nullopt;
+	return elapsed;
 }
 
 namespace
@@ -125,9 +180,10 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 {
 	FPControlRegisterBackup fp(FPControlRegister::GetCurrent());
 	const auto start = Timer::GetCurrentValue();
-	Slot& slot = m_slots[frame % Capacity()];
-	if (slot.cpu.frame != frame)
+	Slot* selected = Find(frame);
+	if (!selected)
 		return false;
+	Slot& slot = *selected;
 
 	// An earlier GS packet can still point into a CPU GIF path, even if the requested
 	// snapshot itself has finished. Drain everything before touching either live image.
@@ -195,7 +251,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 bool RollbackSnapshots::ProveRestore(u32 frame)
 {
 	Evidence proof;
-	if (!Capture(frame) || !Restore(frame, &proof))
+	if (!Capture(frame, frame) || !Restore(frame, &proof))
 		return false;
 	m_cpu_overwrites += proof.cpu;
 	m_gs_overwrites += proof.gs;

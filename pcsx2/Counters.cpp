@@ -513,6 +513,7 @@ static __fi void VSyncStart(u64 sCycle)
 	const bool silent = Netplay::IsSilentFrame();
 	if (!silent)
 	{
+		Netplay::OnNormalFrameEmulated();
 		if (!VMManager::Internal::IsExecutionInterrupted())
 			VMManager::Internal::Throttle();
 

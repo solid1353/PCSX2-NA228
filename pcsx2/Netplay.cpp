@@ -85,6 +85,7 @@ namespace Netplay
 	// One pad's state, in the 18-byte layout input recordings use (InputRecordingFile::writePadData).
 	using Input = RollbackCore::Input;
 	using Inputs = RollbackCore::Inputs;
+	using RunMode = RollbackCore::RunMode;
 
 	static_assert(LiveTiming{}.delay <= LiveTiming::MAX_DELAY);
 	static_assert(LiveTiming{}.cap > 0 && LiveTiming{}.cap <= RollbackCore::CAPACITY);
@@ -347,7 +348,7 @@ namespace Netplay
 	static std::unique_ptr<RollbackSnapshots> s_snapshots;
 	static u32 s_replay_checks_matched = 0;
 	static void CheckReplayVSync(u32 frame, u64 checksum);
-	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, bool repeated, std::optional<u64>& check);
+	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, RunMode mode, std::optional<u64>& check);
 
 	struct RollbackReplay
 	{
@@ -406,12 +407,15 @@ namespace Netplay
 		double settled_ms = 0;
 		double lead_frames = 0;
 		Common::Timer::Value started = 0;
+		Common::Timer::Value exec_start = 0;
+		Common::Timer::Value exec_ticks = 0;
 	};
 	static std::unique_ptr<LiveMatch> s_live;
 
 	struct SilentFrame
 	{
 		u32 frame;
+		RunMode mode;
 		std::optional<u64>& check;
 		u32 vsyncs = 0;
 	};
@@ -2472,7 +2476,7 @@ namespace Netplay
 		}
 		if (frame == 0)
 			QueueLiveCheck(0, *check);
-		else if (!live.core.FinishFrame(check))
+		else if (!live.core.FinishFrame(check, live.exec_ticks))
 			return false;
 
 		Input held = NEUTRAL_INPUT;
@@ -2492,7 +2496,18 @@ namespace Netplay
 		live.max_unconfirmed = std::max(live.max_unconfirmed, outstanding);
 		SetBothPads(inputs[0], inputs[1]);
 		s_applied_inputs = inputs;
+		live.exec_ticks = 0;
+		live.exec_start = Common::Timer::GetCurrentValue();
 		return true;
+	}
+
+	void OnNormalFrameEmulated()
+	{
+		if (!s_live || !s_live->exec_start)
+			return;
+		const auto end = Common::Timer::GetCurrentValue();
+		const auto start = std::exchange(s_live->exec_start, 0);
+		s_live->exec_ticks = end > start ? end - start : 0;
 	}
 
 	bool IsRoomCode(std::string_view code)
@@ -2848,11 +2863,12 @@ namespace Netplay
 		WritePlayerNames();
 		s_internal->vsyncs++;
 		const u32 boundary = s_internal->frame + 1;
-		if (boundary % CHECK_INTERVAL == 0)
+		// Reconstruction reuses the unchanged input's existing check and live candidate.
+		if (s_internal->mode != RunMode::Reconstruct && boundary % CHECK_INTERVAL == 0)
 			s_internal->check = s_live ? SampleLiveCheck(boundary, true) : MemoryChecksum(s_local_blocks[0]);
 	}
 
-	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, bool repeated, std::optional<u64>& check)
+	static bool ExecuteSilentFrame(u32 frame, const Inputs& inputs, RunMode mode, std::optional<u64>& check)
 	{
 		SetBothPads(inputs[0], inputs[1]);
 		for (u32 port = 0; port < inputs.size(); port++)
@@ -2860,11 +2876,12 @@ namespace Netplay
 			// Read back the live pads. A different pair in the log alone proves nothing.
 			if (PadData(port, 0).ToArray() != inputs[port])
 			{
-				Console.ErrorFmt("Netplay: {} pad {} did not apply at frame {}.", repeated ? "corrected" : "wrong", port, frame);
+				const char* label = mode == RunMode::Reconstruct ? "reconstructed" : (mode == RunMode::Repeated ? "corrected" : "wrong");
+				Console.ErrorFmt("Netplay: {} pad {} did not apply at frame {}.", label, port, frame);
 				return false;
 			}
 		}
-		SilentFrame current{frame, check};
+		SilentFrame current{frame, mode, check};
 		s_internal = &current;
 		const bool reached = VMManager::Internal::ExecuteRollbackFrame();
 		s_internal = nullptr;

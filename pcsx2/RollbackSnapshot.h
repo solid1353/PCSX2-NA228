@@ -10,20 +10,26 @@
 #include <optional>
 #include <vector>
 
-// CPU-owned ring. The GS owns each graphics half until the queue drains. A slot is identified
-// by its full frame number on both threads, not just its position in the ring.
+// The pool is fixed after construction. The CPU chooses slots by the CPU tag alone.
+// The GS owns each graphics half until the queue drains.
 class RollbackSnapshots final
 {
 public:
+	using Timer = Common::Timer;
 	static constexpr u32 CAPACITY = 8;
 	explicit RollbackSnapshots(u32 capacity = CAPACITY);
 	~RollbackSnapshots();
 
-	bool Capture(u32 frame);
+	bool Has(u32 frame) const;
+	std::optional<u32> FindAnchor(u32 frame) const;
+	// Returns the CPU capture cost on success. Never evict a frame at or after keep_from.
+	std::optional<Timer::Value> Capture(u32 frame, u32 keep_from);
 	bool Restore(u32 frame);
 	// A replay can rewind to its confirmed prefix to begin an overlapping trial.
 	// Account for that extra restore separately from the corrections being measured.
 	bool RestorePosition(u32 frame);
+	// Only immediately after a successful restore, with both threads drained.
+	void InvalidateAfter(u32 frame);
 	bool ProveRestore(u32 frame);
 	void ReportProof(u32 frames) const;
 	void ReportMetrics() const;
@@ -31,7 +37,6 @@ public:
 	bool GraphicsCaptured() const { return !m_graphics_error; }
 	u32 Capacity() const { return static_cast<u32>(m_slots.size()); }
 
-	using Timer = Common::Timer;
 	struct Timing
 	{
 		Timer::Value total = 0;
@@ -39,6 +44,7 @@ public:
 		u32 longest_frame = 0;
 		u32 count = 0;
 		Timer::Value Add(u32 frame, Timer::Value start, Timer::Value excluded = 0);
+		void Record(u32 frame, Timer::Value elapsed);
 		void Report(const char* label) const;
 	};
 
@@ -61,6 +67,7 @@ private:
 		bool gs = false;
 	};
 
+	Slot* Find(u32 frame);
 	bool Restore(u32 frame, Evidence* proof, bool positioning = false);
 	std::vector<Slot> m_slots;
 	size_t m_cpu_capacity;

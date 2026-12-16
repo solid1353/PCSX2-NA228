@@ -213,6 +213,9 @@ namespace Netplay
 	/// Patch files never load in a session (Patch.cpp): it runs only the game database's patches.
 	void LockSettings(Pcsx2Config& config, const SettingsInterface& si);
 
+	/// Stops the live frame's execution timer before throttling and waiting for input.
+	void OnNormalFrameEmulated();
+
 	/// Puts this PC's own player's input back into pad 1, which holds a player's input from the last VSync, so this
 	/// VSync's input changes apply to what the player holds. Runs on the CPU thread once per VSync, before input is read.
 	void BeforeInputPoll();
