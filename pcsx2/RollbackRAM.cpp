@@ -12,6 +12,7 @@
 #include "common/Console.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace RollbackRAM
@@ -29,6 +30,26 @@ namespace RollbackRAM
 	static u8 s_known;
 	static u8 s_target;
 	static u32 s_frame;
+
+	// A discarded frame tag does not discard the bytes in the slot. Keep tracking
+	// writes against that backing until the next use, including writes by Restore.
+	static std::array<const u8*, RollbackSnapshots::CAPACITY> s_bases;
+	static u32 s_capture_slot;
+	static struct
+	{
+		u32 captures;
+		u32 seeded;
+		u32 incremental;
+		u32 fallback;
+		u32 audited;
+		u32 missed;
+		u64 pages;
+		u64 copied;
+		u64 skipped;
+		u64 runs;
+		u64 audited_pages;
+		RollbackSnapshots::Timing audit;
+	} s_capture_stats;
 
 	static struct
 	{
@@ -48,6 +69,8 @@ namespace RollbackRAM
 	{
 		s_audit = audit;
 		s_known = 0;
+		s_bases = {};
+		s_capture_stats = {};
 		s_stats = {};
 		std::memset(virtual_writes, 0, sizeof(virtual_writes));
 		std::memset(dirty_slots, 0, sizeof(dirty_slots));
@@ -61,6 +84,7 @@ namespace RollbackRAM
 	{
 		tracking = false;
 		s_known = 0;
+		s_bases = {};
 	}
 
 	void Invalidate()
@@ -138,15 +162,88 @@ namespace RollbackRAM
 		s_stats.fold.Add(frame, start);
 	}
 
-	void Capture(u32 frame, u32 slot)
+	void PrepareCapture(u32 frame, u32 slot)
 	{
 		Fold(frame);
-		if (!tracking)
-			return;
-		const u8 bit = static_cast<u8>(1u << slot);
-		for (u32 p = 0; p < Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE; p++)
-			dirty_slots[p] &= ~bit;
-		s_known |= bit;
+		s_capture_slot = slot;
+	}
+
+	void Capture(u8* saved)
+	{
+		const u8 bit = static_cast<u8>(1u << s_capture_slot);
+		const u8* const previous = s_bases[s_capture_slot];
+		const u32 pages = Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE;
+		u32 copied = 0;
+		u32 runs = 0;
+		if (tracking && (s_known & bit) && saved == previous)
+		{
+			s_capture_stats.incremental++;
+			for (u32 p = 0; p < pages;)
+			{
+				if (!(dirty_slots[p] & bit))
+				{
+					p++;
+					continue;
+				}
+				const u32 first = p++;
+				while (p < pages && (dirty_slots[p] & bit))
+					p++;
+				const u32 offset = first * VTLB_PAGE_SIZE;
+				std::memcpy(saved + offset, eeMem->Main + offset, (p - first) * VTLB_PAGE_SIZE);
+				copied += p - first;
+				runs++;
+			}
+		}
+		else
+		{
+			if (tracking && !previous)
+				s_capture_stats.seeded++;
+			else
+				s_capture_stats.fallback++;
+			std::memcpy(saved, eeMem->Main, Ps2MemSize::ExposedRam);
+			copied = pages;
+			runs = 1;
+		}
+
+		// A copy establishes equality for this slot alone. Leave every other slot's bits intact.
+		s_bases[s_capture_slot] = saved;
+		if (tracking)
+		{
+			for (u32 p = 0; p < pages; p++)
+				dirty_slots[p] &= ~bit;
+			s_known |= bit;
+		}
+		s_capture_stats.captures++;
+		s_capture_stats.pages += pages;
+		s_capture_stats.copied += copied;
+		s_capture_stats.skipped += pages - copied;
+		s_capture_stats.runs += runs;
+	}
+
+	bool FinishCapture(u32 frame, bool good)
+	{
+		if (good && s_audit)
+		{
+			// Compare the entire finished EE image independently of the page marks.
+			const u8* const saved = s_bases[s_capture_slot];
+			const auto start = Common::Timer::GetCurrentValue();
+			good = std::memcmp(saved, eeMem->Main, Ps2MemSize::ExposedRam) == 0;
+			s_capture_stats.audit.Add(frame, start);
+			s_capture_stats.audited++;
+			s_capture_stats.audited_pages += Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE;
+			if (!good)
+			{
+				s_capture_stats.missed++;
+				const auto mismatch = std::mismatch(saved, saved + Ps2MemSize::ExposedRam, eeMem->Main);
+				const u32 offset = static_cast<u32>(mismatch.first - saved);
+				Console.ErrorFmt("Netplay EE capture: difference frame={} slot={} page={} offset=0x{:08x}",
+					frame, s_capture_slot, offset / VTLB_PAGE_SIZE, offset);
+				Report();
+			}
+		}
+		if (!good)
+			s_known &= static_cast<u8>(~(1u << s_capture_slot));
+		return good;
 	}
 
 	void PrepareRestore(u32 frame, u32 slot)
@@ -204,7 +301,7 @@ namespace RollbackRAM
 
 	bool Verified()
 	{
-		return s_stats.missed == 0;
+		return s_stats.missed == 0 && s_capture_stats.missed == 0;
 	}
 
 	void Report()
@@ -213,5 +310,11 @@ namespace RollbackRAM
 			s_stats.restores, s_stats.audited, s_stats.pages, s_stats.audited_pages, s_stats.marked, s_stats.changed,
 			s_stats.missed, s_stats.unknown, s_stats.fallback);
 		s_stats.fold.Report("ee_fold");
+		Console.WriteLnFmt("Netplay EE capture: captures={} seeded={} incremental={} fallback={} pages={} copied={} skipped={} "
+		                   "runs={} audited={} audited_pages={} missed={}",
+			s_capture_stats.captures, s_capture_stats.seeded, s_capture_stats.incremental, s_capture_stats.fallback,
+			s_capture_stats.pages, s_capture_stats.copied, s_capture_stats.skipped, s_capture_stats.runs,
+			s_capture_stats.audited, s_capture_stats.audited_pages, s_capture_stats.missed);
+		s_capture_stats.audit.Report("ee_capture_audit");
 	}
 }

@@ -28,7 +28,9 @@ namespace RollbackRAM
 	alignas(64) extern u8 dirty_slots[];
 	void BeforeRemap(u32 virtual_page);
 
-	void Capture(u32 frame, u32 slot);
+	void PrepareCapture(u32 frame, u32 slot);
+	void Capture(u8* saved);
+	bool FinishCapture(u32 frame, bool good);
 	void PrepareRestore(u32 frame, u32 slot);
 	void Restore(const u8* saved);
 	bool Verified();

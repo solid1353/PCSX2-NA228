@@ -159,7 +159,10 @@ static void TransferRAM(RollbackState& state, bool ee)
 	state.Begin(ee ? "ee_ram" : "iop_ram");
 	if (!state.Restoring())
 	{
-		state.Add(ram, size);
+		if (!ee || state.Digest())
+			state.Add(ram, size);
+		else if (u8* saved = state.Take(size))
+			RollbackRAM::Capture(saved);
 		return;
 	}
 

@@ -139,14 +139,18 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 
 	Image& cpu = slot.cpu;
 	RollbackState state(RollbackState::Mode::Capture, {cpu.data.get(), m_cpu_capacity});
-	RollbackRAM::Capture(frame, static_cast<u32>(selected - m_slots.data()));
+	RollbackRAM::PrepareCapture(frame, static_cast<u32>(selected - m_slots.data()));
 	TransferConsole(state);
-	cpu.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
 	cpu.size = state.Size();
 	cpu.high_water = std::max(cpu.high_water, cpu.size);
 	const auto elapsed = m_capture_cpu.Add(frame, start);
-	if (!state.Good())
+	// The independent proof scan must not influence the capture cost used by the skip policy.
+	if (!RollbackRAM::FinishCapture(frame, state.Good()))
+	{
+		cpu.frame.reset();
 		return std::nullopt;
+	}
+	cpu.frame = frame;
 	return elapsed;
 }
 
