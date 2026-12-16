@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "Gif_Unit.h"
 #include "Hardware.h"
 #include "SPU2/spu2.h"
@@ -139,6 +140,13 @@ __ri bool hwMFIFOWrite(u32 addr, const u128* data, uint qwc)
 		const u32 ringsize = (dmacRegs.rbsr.RMSK / 16) + 1;
 		pxAssertMsg( PSM(dmacRegs.rbor.ADDR+ringsize-1) != NULL, "Scratchpad/MFIFO ringbuffer spans into invalid (unmapped) physical memory!" );
 		uint startpos = (addr & dmacRegs.rbsr.RMSK)/16;
+		if (RollbackRAM::tracking)
+		{
+			const u32 first = std::min(qwc, ringsize - startpos);
+			RollbackRAM::MarkRange(dst + startpos, first * sizeof(u128));
+			if (qwc > first)
+				RollbackRAM::MarkRange(dst, (qwc - first) * sizeof(u128));
+		}
 		MemCopy_WrappedDest( data, dst, startpos, ringsize, qwc );
 	}
 	else

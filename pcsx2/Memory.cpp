@@ -31,6 +31,7 @@ BIOS
 #include "SPU2/spu2.h"
 #include "SaveState.h"
 #include "RollbackState.h"
+#include "RollbackRAM.h"
 #include "VUmicro.h"
 
 #include "ps2/HwInternal.h"
@@ -1165,6 +1166,7 @@ void memReset()
 	s_dve_regs[0x7e] = 0x1C; // Status register. 0x1C seems to be the value it's expecting for everything being OK.
 
 	// BIOS is included in eeMem, so it needs to be copied after zeroing.
+	RollbackRAM::Invalidate();
 	std::memset(eeMem, 0, sizeof(*eeMem));
 	CopyBIOSToMemory();
 }

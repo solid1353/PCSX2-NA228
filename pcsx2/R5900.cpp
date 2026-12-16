@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 
 #include "common/Path.h"
 #include "common/StringUtil.h"
@@ -595,7 +596,10 @@ int ParseArgumentString(u32 arg_block)
 
 		bool isSpace = (curchar == ' ');
 		if (isSpace)
+		{
+			RollbackRAM::Mark(PSM(arg_block + i), 1);
 			memset(PSM(arg_block + i), 0, 1);
+		}
 		else if (wasSpace) // then we're at a new arg
 		{
 			if (argc < kMaxArgs)
@@ -655,8 +659,10 @@ void eeloadHook()
 			{
 				arg_ptr = memRead32(cpuRegs.GPR.n.a1.UD[0] + (a * 4));
 				arg_len = strlen((char *)PSM(arg_ptr));
+				RollbackRAM::Mark(PSM(arg_ptr + arg_len), 1);
 				memset(PSM(arg_ptr + arg_len), 0x20, 1);
 			}
+			RollbackRAM::Mark(PSM(arg_ptr + arg_len + 1), EmuConfig.CurrentGameArgs.size() + 1);
 			strcpy((char *)PSM(arg_ptr + arg_len + 1), EmuConfig.CurrentGameArgs.c_str());
 			u32 first_arg_ptr = memRead32(cpuRegs.GPR.n.a1.UD[0]);
 #if DEBUG_LAUNCHARG
@@ -723,6 +729,7 @@ void eeloadHook()
 				if (!strcmp((char*)PSM(g_osdsys_str), "rom0:OSDSYS"))
 				{
 					// Overwrite OSDSYS with game's ELF name
+					RollbackRAM::Mark(PSM(g_osdsys_str), elfname.size() + 1);
 					strcpy((char*)PSM(g_osdsys_str), elfname.c_str());
 					break;
 				}
@@ -769,7 +776,9 @@ void eeloadHook2()
 	// Add args string after game's ELF name that was written over "rom0:OSDSYS" by eeloadHook(). In between the ELF name and args
 	// string we insert a space character so that ParseArgumentString() has one continuous string to process.
 	int game_len = strlen((char *)PSM(g_osdsys_str));
+	RollbackRAM::Mark(PSM(g_osdsys_str + game_len), 1);
 	memset(PSM(g_osdsys_str + game_len), 0x20, 1);
+	RollbackRAM::Mark(PSM(g_osdsys_str + game_len + 1), EmuConfig.CurrentGameArgs.size() + 1);
 	strcpy((char *)PSM(g_osdsys_str + game_len + 1), EmuConfig.CurrentGameArgs.c_str());
 #if DEBUG_LAUNCHARG
 	Console.WriteLn("eeloadHook2: arg block is '%s'.", (char *)PSM(g_osdsys_str));

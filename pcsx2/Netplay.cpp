@@ -15,6 +15,7 @@
 #include "R3000A.h"
 #include "R5900.h"
 #include "RollbackCore.h"
+#include "RollbackRAM.h"
 #include "StateDigest.h"
 #include "Vif_Dynarec.h"
 #include "VUmicro.h"
@@ -2853,7 +2854,8 @@ namespace Netplay
 
 	static void WritePlayerNames()
 	{
-		NA228Detection::WritePlayerNames(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam), s_player_names);
+		if (const u8* field = NA228Detection::WritePlayerNames(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam), s_player_names))
+			RollbackRAM::Mark(field, s_player_names.size());
 	}
 
 	void OnSilentVSync()

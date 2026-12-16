@@ -20,6 +20,7 @@
 #include "IPU/IPUdma.h"
 #include "R3000A.h"
 #include "R5900.h"
+#include "RollbackRAM.h"
 #include "Sif.h"
 #include "SIO/Memcard/MemoryCardProtocol.h"
 #include "SIO/Multitap/MultitapProtocol.h"
@@ -165,8 +166,10 @@ static void TransferRAM(RollbackState& state, bool ee)
 	const u8* const saved = state.Take(size);
 	if (!saved)
 		return;
+	if (ee)
+		return RollbackRAM::Restore(saved);
 #ifdef _M_X86
-	if (!ee && psxCpu == &psxRec)
+	if (psxCpu == &psxRec)
 		return RestoreIopRam(ram, saved, size);
 #endif
 	constexpr u32 page = 4096;
@@ -174,8 +177,6 @@ static void TransferRAM(RollbackState& state, bool ee)
 	{
 		if (std::memcmp(ram + offset, saved + offset, page) == 0)
 			continue;
-		if (ee)
-			mmap_PrepareRamRestore(offset);
 		std::memcpy(ram + offset, saved + offset, page);
 	}
 }

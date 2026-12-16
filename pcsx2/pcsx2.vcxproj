@@ -426,6 +426,7 @@
     <ClCompile Include="Pcsx2Config.cpp" />
     <ClCompile Include="SaveState.cpp" />
     <ClCompile Include="StateDigest.cpp" />
+    <ClCompile Include="RollbackRAM.cpp" />
     <ClCompile Include="RollbackState.cpp" />
     <ClCompile Include="RollbackSnapshot.cpp" />
     <ClCompile Include="RollbackCore.cpp" />
@@ -900,6 +901,7 @@
     <ClInclude Include="Config.h" />
     <ClInclude Include="SaveState.h" />
     <ClInclude Include="StateDigest.h" />
+    <ClInclude Include="RollbackRAM.h" />
     <ClInclude Include="RollbackState.h" />
     <ClInclude Include="RollbackSnapshot.h" />
     <ClInclude Include="RollbackCore.h" />

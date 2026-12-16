@@ -111,6 +111,7 @@ set(pcsx2Sources
 	SaveState.cpp
 	ShiftJisToUnicode.cpp
 	StateDigest.cpp
+	RollbackRAM.cpp
 	RollbackState.cpp
 	RollbackSnapshot.cpp
 	RollbackCore.cpp
@@ -198,6 +199,7 @@ set(pcsx2Headers
 	R5900OpcodeTables.h
 	SaveState.h
 	StateDigest.h
+	RollbackRAM.h
 	RollbackState.h
 	RollbackSnapshot.h
 	RollbackCore.h

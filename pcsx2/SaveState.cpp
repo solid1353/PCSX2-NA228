@@ -19,6 +19,7 @@
 #include "Netplay.h"
 #include "Patch.h"
 #include "R3000A.h"
+#include "RollbackRAM.h"
 #include "SIO/Multitap/MultitapProtocol.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
@@ -532,6 +533,7 @@ public:
 
 	virtual bool FreezeIn(const std::optional<std::vector<u8>>& data) const override
 	{
+		RollbackRAM::Invalidate();
 		return MemorySavestateEntry::FreezeIn(data);
 	}
 };

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "GS.h"
 #include "Gif_Unit.h"
 #include "MTVU.h"
@@ -60,6 +61,7 @@ void vif1TransferToMemory()
 	}
 #endif
 
+	RollbackRAM::Mark(pMem, size * sizeof(u128));
 	MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pMem), size);
 	//	pMem += size;
 

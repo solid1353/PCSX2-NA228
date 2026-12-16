@@ -127,13 +127,15 @@ namespace NA228Detection
 		return names;
 	}
 
-	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
+	uint8_t* WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
 	{
 		const std::optional<uint32_t> base = HeaderBase(ram);
 		if (!base.has_value() || ram.size() - (*base + PLAYER_NAMES_OFFSET) < names.size())
-			return;
+			return nullptr;
 		uint8_t* const field = ram.data() + *base + PLAYER_NAMES_OFFSET;
-		if (std::memcmp(field, names.data(), names.size()) != 0)
-			std::memcpy(field, names.data(), names.size());
+		if (std::memcmp(field, names.data(), names.size()) == 0)
+			return nullptr;
+		std::memcpy(field, names.data(), names.size());
+		return field;
 	}
 } // namespace NA228Detection

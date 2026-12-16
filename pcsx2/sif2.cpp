@@ -5,6 +5,7 @@
 
 #include "R3000A.h"
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "Sif.h"
 #include "IopHw.h"
 
@@ -63,6 +64,7 @@ static __fi bool WriteFifoToEE()
 		return false;
 	}
 
+	RollbackRAM::Mark(ptag, readSize * 16);
 	sif2.fifo.read((u32*)ptag, readSize << 2);
 
 	// Clearing handled by vtlb memory protection and manual blocks.

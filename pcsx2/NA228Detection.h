@@ -44,6 +44,6 @@ namespace NA228Detection
 	PlayerNames MakePlayerNames(std::string_view player1, std::string_view player2);
 
 	// Writes the names into 228.BIN's header once a running NA228 build has loaded it, whenever they differ. Same span
-	// rules as Detect.
-	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names);
+	// rules as Detect. Returns the changed field, or null when no write was needed.
+	uint8_t* WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names);
 } // namespace NA228Detection

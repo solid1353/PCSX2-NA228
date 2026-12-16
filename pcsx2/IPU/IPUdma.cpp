@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "IPU/IPU.h"
 #include "IPU/IPUdma.h"
 #include "IPU/IPU_MultiISA.h"
@@ -176,6 +177,7 @@ void IPU0dma()
 	pMem = dmaGetAddr(ipu0ch.madr, true);
 
 	readsize = std::min(ipu0ch.qwc, (u32)ipuRegs.ctrl.OFC);
+	RollbackRAM::Mark(pMem, readsize * 16);
 	ipu_fifo.out.read(pMem, readsize);
 
 	ipu0ch.madr += readsize << 4;

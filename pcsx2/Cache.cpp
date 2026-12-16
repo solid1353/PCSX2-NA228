@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "Cache.h"
 #include "vtlb.h"
 
@@ -119,7 +120,10 @@ namespace
 
 			CACHE_LOG("Write back at %zx", target);
 			if (tag.isValidPFN())
+			{
+				RollbackRAM::Mark(reinterpret_cast<void*>(target), sizeof(data));
 				*reinterpret_cast<CacheData*>(target) = data;
+			}
 			tag.clearDirty();
 		}
 

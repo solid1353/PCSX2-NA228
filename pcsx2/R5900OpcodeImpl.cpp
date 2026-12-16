@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 
 #include <float.h>
 
@@ -228,6 +229,7 @@ static int __Deci2Call(int call, u32 *addr)
 
 				eeConLog( ShiftJIS_ConvertString(deci2buffer) );
 			}
+			RollbackRAM::Mark(&d2ptr[3], sizeof(d2ptr[3]));
 			((u32*)PSM(deci2addr))[3] = 0;
 			return 1;
 		}

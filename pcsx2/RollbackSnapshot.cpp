@@ -7,7 +7,9 @@
 #include "Gif_Unit.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "MTGS.h"
+#include "Netplay.h"
 #include "R5900.h"
+#include "RollbackRAM.h"
 #include "RollbackState.h"
 #include "vtlb.h"
 
@@ -58,10 +60,12 @@ RollbackSnapshots::RollbackSnapshots(u32 capacity)
 		slot.cpu.data = std::make_unique_for_overwrite<u8[]>(m_cpu_capacity);
 		slot.gs.data = std::make_unique_for_overwrite<u8[]>(m_gs_capacity);
 	}
+	RollbackRAM::Start(!Netplay::IsLiveMatch());
 }
 
 RollbackSnapshots::~RollbackSnapshots()
 {
+	RollbackRAM::Stop();
 	// Also covers cancellation between a capture and its matching restore.
 	if (MTGS::IsOpen())
 		MTGS::WaitGS(false);
@@ -135,6 +139,7 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 
 	Image& cpu = slot.cpu;
 	RollbackState state(RollbackState::Mode::Capture, {cpu.data.get(), m_cpu_capacity});
+	RollbackRAM::Capture(frame, static_cast<u32>(selected - m_slots.data()));
 	TransferConsole(state);
 	cpu.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
 	cpu.size = state.Size();
@@ -209,6 +214,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 		if (frame == 0)
 		{
 			mmap_PrepareRamRestore(0);
+			RollbackRAM::Mark(eeMem->Main, 1);
 			ee.Change(eeMem->Main);
 			iop.Change(iopMem->Main);
 		}
@@ -231,6 +237,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 
 	const auto start_cpu = Timer::GetCurrentValue();
 	RollbackState state(RollbackState::Mode::Restore, {slot.cpu.data.get(), slot.cpu.size});
+	RollbackRAM::PrepareRestore(frame, static_cast<u32>(selected - m_slots.data()));
 	TransferConsole(state);
 	if (!positioning)
 		m_restore_cpu.Add(frame, start_cpu);
@@ -245,7 +252,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 		m_join.Add(frame, join);
 		m_restore.Add(frame, start, setup);
 	}
-	return gs_ok && state.Good() && state.Size() == slot.cpu.size;
+	return gs_ok && state.Good() && state.Size() == slot.cpu.size && RollbackRAM::Verified();
 }
 
 bool RollbackSnapshots::ProveRestore(u32 frame)
@@ -283,6 +290,7 @@ void RollbackSnapshots::ReportMetrics() const
 	m_restore.Report("restore_elapsed");
 	if (m_position.count)
 		m_position.Report("replay_reposition");
+	RollbackRAM::Report();
 }
 
 void RollbackSnapshots::ReportProof(u32 frames) const

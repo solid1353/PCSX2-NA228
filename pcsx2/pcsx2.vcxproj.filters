@@ -428,6 +428,9 @@
     <ClCompile Include="StateDigest.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="RollbackRAM.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="RollbackState.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -1518,6 +1521,9 @@
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="StateDigest.h">
+      <Filter>System\Include</Filter>
+    </ClInclude>
+    <ClInclude Include="RollbackRAM.h">
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="RollbackState.h">

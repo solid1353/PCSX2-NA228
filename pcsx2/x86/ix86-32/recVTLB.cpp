@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "vtlb.h"
 #include "x86/iCore.h"
 #include "x86/iR5900.h"
@@ -625,6 +626,57 @@ int vtlb_DynGenReadQuad_Const(u32 bits, u32 addr_const, vtlb_ReadRegAllocCallbac
 //////////////////////////////////////////////////////////////////////////////////////////
 //                            Dynarec Store Implementations
 
+// Called only for a rollback pool. If either the text-base convention or
+// reachable range ever changes, the affected code can survive until reset.
+// Use full comparisons for the rest of this session in that case.
+static bool RollbackMarkOffset(const u8* target, sptr& disp)
+{
+	disp = reinterpret_cast<sptr>(target) - reinterpret_cast<sptr>(xGetTextPtr());
+	if (static_cast<void*>(xGetTextPtr()) != R5900_TEXTPTR || disp != static_cast<s32>(disp))
+	{
+		RollbackRAM::Disable();
+		return false;
+	}
+	return true;
+}
+
+static void EmitRollbackStore(int addr_reg, bool xmm, int value_reg)
+{
+	// EAX is reserved scratch. Do not steal a cached register or clobber either operand.
+	const bool safe = addr_reg != eax.GetId() && (xmm || value_reg != eax.GetId()) && !_isAllocatableX86reg(eax.GetId());
+	pxAssert(safe);
+	if (!safe)
+	{
+		RollbackRAM::Disable();
+		return;
+	}
+
+	sptr disp;
+	if (RollbackMarkOffset(RollbackRAM::virtual_writes, disp))
+	{
+		xMOV(eax, xRegister32(addr_reg));
+		xSHR(eax, VTLB_PAGE_BITS);
+		xMOV(ptr8[RTEXTPTR + rax + disp], 0xff);
+	}
+}
+
+static void EmitRollbackConstStore(uptr address, u32 bits)
+{
+	// This site always writes through the baked-in host pointer, even for
+	// an unaligned store at the end of a noncontiguous virtual mapping.
+	const uptr offset = address - reinterpret_cast<uptr>(eeMem->Main);
+	if (offset >= Ps2MemSize::ExposedRam)
+		return;
+	const u32 first = static_cast<u32>(offset) >> VTLB_PAGE_BITS;
+	const u32 last = static_cast<u32>(offset + bits / 8 - 1) >> VTLB_PAGE_BITS;
+	for (u32 p = first; p <= last && p < Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE; p++)
+	{
+		sptr disp;
+		if (RollbackMarkOffset(&RollbackRAM::dirty_slots[p], disp))
+			xMOV(ptr8[RTEXTPTR + disp], 0xff);
+	}
+}
+
 void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg)
 {
 #ifdef LOG_STORES
@@ -680,6 +732,10 @@ void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg)
 		xADD(rsp, 16 * 16);
 	}
 #endif
+
+	// Leave this before both paths and outside the instruction span a fastmem fault replaces.
+	if (RollbackRAM::tracking)
+		EmitRollbackStore(addr_reg, xmm, value_reg);
 
 	if (!CHECK_FASTMEM || vtlb_IsFaultingPC(pc))
 	{
@@ -806,6 +862,8 @@ void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value_reg)
 	if (!vmv.isHandler(addr_const))
 	{
 		auto ppf = vmv.assumePtr(addr_const);
+		if (RollbackRAM::tracking)
+			EmitRollbackConstStore(ppf, bits);
 		if (!xmm)
 		{
 			switch (bits)

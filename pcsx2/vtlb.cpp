@@ -17,6 +17,7 @@
 */
 
 #include "Common.h"
+#include "RollbackRAM.h"
 #include "vtlb.h"
 #include "COP0.h"
 #include "Cache.h"
@@ -274,7 +275,9 @@ void vtlb_memWrite(u32 addr, DataType data)
 			}
 		}
 
-		*reinterpret_cast<DataType*>(vmv.assumePtr(addr)) = data;
+		auto* dest = reinterpret_cast<DataType*>(vmv.assumePtr(addr));
+		RollbackRAM::Mark(dest, sizeof(data));
+		*dest = data;
 	}
 	else
 	{
@@ -301,7 +304,9 @@ void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 			}
 		}
 
-		r128_store_unaligned((void*)vmv.assumePtr(mem), value);
+		void* dest = reinterpret_cast<void*>(vmv.assumePtr(mem));
+		RollbackRAM::Mark(dest, sizeof(value));
+		r128_store_unaligned(dest, value);
 	}
 	else
 	{
@@ -348,7 +353,9 @@ bool vtlb_ramWrite(u32 addr, const DataType& data)
 	if (vmv.isHandler(addr)) [[unlikely]]
 		return false;
 
-	std::memcpy(reinterpret_cast<DataType*>(vmv.assumePtr(addr)), &data, sizeof(DataType));
+	void* dest = reinterpret_cast<void*>(vmv.assumePtr(addr));
+	RollbackRAM::Mark(dest, sizeof(data));
+	std::memcpy(dest, &data, sizeof(data));
 	return true;
 }
 
@@ -422,7 +429,9 @@ bool vtlb_memSafeWriteBytes(u32 mem, const void* src, u32 size)
 
 		const size_t remaining_in_page =
 			std::min(VTLB_PAGE_SIZE - (mem & VTLB_PAGE_MASK), static_cast<u32>(sptr_end - sptr));
-		std::memcpy(reinterpret_cast<void*>(vmv.assumePtr(mem)), sptr, remaining_in_page);
+		void* dest = reinterpret_cast<void*>(vmv.assumePtr(mem));
+		RollbackRAM::Mark(dest, remaining_in_page);
+		std::memcpy(dest, sptr, remaining_in_page);
 		sptr += remaining_in_page;
 		mem += remaining_in_page;
 	}
@@ -502,6 +511,7 @@ void GoemonUnloadTlb(u32 key)
 
 				// Unmap the tlb in game cache table
 				// Note: Game copy FEFEFEFE for others data
+				RollbackRAM::Mark(&tlb[i], sizeof(tlb[i]));
 				tlb[i].valid = 0;
 				tlb[i].key = 0xFEFEFEFE;
 				tlb[i].low_add = 0xFEFEFEFE;
@@ -952,7 +962,10 @@ static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageP
 
 		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
 		if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize))
+		{
+			RollbackRAM::Disable();
 			Console.Error("Failed to unmap vaddr %08X", vaddr);
+		}
 
 		// remove reverse mapping
 		auto range = s_fastmem_physical_mapping.equal_range(mainmem_offset);
@@ -994,7 +1007,10 @@ static void vtlb_RemoveFastmemMapping(u32 vaddr)
 	s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
 
 	if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize))
+	{
+		RollbackRAM::Disable();
 		Console.Error("Failed to unmap vaddr %08X", vtlb_HostAlignOffset(vaddr));
+	}
 
 	// remove from reverse map
 	auto range = s_fastmem_physical_mapping.equal_range(mainmem_offset);
@@ -1032,7 +1048,10 @@ static void vtlb_RemoveFastmemMappings()
 		if (vtlb_IsHostCoalesced(page))
 		{
 			if (!s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize))
+			{
+				RollbackRAM::Disable();
 				Console.Error("Failed to unmap vaddr %08X", page * __pagesize);
+			}
 		}
 
 		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
@@ -1161,6 +1180,8 @@ static bool vtlb_SetVirtualPage(u32 vaddr, const VTLBVirtual& entry)
 {
 	VTLBVirtual& slot = vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS];
 	const bool changed = (slot.raw() != entry.raw());
+	if (changed && RollbackRAM::tracking)
+		RollbackRAM::BeforeRemap(vaddr >> VTLB_PAGE_BITS);
 	slot = entry;
 	return changed;
 }
