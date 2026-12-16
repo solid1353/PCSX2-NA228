@@ -1202,7 +1202,8 @@ void iopRecClearRollback(const u8* saved, std::vector<IopRestoreRange>& ranges)
 	pxAssert(!s_iopExecuting);
 	const u32 size = Ps2MemSize::ExposedIopRam;
 	const BASEBLOCKEX* last = recBlocks[recBlocks.LastIndex(Ps2MemSize::TotalIopRam - 4)];
-	bool mirrored = last && last->startpc < Ps2MemSize::TotalIopRam && last->startpc + s_max_block_bytes > size;
+	bool mirrored = size < Ps2MemSize::TotalIopRam && last && last->startpc < Ps2MemSize::TotalIopRam &&
+		last->startpc + s_max_block_bytes > size;
 
 	// A backward branch can end a block at its target before the branch
 	// itself. A change anywhere in the inspected tail can alter that split.
@@ -1221,7 +1222,7 @@ void iopRecClearRollback(const u8* saved, std::vector<IopRestoreRange>& ranges)
 			{
 				const u32 last_word = (emitted_end - 4) & (size - 1);
 				ranges.push_back({last_word, last_word + 4});
-				break;
+				return true;
 			}
 			pc += length;
 		}

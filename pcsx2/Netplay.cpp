@@ -2717,10 +2717,13 @@ namespace Netplay
 		if (!IsActive())
 			return;
 
-		// A savestate's GS dump costs time at every VSync, which a live match can't spare, and a match's starting state
-		// must be the same file on both PCs; a replay keeps it, and a live match in development, which can dump states.
-		if (s_config.replay_path.empty() && (!s_config.make_state_path.empty() || !si.GetBoolValue("NA228", "Development", false)))
-			config.SaveStateGSDump = false;
+		// Keeping a GS dump costs time at every VSync. Only development matches can opt in.
+		// Starting states must be identical on both PCs, and replays keep their normal setting.
+		if (s_config.replay_path.empty())
+		{
+			config.SaveStateGSDump = s_config.make_state_path.empty() && si.GetBoolValue("NA228", "Development", false) &&
+				si.GetBoolValue("NA228", "LiveSaveStateGSDump", false);
+		}
 
 		const Pcsx2Config defaults;
 		config.Cpu = defaults.Cpu;
