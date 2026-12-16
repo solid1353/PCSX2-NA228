@@ -5,6 +5,7 @@
 #include "Host.h"
 #include "Netplay.h"
 #include "R3000A.h"
+#include "RollbackState.h"
 #include "BaseblockEx.h"
 #include "R5900OpcodeTables.h"
 #include "IopBios.h"
@@ -60,6 +61,17 @@ static BASEBLOCK* recROM1 = nullptr; // also here
 static BASEBLOCK* recROM2 = nullptr; // also here
 static BaseBlocks recBlocks;
 static bool s_iopExecuting = false;
+
+// Only some blocks inspect instructions beyond the code they emit. Keep those
+// dependencies for rollback, keyed to this exact compilation until a cache reset.
+struct IopScanTail
+{
+	u32 startpc;
+	u32 end;
+	uptr fnptr;
+};
+static std::vector<IopScanTail> s_scan_tails;
+
 // The longest stretch of code a block was compiled from since the last reset, in bytes. Blocks are kept by where they
 // start, so to find those that reach an address, psxRecClearMem looks this far below it.
 static u32 s_max_block_bytes = 0;
@@ -1035,6 +1047,7 @@ void recResetIOP()
 		memset(s_pInstCache, 0, sizeof(EEINST) * s_nInstCacheSize);
 
 	recBlocks.Reset();
+	s_scan_tails.clear();
 	g_psxMaxRecMem = 0;
 	s_max_block_bytes = 0;
 
@@ -1044,6 +1057,7 @@ void recResetIOP()
 static void recShutdown()
 {
 	recBlocks.Reset();
+	s_scan_tails.clear();
 	recLutReserve.deallocate();
 
 	safe_free(s_pInstCache);
@@ -1138,6 +1152,99 @@ static __fi void recClearIOP(u32 Addr, u32 Size)
 	u32 pc = Addr;
 	while (pc < Addr + Size * 4)
 		pc += PSXREC_CLEARM(pc);
+}
+
+// Mirrors share physical LUT entries, but the compiled block keys retain the
+// mirror offset. A clear through just one key can discard another key's marker.
+// Follow the extent of each removed group through all mirrors to include any
+// other blocks sharing its markers. Each added extent retires a group first.
+static void ClearMirroredRollbackRanges(std::vector<IopRestoreRange>& ranges, u32 size)
+{
+	for (size_t i = 0; i < ranges.size(); i++)
+	{
+		const IopRestoreRange range = ranges[i];
+		for (u32 base = 0; base < Ps2MemSize::TotalIopRam; base += size)
+		{
+			const u32 start = base + range.start;
+			const u32 end = base + range.end;
+			int index = recBlocks.LastIndex(end - 4);
+			while (const BASEBLOCKEX* block = recBlocks[index])
+			{
+				if (block->startpc + s_max_block_bytes <= start)
+					break;
+				if (block->startpc >= end || block->size == 0 || block->startpc + block->size * 4 <= start)
+				{
+					index--;
+					continue;
+				}
+
+				u32 lower, upper;
+				recBlocks.RemoveGroup(block->startpc, s_max_block_bytes, false, lower, upper);
+				upper = std::min(upper, Ps2MemSize::TotalIopRam);
+				for (u32 pc = lower; pc < upper;)
+				{
+					const u32 offset = pc & (size - 1);
+					const u32 length = std::min(upper - pc, size - offset);
+					iopClearRecLUT(PSX_GETBLOCK(offset), length);
+					ranges.push_back({offset, offset + length});
+					pc += length;
+				}
+				if (lower == 0)
+					break;
+				index = recBlocks.LastIndex(lower - 4);
+			}
+		}
+	}
+}
+
+void iopRecClearRollback(const u8* saved, std::vector<IopRestoreRange>& ranges)
+{
+	pxAssert(!s_iopExecuting);
+	const u32 size = Ps2MemSize::ExposedIopRam;
+	const BASEBLOCKEX* last = recBlocks[recBlocks.LastIndex(Ps2MemSize::TotalIopRam - 4)];
+	bool mirrored = last && last->startpc < Ps2MemSize::TotalIopRam && last->startpc + s_max_block_bytes > size;
+
+	// A backward branch can end a block at its target before the branch
+	// itself. A change anywhere in the inspected tail can alter that split.
+	std::erase_if(s_scan_tails, [&](const IopScanTail& tail) {
+		const BASEBLOCKEX* block = recBlocks.Get(tail.startpc);
+		if (!block || block->startpc != tail.startpc || block->fnptr != tail.fnptr)
+			return true;
+		if (tail.end > size)
+			mirrored = true;
+		const u32 emitted_end = tail.startpc + block->size * 4;
+		for (u32 pc = emitted_end; pc < tail.end;)
+		{
+			const u32 offset = pc & (size - 1);
+			const u32 length = std::min(tail.end - pc, size - offset);
+			if (std::memcmp(iopMem->Main + offset, saved + offset, length) != 0)
+			{
+				const u32 last_word = (emitted_end - 4) & (size - 1);
+				ranges.push_back({last_word, last_word + 4});
+				break;
+			}
+			pc += length;
+		}
+		return false;
+	});
+
+	const auto earlier = [](const IopRestoreRange& a, const IopRestoreRange& b) { return a.start < b.start; };
+	if (!std::is_sorted(ranges.begin(), ranges.end(), earlier))
+		std::sort(ranges.begin(), ranges.end(), earlier);
+	size_t count = 0;
+	for (const IopRestoreRange range : ranges)
+	{
+		if (count && range.start <= ranges[count - 1].end)
+			ranges[count - 1].end = std::max(ranges[count - 1].end, range.end);
+		else
+			ranges[count++] = range;
+	}
+	ranges.resize(count);
+
+	if (mirrored)
+		return ClearMirroredRollbackRanges(ranges, size);
+	for (const IopRestoreRange range : ranges)
+		psxCpu->Clear(range.start, (range.end - range.start) / 4);
 }
 
 void psxSetBranchReg()
@@ -1751,6 +1858,9 @@ static void iopRecRecompile(const u32 startpc)
 
 StartRecomp:
 
+	// At a split, i is the branch we inspected. At the length limit it
+	// is the first word we did not inspect. Analysis reads up to s_nEndBlock.
+	const u32 inspected_end = link_next_block ? i : std::max(s_nEndBlock, i + 4);
 	s_nBlockFF = false;
 	if (s_branchTo == startpc)
 	{
@@ -1848,6 +1958,11 @@ StartRecomp:
 
 	pxAssert(xGetPtr() - recPtr < _64kb);
 	const BASEBLOCKEX& block = recBlocks.Finish(static_cast<u32>(xGetPtr() - recPtr));
+	if (psxpc < inspected_end && block.startpc < Ps2MemSize::TotalIopRam && Netplay::IsActive())
+	{
+		const u32 end = std::min(block.startpc + (inspected_end - startpc), Ps2MemSize::TotalIopRam);
+		s_scan_tails.push_back({block.startpc, end, block.fnptr});
+	}
 	Perf::iop.RegisterPC((void*)block.fnptr, block.x86size, block.startpc);
 
 	recPtr = xGetPtr();

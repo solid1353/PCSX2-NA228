@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <span>
+#include <vector>
 
 // One traversal describes what can survive a boundary. A snapshot is local to this VM and its
 // memory mappings. Only the digest needs a host-independent representation of pointers.
@@ -76,6 +77,16 @@ private:
 };
 
 void TransferConsole(RollbackState& state);
+
+#ifdef _M_X86
+struct IopRestoreRange
+{
+	u32 start;
+	u32 end;
+};
+
+void iopRecClearRollback(const u8* saved, std::vector<IopRestoreRange>& ranges);
+#endif
 
 // State owned by individual devices.
 void rcntState(RollbackState& state);

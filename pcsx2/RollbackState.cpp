@@ -37,6 +37,7 @@
 #include "vtlb.h"
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 extern bool hBlanking;
@@ -74,6 +75,82 @@ static void TransferVU(RollbackState& state, VURegs& vu)
 		state.AddValue(vu);
 }
 
+#ifdef _M_X86
+static void RestoreIopRam(u8* ram, const u8* saved, u32 size)
+{
+	constexpr u32 page = 4096;
+	constexpr u32 magic = 0x41e00000;
+	const bool mirrored = size < Ps2MemSize::TotalIopRam;
+	std::array<u32, Ps2MemSize::TotalIopRam / page> dirty;
+	size_t count = 0;
+	std::vector<IopRestoreRange> ranges;
+
+	const auto word = [](const u8* data, u32 offset) {
+		u32 value;
+		std::memcpy(&value, data + offset, sizeof(value));
+		return value;
+	};
+
+	// irxImportTableAddr walks back from the stub, starting 0x18 bytes
+	// before it and stopping strictly short of 0x2000. RAM can repeat.
+	const auto imports = [&](u32 header) {
+		const u32 start = header + 0x18;
+		const u32 end = header + 0x2000;
+		if (start < size)
+			ranges.push_back({start, std::min(end, size)});
+		if (mirrored && end > size)
+			ranges.push_back({std::max(start, size) - size, end - size});
+	};
+
+	for (u32 offset = 0; offset < size; offset += page)
+	{
+		if (std::memcmp(ram + offset, saved + offset, page) == 0)
+			continue;
+		dirty[count++] = offset;
+		const u32 end = offset + page;
+		u32 run = end;
+		for (u32 w = offset; w < end; w += 4)
+		{
+			const u32 old_word = word(ram, w);
+			const u32 new_word = word(saved, w);
+			if (old_word == new_word)
+			{
+				if (run != end)
+				{
+					ranges.push_back({run, w});
+					run = end;
+				}
+				continue;
+			}
+
+			if (run == end)
+				run = w;
+			if (old_word == magic || new_word == magic)
+				imports(w);
+
+			// psxRecompileIrxImport also reads the eight-byte library name.
+			// A disappearing header is covered by the change to its magic.
+			for (u32 delta : {12u, 16u})
+			{
+				if (w < delta && !mirrored)
+					continue;
+				const u32 header = (w - delta) & (size - 1);
+				if (word(saved, header) == magic)
+					imports(header);
+			}
+		}
+		if (run != end)
+			ranges.push_back({run, end});
+	}
+
+	// Keep both images intact until the compiler has checked its lookahead.
+	if (count)
+		iopRecClearRollback(saved, ranges);
+	for (size_t i = 0; i < count; i++)
+		std::memcpy(ram + dirty[i], saved + dirty[i], page);
+}
+#endif
+
 static void TransferRAM(RollbackState& state, bool ee)
 {
 	u8* const ram = ee ? eeMem->Main : iopMem->Main;
@@ -88,6 +165,10 @@ static void TransferRAM(RollbackState& state, bool ee)
 	const u8* const saved = state.Take(size);
 	if (!saved)
 		return;
+#ifdef _M_X86
+	if (!ee && psxCpu == &psxRec)
+		return RestoreIopRam(ram, saved, size);
+#endif
 	constexpr u32 page = 4096;
 	for (u32 offset = 0; offset < size; offset += page)
 	{
@@ -95,11 +176,6 @@ static void TransferRAM(RollbackState& state, bool ee)
 			continue;
 		if (ee)
 			mmap_PrepareRamRestore(offset);
-		else
-		{
-			// A compiled IOP import stub can depend on a library header up to 0x2000 bytes earlier.
-			psxCpu->Clear(offset, std::min(page + 0x2000, size - offset) / 4);
-		}
 		std::memcpy(ram + offset, saved + offset, page);
 	}
 }
