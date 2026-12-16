@@ -27,6 +27,7 @@
 #include "common/FileSystem.h"
 #include "common/Path.h"
 #include "common/Perf.h"
+#include "common/ScopedGuard.h"
 #include "DebugTools/Breakpoints.h"
 
 //#define DUMP_BLOCKS 1
@@ -58,6 +59,7 @@ static BASEBLOCK* recROM = nullptr; // and here
 static BASEBLOCK* recROM1 = nullptr; // also here
 static BASEBLOCK* recROM2 = nullptr; // also here
 static BaseBlocks recBlocks;
+static bool s_iopExecuting = false;
 // The longest stretch of code a block was compiled from since the last reset, in bytes. Blocks are kept by where they
 // start, so to find those that reach an address, psxRecClearMem looks this far below it.
 static u32 s_max_block_bytes = 0;
@@ -71,7 +73,6 @@ static EEINST* s_pInstCache = nullptr;
 static u32 s_nInstCacheSize = 0;
 
 static BASEBLOCK* s_pCurBlock = nullptr;
-static BASEBLOCKEX* s_pCurBlockEx = nullptr;
 
 static u32 s_nEndBlock = 0; // what psxpc the current block ends
 static u32 s_branchTo;
@@ -1042,6 +1043,7 @@ void recResetIOP()
 
 static void recShutdown()
 {
+	recBlocks.Reset();
 	recLutReserve.deallocate();
 
 	safe_free(s_pInstCache);
@@ -1090,7 +1092,16 @@ static __noinline s32 recExecuteBlock(s32 eeCycles)
 	// 	mov         edx,dword ptr [iopCycleEE (832A84h)]
 	// 	lea         eax,[edx+ecx]
 
-	((void (*)())iopEnterRecompiledCode)();
+	// A store or event in a block can invalidate it and then return to it.
+	{
+		pxAssert(!s_iopExecuting);
+		s_iopExecuting = true;
+		ScopedGuard end_execution = []() {
+			s_iopExecuting = false;
+			recBlocks.FlushDeferredLinks();
+		};
+		((void (*)())iopEnterRecompiledCode)();
+	}
 
 	return psxRegs.iopBreak + psxRegs.iopCycleEE;
 }
@@ -1115,7 +1126,7 @@ static __fi u32 psxRecClearMem(u32 pc)
 	pc = HWADDR(pc);
 
 	u32 lowerextent, upperextent;
-	recBlocks.RemoveGroup(pc, s_max_block_bytes, lowerextent, upperextent);
+	recBlocks.RemoveGroup(pc, s_max_block_bytes, s_iopExecuting, lowerextent, upperextent);
 
 	iopClearRecLUT(PSX_GETBLOCK(lowerextent), upperextent - lowerextent);
 
@@ -1634,6 +1645,9 @@ static void iopRecRecompile(const u32 startpc)
 		recResetIOP();
 	}
 
+	// Both compiler stubs are entered by jump. No previous IOP block can resume.
+	recBlocks.FlushDeferredLinks();
+
 	xSetTextPtr(R3000A_TEXTPTR);
 	xSetPtr(recPtr);
 	recPtr = xGetAlignedCallTarget();
@@ -1642,10 +1656,7 @@ static void iopRecRecompile(const u32 startpc)
 
 	pxAssert(s_pCurBlock->GetFnptr() == (uptr)iopJITCompile || s_pCurBlock->GetFnptr() == (uptr)iopJITCompileInBlock);
 
-	s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
-
-	if (!s_pCurBlockEx || s_pCurBlockEx->startpc != HWADDR(startpc))
-		s_pCurBlockEx = recBlocks.New(HWADDR(startpc), (uptr)recPtr);
+	recBlocks.New(HWADDR(startpc), (uptr)recPtr);
 
 	psxbranch = 0;
 
@@ -1791,7 +1802,7 @@ StartRecomp:
 	}
 
 	pxAssert((psxpc - startpc) >> 2 <= 0xffff);
-	s_pCurBlockEx->size = (psxpc - startpc) >> 2;
+	recBlocks.Current().size = (psxpc - startpc) >> 2;
 	s_max_block_bytes = std::max(s_max_block_bytes, psxpc - startpc);
 
 	// Mark the rest of the block's instructions, so a write to any of them drops it: psxRecClearMem.
@@ -1836,16 +1847,14 @@ StartRecomp:
 	pxAssert(xGetPtr() < SysMemory::GetIOPRecEnd());
 
 	pxAssert(xGetPtr() - recPtr < _64kb);
-	s_pCurBlockEx->x86size = xGetPtr() - recPtr;
-
-	Perf::iop.RegisterPC((void*)s_pCurBlockEx->fnptr, s_pCurBlockEx->x86size, s_pCurBlockEx->startpc);
+	const BASEBLOCKEX& block = recBlocks.Finish(static_cast<u32>(xGetPtr() - recPtr));
+	Perf::iop.RegisterPC((void*)block.fnptr, block.x86size, block.startpc);
 
 	recPtr = xGetPtr();
 
 	pxAssert((g_psxHasConstReg & g_psxFlushedConstReg) == g_psxHasConstReg);
 
 	s_pCurBlock = NULL;
-	s_pCurBlockEx = NULL;
 }
 
 R3000Acpu psxRec = {

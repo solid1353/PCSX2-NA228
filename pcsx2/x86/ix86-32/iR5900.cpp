@@ -92,7 +92,6 @@ EEINST* s_pInstCache = nullptr;
 static u32 s_nInstCacheSize = 0;
 
 static BASEBLOCK* s_pCurBlock = nullptr;
-static BASEBLOCKEX* s_pCurBlockEx = nullptr;
 u32 s_nEndBlock = 0; // what pc the current block ends
 u32 s_branchTo;
 static bool s_nBlockFF;
@@ -401,6 +400,8 @@ static const void* UnmappedRecLUTPage = nullptr;
 
 static void recEventTest()
 {
+	// Blocks jump to DispatcherEvent. Its return path goes to DispatcherReg.
+	recBlocks.FlushDeferredLinks();
 	_cpuEventTest_Shared();
 
 	// A netplay frame boundary leaves here too. Re-entry goes through EnterRecompiledCode, which jumps to
@@ -785,6 +786,7 @@ static void recExecute()
 	}
 
 	eeCpuExecuting = false;
+	recBlocks.FlushDeferredLinks();
 
 	EE::Profiler.Print();
 }
@@ -838,7 +840,7 @@ void recClear(u32 addr, u32 size)
 	addr = HWADDR(addr);
 
 	recBlocks.RemoveOverlapping(addr, static_cast<u64>(addr) + static_cast<u64>(size) * 4, s_max_block_bytes,
-		recIsBlockBeingCompiled, recForgetBlock);
+		eeCpuExecuting && !eeEventTestIsActive, recIsBlockBeingCompiled, recForgetBlock);
 }
 
 // Forgets every block, as recClear does a range's. The code stays where it is, since a block is running: it goes on
@@ -847,7 +849,8 @@ void recClear(u32 addr, u32 size)
 // Nothing is known to do that while a block is being compiled; that block would stay.
 static void recClearAll()
 {
-	recBlocks.RemoveOverlapping(0, u64(1) << 32, 0xffffffffu, recIsBlockBeingCompiled, recForgetBlock);
+	recBlocks.RemoveOverlapping(0, u64(1) << 32, 0xffffffffu, eeCpuExecuting && !eeEventTestIsActive,
+		recIsBlockBeingCompiled, recForgetBlock);
 }
 
 
@@ -985,7 +988,7 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 		case 57: // SWC1
 		case 54: // LQC2
 		case 62: // SQC2
-			// fprintf(stderr, "SWAPPING coprocessor load delay slot (block %08X) %08X %s\n", s_pCurBlockEx->startpc, pc, disasm.c_str());
+			// fprintf(stderr, "SWAPPING coprocessor load delay slot (block %08X) %08X %s\n", recBlocks.Current().startpc, pc, disasm.c_str());
 			break;
 
 		case 0: // SPECIAL
@@ -1093,7 +1096,7 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 
 				case 20: // W
 				{
-					// fprintf(stderr, "Swapping FPU delay slot (block %08X) %08X %s\n", s_pCurBlockEx->startpc, pc, disasm.c_str());
+					// fprintf(stderr, "Swapping FPU delay slot (block %08X) %08X %s\n", recBlocks.Current().startpc, pc, disasm.c_str());
 				}
 				break;
 
@@ -1122,7 +1125,7 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 					break;
 			}
 
-			// fprintf(stderr, "Swapping COP2 delay slot (block %08X) %08X %s\n", s_pCurBlockEx->startpc, pc, disasm.c_str());
+			// fprintf(stderr, "Swapping COP2 delay slot (block %08X) %08X %s\n", recBlocks.Current().startpc, pc, disasm.c_str());
 		}
 		break;
 
@@ -1891,7 +1894,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 				else if (COP2IsQOP(cpuRegs.code))
 				{
 					Console.Warning("Possible incorrect Q value used in COP2. If the game is broken, please report to https://github.com/pcsx2/pcsx2.");
-					for (u32 i = s_pCurBlockEx->startpc; i < s_nEndBlock; i += 4)
+					for (u32 i = recBlocks.Current().startpc; i < s_nEndBlock; i += 4)
 					{
 						std::string disasm = "";
 						disR5900Fasm(disasm, memRead32(i), i, false);
@@ -1917,7 +1920,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 					{
 						std::string disasm;
 						Console.Warning("Possible old value used in COP2 code. If the game is broken, please report to https://github.com/pcsx2/pcsx2.");
-						for (u32 i = s_pCurBlockEx->startpc; i < s_nEndBlock; i += 4)
+						for (u32 i = recBlocks.Current().startpc; i < s_nEndBlock; i += 4)
 						{
 							disasm = "";
 							disR5900Fasm(disasm, memRead32(i), i, false);
@@ -2228,7 +2231,7 @@ static bool recSkipTimeoutLoop(s32 reg, bool is_timeout_loop)
 	if (!EmuConfig.Speedhacks.WaitLoop || !is_timeout_loop)
 		return false;
 
-	DevCon.WriteLn("[EE] Skipping timeout loop at 0x%08X -> 0x%08X", s_pCurBlockEx->startpc, s_nEndBlock);
+	DevCon.WriteLn("[EE] Skipping timeout loop at 0x%08X -> 0x%08X", recBlocks.Current().startpc, s_nEndBlock);
 
 	// basically, if the time it takes the loop to run is shorter than the
 	// time to the next event, then we want to skip ahead to the event, but
@@ -2284,6 +2287,8 @@ static void recRecompile(const u32 startpc)
 		recResetRaw();
 	}
 
+	recBlocks.FlushDeferredLinks();
+
 	xSetTextPtr(R5900_TEXTPTR);
 	xSetPtr(recPtr);
 	recPtr = xGetAlignedCallTarget();
@@ -2292,12 +2297,7 @@ static void recRecompile(const u32 startpc)
 
 	pxAssert(s_pCurBlock->GetFnptr() == (uptr)JITCompile);
 
-	s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
-	pxAssert(!s_pCurBlockEx || s_pCurBlockEx->startpc != HWADDR(startpc));
-
-	s_pCurBlockEx = recBlocks.New(HWADDR(startpc), (uptr)recPtr);
-
-	pxAssert(s_pCurBlockEx);
+	recBlocks.New(HWADDR(startpc), (uptr)recPtr);
 
 	if (HWADDR(startpc) == EELOAD_START)
 	{
@@ -2739,7 +2739,7 @@ StartRecomp:
 	}
 
 	pxAssert((pc - startpc) >> 2 <= 0xffff);
-	s_pCurBlockEx->size = (pc - startpc) >> 2;
+	recBlocks.Current().size = (pc - startpc) >> 2;
 
 	s_max_block_bytes = std::max(s_max_block_bytes, pc - startpc);
 
@@ -2794,22 +2794,21 @@ StartRecomp:
 
 	pxAssert(xGetPtr() < SysMemory::GetEERecEnd());
 
-	s_pCurBlockEx->x86size = static_cast<u32>(xGetPtr() - recPtr);
+	const BASEBLOCKEX& block = recBlocks.Finish(static_cast<u32>(xGetPtr() - recPtr));
 
 #if 0
 	// Example: Dump both x86/EE code
 	if (startpc == 0x456630) {
-		iDumpBlock(s_pCurBlockEx->startpc, s_pCurBlockEx->size*4, s_pCurBlockEx->fnptr, s_pCurBlockEx->x86size);
+		iDumpBlock(block.startpc, block.size*4, block.fnptr, block.x86size);
 	}
 #endif
-	Perf::ee.RegisterPC((void*)s_pCurBlockEx->fnptr, s_pCurBlockEx->x86size, s_pCurBlockEx->startpc);
+	Perf::ee.RegisterPC((void*)block.fnptr, block.x86size, block.startpc);
 
 	recPtr = xGetPtr();
 
 	pxAssert((g_cpuHasConstReg & g_cpuFlushedConstReg) == g_cpuHasConstReg);
 
 	s_pCurBlock = nullptr;
-	s_pCurBlockEx = nullptr;
 }
 
 R5900cpu recCpu = {

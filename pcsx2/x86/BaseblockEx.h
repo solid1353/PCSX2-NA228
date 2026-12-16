@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "common/Assertions.h"
 
@@ -27,6 +30,7 @@ struct BASEBLOCKEX
 	u32 startpc;
 	u32 size;    // The size in dwords (equivalent to the number of instructions)
 	u32 x86size; // The size in byte of the translated x86 instructions
+	u32 first_link; // Outgoing jumps emitted by this generation. Zero ends the list.
 
 #ifdef PCSX2_DEVBUILD
 	// Could be useful to instrument the block
@@ -34,6 +38,8 @@ struct BASEBLOCKEX
 	//u64 ltime; // regs it assumes to have set already
 #endif
 };
+
+static_assert(std::is_trivially_copyable_v<BASEBLOCKEX>);
 
 class BaseBlockArray
 {
@@ -75,7 +81,7 @@ public:
 		reserve(size);
 	}
 
-	BASEBLOCKEX* insert(u32 startpc, uptr fnptr)
+	int insert(u32 startpc, uptr fnptr)
 	{
 		if (_Size + 1 >= _Reserved)
 		{
@@ -108,7 +114,7 @@ public:
 		blocks[imin].fnptr = fnptr;
 
 		_Size++;
-		return &blocks[imin];
+		return imin;
 	}
 
 	__fi BASEBLOCKEX& operator[](int idx) const
@@ -149,6 +155,21 @@ protected:
 	uptr recompiler;
 	BaseBlockArray blocks;
 
+	// The block array moves on insertion and erasure. Only keep indices across those
+	// operations. Each one-based handle identifies exactly one entry in links.
+	struct LinkHandle
+	{
+		linkiter_t site;
+		u32 next;
+	};
+	std::vector<LinkHandle> link_handles;
+	u32 free_link = 0;
+	u32 deferred_links = 0;
+	int current = -1;
+
+	void RetireLinks(u32 head, bool defer);
+	void Remove(int first, int last, bool defer_links);
+
 public:
 	BaseBlocks()
 		: recompiler(0)
@@ -161,7 +182,30 @@ public:
 		recompiler = reinterpret_cast<uptr>(recompiler_);
 	}
 
-	BASEBLOCKEX* New(u32 startpc, uptr fnptr);
+	void New(u32 startpc, uptr fnptr);
+
+	BASEBLOCKEX& Current()
+	{
+		pxAssert(current >= 0);
+		return blocks[current];
+	}
+
+	const BASEBLOCKEX& Finish(u32 x86size)
+	{
+		BASEBLOCKEX& block = Current();
+		block.x86size = x86size;
+		current = -1;
+		return block;
+	}
+
+	// A callback can return into removed code and still take its outgoing jumps.
+	// Call this only once no such code can resume.
+	void FlushDeferredLinks()
+	{
+		if (deferred_links)
+			RetireLinks(std::exchange(deferred_links, 0), false);
+	}
+
 	int LastIndex(u32 startpc) const;
 	//BASEBLOCKEX* GetByX86(uptr ip);
 
@@ -189,35 +233,6 @@ public:
 		return (*this)[Index(startpc)];
 	}
 
-	__fi void Remove(int first, int last)
-	{
-		pxAssert(first <= last);
-		int idx = first;
-		do
-		{
-			pxAssert(idx <= last);
-
-			//u32 startpc = blocks[idx].startpc;
-			std::pair<linkiter_t, linkiter_t> range = links.equal_range(blocks[idx].startpc);
-			for (linkiter_t i = range.first; i != range.second; ++i)
-				*(u32*)i->second = recompiler - (i->second + 4);
-
-			if (IsDevBuild)
-			{
-				// Clear the first instruction to 0xcc (breakpoint), as a way to assert if some
-				// static jumps get left behind to this block.  Note: Do not clear more than the
-				// first byte, since this code is called during exception handlers and event handlers
-				// both of which expect to be able to return to the recompiled code.
-
-				BASEBLOCKEX effu(blocks[idx]);
-				memset((void*)effu.fnptr, 0xcc, 1);
-			}
-		} while (idx++ < last);
-
-		// TODO: remove links from this block?
-		blocks.erase(first, last + 1);
-	}
-
 	void Link(u32 pc, s32* jumpptr);
 
 	// Blocks overlap: a block runs from its first instruction to where its own code ends, whatever was compiled before
@@ -229,7 +244,7 @@ public:
 	// Removes every block compiled from code in [addr, end), in whole or in part, except those keep(startpc) says to
 	// keep, after calling removed(startpc) for each.
 	template <typename Keep, typename Removed>
-	void RemoveOverlapping(u32 addr, u64 end, u32 max_block_bytes, Keep keep, Removed removed)
+	void RemoveOverlapping(u32 addr, u64 end, u32 max_block_bytes, bool defer_links, Keep keep, Removed removed)
 	{
 		if (end <= addr || blocks.size() == 0)
 			return;
@@ -253,19 +268,19 @@ public:
 			}
 			else if (last >= 0)
 			{
-				Remove(blockidx + 1, last);
+				Remove(blockidx + 1, last, defer_links);
 				last = -1;
 			}
 		}
 
 		if (last >= 0)
-			Remove(blockidx + 1, last);
+			Remove(blockidx + 1, last, defer_links);
 	}
 
 	// Removes the group of blocks around the instruction at pc: those compiled from it, those that overlap them, and
 	// so on, until no block left overlaps the group. Gives the stretch of code the group was compiled from,
 	// [lowerextent, upperextent), which is [pc, pc + 4) when no block was compiled from pc.
-	void RemoveGroup(u32 pc, u32 max_block_bytes, u32& lowerextent, u32& upperextent)
+	void RemoveGroup(u32 pc, u32 max_block_bytes, bool defer_links, u32& lowerextent, u32& upperextent)
 	{
 		lowerextent = pc;
 		upperextent = pc + 4;
@@ -298,11 +313,15 @@ public:
 		}
 
 		if (last >= first)
-			Remove(first, last);
+			Remove(first, last, defer_links);
 	}
 
 	__fi void Reset()
 	{
+		current = -1;
+		deferred_links = 0;
+		free_link = 0;
+		link_handles.clear();
 		blocks.clear();
 		links.clear();
 	}
