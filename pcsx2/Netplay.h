@@ -200,6 +200,9 @@ namespace Netplay
 	/// The savestate the session's VM loads right after it starts, in place of running from power-on, or empty.
 	const std::string& GetStartState();
 
+	/// The game mode agreed before boot or read from the recording. Also used when reloading an ended replay.
+	bool UsesAppMode();
+
 	/// Runs once the session's VM has started, and loaded the match's state if it starts from one, before it runs.
 	void OnVMStarted();
 

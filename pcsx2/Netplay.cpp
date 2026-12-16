@@ -69,8 +69,8 @@ namespace Netplay
 	// One pad's state, in the 18-byte layout input recordings use (InputRecordingFile::writePadData).
 	using Input = std::array<u8, 18>;
 
-	// Every packet starts with magic, version, the sender's input delay, an input count and its type. During a match
-	// the host's delay is the one both use, and the guest takes it from the host's packets.
+	// Every packet starts with magic, version, the sender's input delay, an input count and its type.
+	// Start and StartAck carry app mode in the count byte. During a match the guest takes the host's delay.
 	static constexpr u32 MAGIC = 0x4e32414e; // "NA2N"
 	static constexpr u8 VERSION = 7;
 	static constexpr size_t COMMON_SIZE = 8;
@@ -217,6 +217,8 @@ namespace Netplay
 	// The players' names the game draws, as 228.BIN's header holds them: the host's from its session, the guest's
 	// from the host's Start packet, a replay's from its recording; zero for none.
 	static NA228Detection::PlayerNames s_player_names{};
+	// Both PCs must write the same header even if only one was launched by the app.
+	static bool s_app_mode = false;
 	static std::atomic<bool> s_configured{false};
 	static std::atomic<bool> s_ended{false};
 	// The latest session plays back a recorded match, which it stays once the replay is over.
@@ -1032,7 +1034,7 @@ namespace Netplay
 		Write32(&packet[0], MAGIC);
 		packet[4] = VERSION;
 		packet[5] = static_cast<u8>(s_input_delay);
-		packet[6] = static_cast<u8>(count);
+		packet[6] = static_cast<u8>((type == PacketType::Start || type == PacketType::StartAck) ? s_app_mode : count);
 		packet[7] = static_cast<u8>(type);
 	}
 
@@ -1225,6 +1227,8 @@ namespace Netplay
 						s_start_ping_ms = static_cast<u32>(value >> 32);
 						// The host's names, whatever this PC was given, so both write the same bytes.
 						std::memcpy(s_player_names.data(), &packet[COMMON_SIZE + 8], s_player_names.size());
+						// The guest acknowledges the combined mode, including its own launch.
+						s_app_mode = s_app_mode || packet[6] != 0;
 						s_start_received = true;
 					}
 					SendLobbyPacket(PacketType::StartAck, value);
@@ -1232,8 +1236,11 @@ namespace Netplay
 				break;
 			}
 			case PacketType::StartAck:
-				if (s_config.host && static_cast<u32>(value) == s_input_delay)
+				if (s_config.host && s_phase == Phase::Lobby && static_cast<u32>(value) == s_input_delay)
+				{
+					s_app_mode = s_app_mode || packet[6] != 0;
 					s_start_acknowledged = true;
+				}
 				break;
 		}
 	}
@@ -1697,9 +1704,9 @@ namespace Netplay
 	// Both PCs, from the first VSync after power-on: checks the games every CHECK_INTERVAL VSyncs, sends this VSync's
 	// local input for the frame the delay ahead, waits for the other player's input for this frame, and writes both
 	// into the pads.
-	// The recording's author: "NA2.28", then, when the match has the players' names, their bytes in hex, which its
-	// replay writes as the match did.
+	// The recording keeps the match's names and app mode together, independent of the replay's launcher.
 	static constexpr std::string_view RECORDING_AUTHOR = "NA2.28";
+	static constexpr std::string_view APP_MODE_SUFFIX = " app";
 
 	static std::string RecordingAuthor()
 	{
@@ -1710,6 +1717,8 @@ namespace Netplay
 			for (const u8 byte : s_player_names)
 				fmt::format_to(std::back_inserter(author), "{:02x}", byte);
 		}
+		if (s_app_mode)
+			author += APP_MODE_SUFFIX;
 		return author;
 	}
 
@@ -1809,7 +1818,11 @@ namespace Netplay
 		}
 		if (recorded[1] != ours[1])
 			Console.WriteLnFmt("Netplay: the replay was recorded on build {}, this is {}.", recorded[1], ours[1]);
-		s_player_names = RecordedPlayerNames(replay->getAuthor());
+		std::string_view author(replay->getAuthor());
+		s_app_mode = author.ends_with(APP_MODE_SUFFIX);
+		if (s_app_mode)
+			author.remove_suffix(APP_MODE_SUFFIX.size());
+		s_player_names = RecordedPlayerNames(author);
 		s_replay_frames = replay->getTotalFrames();
 		s_replay_checks.clear();
 		if (std::FILE* checks = FileSystem::OpenCFile((s_config.replay_path + ".sync").c_str(), "rb"))
@@ -2121,6 +2134,7 @@ namespace Netplay
 	{
 		CloseConnection();
 		s_config = std::move(config);
+		s_app_mode = Host::RunByNA228App();
 		s_bios_path = EmuConfig.FullpathToBios();
 		s_phase = Phase::Lobby;
 		s_input_delay = 0;
@@ -2434,6 +2448,11 @@ namespace Netplay
 	const std::string& GetStartState()
 	{
 		return s_config.state_path;
+	}
+
+	bool UsesAppMode()
+	{
+		return s_app_mode;
 	}
 
 	void OnVMStarted()

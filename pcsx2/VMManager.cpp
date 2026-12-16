@@ -2360,6 +2360,12 @@ std::string VMManager::GetCurrentSaveStateFileName(s32 slot, bool backup)
 	return GetSaveStateFileName(s_disc_serial.c_str(), s_disc_crc, slot, backup);
 }
 
+static void ApplyNA228AppMode(bool netplay)
+{
+	NA228Detection::WriteAppMode(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam),
+		netplay ? Netplay::UsesAppMode() : Host::RunByNA228App());
+}
+
 bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_start)
 {
 	if (Netplay::IsActive() && !netplay_start)
@@ -2387,6 +2393,8 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 		return false;
 	}
 
+	// A loaded header can belong to a different launcher. A replay restarts here before its session is active again.
+	ApplyNA228AppMode(netplay_start);
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
 	{
@@ -3881,6 +3889,9 @@ void VMManager::Internal::PollInputOnCPUThread()
 	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
 	PINEServer::AgentControl::OnInputFrameProcessed();
 	CaptureScript::Runtime::ApplyInput();
+
+	// The game may reload 228.BIN. Restore the launcher's mode before this VSync's netplay checksum.
+	ApplyNA228AppMode(Netplay::IsActive());
 
 	// Last, so a replaying input recording supplies the local player's input.
 	Netplay::OnVSync();

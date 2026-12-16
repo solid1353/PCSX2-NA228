@@ -20,6 +20,8 @@ namespace NA228Detection
 	// 228.BIN's header word the mod takes the launch language from, and the players' names after it.
 	static constexpr uint32_t LAUNCH_LANGUAGE_OFFSET = 0x2c;
 	static constexpr uint32_t PLAYER_NAMES_OFFSET = 0x30;
+	static constexpr uint32_t APP_MODE_OFFSET = 0x54;
+	static_assert(PLAYER_NAMES_OFFSET + PLAYER_NAMES_SIZE == APP_MODE_OFFSET);
 
 	static std::atomic<uint32_t> s_launch_language{0};
 	// Set from the command line before the game starts, so the CPU thread only reads it.
@@ -127,13 +129,24 @@ namespace NA228Detection
 		return names;
 	}
 
-	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
+	static void WriteField(std::span<uint8_t> ram, uint32_t offset, std::span<const uint8_t> bytes)
 	{
 		const std::optional<uint32_t> base = HeaderBase(ram);
-		if (!base.has_value() || ram.size() - (*base + PLAYER_NAMES_OFFSET) < names.size())
+		if (!base.has_value() || *base + offset + bytes.size() > std::min<size_t>(ram.size(), EE_RAM_SIZE))
 			return;
-		uint8_t* const field = ram.data() + *base + PLAYER_NAMES_OFFSET;
-		if (std::memcmp(field, names.data(), names.size()) != 0)
-			std::memcpy(field, names.data(), names.size());
+		uint8_t* const field = ram.data() + *base + offset;
+		if (std::memcmp(field, bytes.data(), bytes.size()) != 0)
+			std::memcpy(field, bytes.data(), bytes.size());
+	}
+
+	void WriteAppMode(std::span<uint8_t> ram, bool app_mode)
+	{
+		const std::array<uint8_t, 4> word{static_cast<uint8_t>(app_mode), 0, 0, 0};
+		WriteField(ram, APP_MODE_OFFSET, word);
+	}
+
+	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
+	{
+		WriteField(ram, PLAYER_NAMES_OFFSET, names);
 	}
 } // namespace NA228Detection
