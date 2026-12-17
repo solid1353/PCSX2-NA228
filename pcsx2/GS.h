@@ -237,7 +237,7 @@ extern bool gsIsInterlaced;
 
 extern void gsReset();
 extern void gsSetVideoMode(GS_VideoMode mode);
-extern void gsPostVsyncStart();
+extern void gsPostVsyncStart(bool defer_present = false);
 
 extern void gsWrite8(u32 mem, u8 value);
 extern void gsWrite16(u32 mem, u16 value);

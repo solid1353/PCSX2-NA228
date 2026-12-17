@@ -58,6 +58,7 @@
 #include <deque>
 #include <filesystem>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "common/RedtapeWindows.h"
 // libjuice draws its random numbers from Windows' cryptography API.
 #pragma comment(lib, "bcrypt.lib")
 #endif
@@ -1076,6 +1078,72 @@ namespace Netplay
 		s_description_status.reset();
 	}
 
+#ifdef _WIN32
+	struct PowerThrottlingStateCompat
+	{
+		ULONG Version;
+		ULONG ControlMask;
+		ULONG StateMask;
+	};
+	static constexpr ULONG POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4;
+	static bool s_power_throttling_applied = false;
+	static bool s_prev_power_throttling_valid = false;
+	static PowerThrottlingStateCompat s_prev_power_throttling = {};
+
+	static void EnableNetplayTimerResolution()
+	{
+		if (s_power_throttling_applied)
+			return;
+		HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		if (!kernel32)
+			return;
+		using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+		using GetProcInfoFn = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+		const auto set_fn = reinterpret_cast<SetProcInfoFn>(GetProcAddress(kernel32, "SetProcessInformation"));
+		if (!set_fn)
+			return;
+		const auto get_fn = reinterpret_cast<GetProcInfoFn>(GetProcAddress(kernel32, "GetProcessInformation"));
+		s_prev_power_throttling = {};
+		s_prev_power_throttling.Version = 1;
+		s_prev_power_throttling_valid =
+			get_fn && get_fn(GetCurrentProcess(), ProcessPowerThrottling, &s_prev_power_throttling, sizeof(s_prev_power_throttling));
+
+		PowerThrottlingStateCompat state = {};
+		state.Version = 1;
+		state.ControlMask = POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+		state.StateMask = 0;
+		if (set_fn(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)))
+			s_power_throttling_applied = true;
+	}
+
+	static void RestoreNetplayTimerResolution()
+	{
+		if (!s_power_throttling_applied)
+			return;
+		s_power_throttling_applied = false;
+		HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		if (!kernel32)
+			return;
+		using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+		const auto set_fn = reinterpret_cast<SetProcInfoFn>(GetProcAddress(kernel32, "SetProcessInformation"));
+		if (!set_fn)
+			return;
+		PowerThrottlingStateCompat state = {};
+		if (s_prev_power_throttling_valid)
+		{
+			state = s_prev_power_throttling;
+		}
+		else
+		{
+			state.Version = 1;
+			state.ControlMask = 0;
+			state.StateMask = 0;
+		}
+		set_fn(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+		s_prev_power_throttling_valid = false;
+	}
+#endif
+
 	static void CloseConnection()
 	{
 		s_stop_session.store(true, std::memory_order_release);
@@ -1093,6 +1161,9 @@ namespace Netplay
 			s_agent = nullptr;
 		}
 		s_connected.store(false, std::memory_order_release);
+#ifdef _WIN32
+		RestoreNetplayTimerResolution();
+#endif
 		std::lock_guard lock(s_inbox_mutex);
 		s_inbox.clear();
 		s_relays.reset();
@@ -1637,6 +1708,9 @@ namespace Netplay
 		s_local_until = s_config.timing.delay;
 		s_own_input = NEUTRAL_INPUT;
 		StartRecording();
+#ifdef _WIN32
+		EnableNetplayTimerResolution();
+#endif
 		s_phase = Phase::Playing;
 
 		std::lock_guard lock(s_room_mutex);
@@ -2377,7 +2451,7 @@ namespace Netplay
 
 	// Rebuild holds in frame order. A changed input can affect later predictions
 	// even though no packet for those frames has arrived yet.
-	static bool ReconcileLive(u32 frame, Input& held)
+	static bool ReconcileLive(u32 frame, Input& held, const RollbackCore::BetweenJobs& between_jobs = {})
 	{
 		LiveMatch& live = *s_live;
 		RollbackCore& core = live.core;
@@ -2429,7 +2503,7 @@ namespace Netplay
 		const u32 restored = core.Restored();
 		const u64 repeated = core.Repeated();
 		const u32 host_frame = g_FrameCount;
-		const bool ok = core.Confirm(until) && core.Advance(std::nullopt);
+		const bool ok = core.Confirm(until) && core.Advance(std::nullopt, between_jobs);
 		g_FrameCount = host_frame;
 		const u32 depth = earliest ? frame - *earliest : 0;
 		if (!ok || core.Frame() != frame || core.Confirmed() != until ||
@@ -2502,6 +2576,265 @@ namespace Netplay
 		return true;
 	}
 
+	static bool HasDirtyLiveInputs(u32 frame, u32* first_dirty_out = nullptr)
+	{
+		LiveMatch& live = *s_live;
+		const u32 until = std::min(frame, s_remote_until);
+		if (frame == 0 || frame - until >= s_config.timing.cap || live.core.Frame() != frame ||
+			live.core.Confirmed() != live.confirmed || until < live.confirmed ||
+			frame - live.confirmed > s_config.timing.cap)
+			return false;
+
+		Input held = NEUTRAL_INPUT;
+		if (live.confirmed)
+		{
+			const Slot& previous = s_remote[(live.confirmed - 1) % RING_SIZE];
+			if (previous.tag != live.confirmed)
+				return false;
+			held = previous.input;
+		}
+		for (u32 f = live.confirmed; f < frame; f++)
+		{
+			const Slot& remote = s_remote[f % RING_SIZE];
+			const bool actual = remote.tag == f + 1;
+			if (s_local[f % RING_SIZE].tag != f + 1 || (f < until && !actual))
+				return false;
+			if (actual)
+				held = remote.input;
+			if (live.core.HasChangedInput(f, PlayerInputs(f, held)))
+			{
+				if (first_dirty_out)
+					*first_dirty_out = f;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static bool BeginLiveFrameIdle(u32 frame)
+	{
+		LiveMatch& live = *s_live;
+		std::optional<u64> check;
+		if (frame % CHECK_INTERVAL == 0)
+		{
+			if (live.candidate.sample.tag != frame + 1)
+				return false;
+			check = live.candidate.sample.checksum;
+		}
+		if (frame == 0)
+		{
+			live.started = Common::Timer::GetCurrentValue();
+			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
+				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
+			Console.WriteLn("Netplay: the match starts.");
+			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
+			{
+				std::lock_guard lock(s_room_mutex);
+				s_room.stage = Stage::Playing;
+			}
+			const RoomState room = GetRoomState();
+			s_live_ping_ms = room.ping_ms;
+			{
+				std::lock_guard lock(s_stats_mutex);
+				s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
+				s_stats_live = true;
+			}
+			UpdateRoute();
+			QueueLiveCheck(0, *check);
+		}
+		else if (!live.core.FinishFrame(check, live.exec_ticks))
+		{
+			return false;
+		}
+
+		u64 target_t = 0;
+		const bool has_deadline = VMManager::Internal::GetNextFrameDeadline(&target_t);
+		bool deadline_handled = false;
+		bool deadline_fired_inside_rerun = false;
+
+		const auto on_deadline_reached = [&](bool inside_rerun) {
+			if (deadline_handled)
+				return;
+			deadline_handled = true;
+			if (inside_rerun)
+				deadline_fired_inside_rerun = true;
+
+			const u64 now_ticks = GetCPUTicks();
+			if (has_deadline)
+				VMManager::Internal::CommitFrameDeadline(target_t, now_ticks);
+
+			MTGS::PresentStagedFrame();
+
+			const Input saved_pad0 = ToInput(PadData(0, 0));
+			const Input saved_pad1 = ToInput(PadData(1, 0));
+			VMManager::Internal::PollInputForNetplay(!inside_rerun);
+
+			const u32 target_frame = frame + s_config.timing.delay;
+			Input polled = ToInput(PadData(0, 0));
+			s_own_input = polled;
+			Input input = polled;
+			{
+				std::lock_guard lock(s_agent_mutex);
+				if (auto entry = s_agent_inputs.upper_bound(target_frame); entry != s_agent_inputs.begin() && (--entry)->second)
+					input = *entry->second;
+			}
+			s_local[target_frame % RING_SIZE] = {target_frame + 1, input};
+			s_local_until = target_frame + 1;
+			SendInputs();
+			SetBothPads(saved_pad0, saved_pad1);
+
+			const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+			if (s_last_live_ping == 0 || Common::Timer::ConvertValueToMilliseconds(now - s_last_live_ping) >= LIVE_PING_MS)
+			{
+				s_last_live_ping = now;
+				SendLobbyPacket(PacketType::Ping, s_last_live_ping);
+			}
+			if (s_last_vsync != 0)
+			{
+				const float late_ms = static_cast<float>(Common::Timer::ConvertValueToMilliseconds(now - s_last_vsync)) - s_last_wait_ms;
+				if (late_ms >= LATE_VSYNC_MS && late_ms < 2000.0f)
+				{
+					s_window_late++;
+					s_window_longest_late_ms = std::max(s_window_longest_late_ms, late_ms);
+				}
+			}
+			s_last_vsync = now;
+			if (s_window_start == 0)
+			{
+				s_window_start = now;
+				s_window_first_frame = frame;
+			}
+			else if (Common::Timer::ConvertValueToMilliseconds(now - s_window_start) >= STATS_WINDOW_MS)
+			{
+				EndStatsWindow(now);
+			}
+		};
+
+		const u64 spin_margin_ticks = static_cast<u64>(1.5 * static_cast<double>(GetTickFrequency()) / 1000.0);
+		while (!deadline_handled && has_deadline && GetCPUTicks() < target_t)
+		{
+			Receive(0.0);
+			if (!IsActive())
+				return false;
+
+			u32 first_dirty = 0;
+			if (HasDirtyLiveInputs(frame, &first_dirty))
+			{
+				Input early_held = NEUTRAL_INPUT;
+				const bool ok = ReconcileLive(frame, early_held, [&]() {
+					if (!deadline_handled && has_deadline && GetCPUTicks() >= target_t)
+						on_deadline_reached(true);
+				});
+				if (deadline_fired_inside_rerun)
+				{
+					deadline_fired_inside_rerun = false;
+					Host::PumpMessagesOnCPUThread();
+					if (!IsActive() || VMManager::GetState() != VMState::Running)
+						return false;
+				}
+				if (!ok)
+					return false;
+				continue;
+			}
+
+			const u64 now_ticks = GetCPUTicks();
+			if (now_ticks + spin_margin_ticks >= target_t)
+			{
+				while (GetCPUTicks() < target_t)
+				{
+				}
+				break;
+			}
+
+			const double sleep_limit_ms =
+				static_cast<double>(target_t - spin_margin_ticks - now_ticks) * 1000.0 / static_cast<double>(GetTickFrequency());
+			std::unique_lock lock(s_inbox_mutex);
+			const Common::Timer::Value now_timer = Common::Timer::GetCurrentValue();
+			double wait_ms = sleep_limit_ms;
+			bool packet_ready = false;
+			for (const Received& pkt : s_inbox)
+			{
+				if (pkt.arrived <= now_timer)
+				{
+					packet_ready = true;
+					break;
+				}
+				wait_ms = std::min(wait_ms, Common::Timer::ConvertValueToMilliseconds(pkt.arrived - now_timer));
+			}
+			if (!packet_ready && wait_ms > 0.0 && !Stopping())
+				s_inbox_changed.wait_for(lock, std::chrono::duration<double, std::milli>(wait_ms));
+		}
+
+		if (!deadline_handled)
+		{
+			on_deadline_reached(false);
+			if (!IsActive() || VMManager::GetState() != VMState::Running)
+				return false;
+		}
+
+		Receive(0.0);
+		if (!IsActive())
+			return false;
+
+		const double timeout_ms = s_remote_until > s_config.timing.delay ? PEER_TIMEOUT_MS : PREMATCH_TIMEOUT_MS;
+		Common::Timer::Value last_send = Common::Timer::GetCurrentValue();
+		Common::Timer::Value waiting_since = last_send;
+		const auto at_cap = [frame] { return frame >= s_remote_until && frame - s_remote_until >= s_config.timing.cap; };
+		if (at_cap())
+			live.waiting_since = last_send;
+		while (at_cap())
+		{
+			Receive(1.0);
+			if (!IsActive())
+				return false;
+
+			const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+			if (Common::Timer::ConvertValueToMilliseconds(now - last_send) >= RESEND_MS)
+			{
+				SendInputs();
+				last_send = now;
+			}
+			if (!KeepWaiting(now, waiting_since, timeout_ms))
+				return false;
+		}
+
+		{
+			const float waited_ms = static_cast<float>(FinishCapWait());
+			s_last_wait_ms = waited_ms;
+			s_window_waits_ms.push_back(waited_ms);
+			if (s_peer_frame_arrived != 0)
+			{
+				const double since_ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - s_peer_frame_arrived);
+				s_window_lead_frames += static_cast<double>(frame) - (s_peer_frame + (since_ms + s_live_ping_ms / 2.0) / VSYNC_MS);
+			}
+			std::lock_guard lock(s_stats_mutex);
+			s_stats.wait_ms += (waited_ms - s_stats.wait_ms) * WAIT_AVERAGE_WEIGHT;
+		}
+
+		Input held = NEUTRAL_INPUT;
+		if (!ReconcileLive(frame, held) || s_local[frame % RING_SIZE].tag != frame + 1)
+			return false;
+		const Slot& remote = s_remote[frame % RING_SIZE];
+		const bool predicted = remote.tag != frame + 1;
+		const Inputs inputs = PlayerInputs(frame, predicted ? held : remote.input);
+		if (!live.core.BeginFrame(inputs))
+			return false;
+		if (predicted)
+		{
+			live.guesses[frame % live.guesses.size()] = {frame + 1, held};
+			live.predicted++;
+		}
+		const u32 outstanding = frame + 1 - std::min(frame + 1, s_remote_until);
+		live.max_unconfirmed = std::max(live.max_unconfirmed, outstanding);
+		SetBothPads(inputs[0], inputs[1]);
+		s_applied_inputs = inputs;
+		s_frame++;
+		s_playing_frame.store(s_frame, std::memory_order_release);
+		live.exec_ticks = 0;
+		live.exec_start = Common::Timer::GetCurrentValue();
+		return true;
+	}
+
 	void OnNormalFrameEmulated()
 	{
 		if (!s_live || !s_live->exec_start)
@@ -2524,6 +2857,10 @@ namespace Netplay
 	{
 		CloseConnection();
 		s_config = std::move(config);
+		const char* idle_env = std::getenv("PCSX2_NETPLAY_IDLE_SCHEDULE");
+		s_config.idle_schedule = (idle_env != nullptr && std::strcmp(idle_env, "1") == 0);
+		if (s_config.idle_schedule && s_config.replay_path.empty() && s_config.make_state_path.empty())
+			Console.WriteLn("Netplay: idle-time correction scheduling enabled.");
 		s_bios_path = EmuConfig.FullpathToBios();
 		s_phase = Phase::Lobby;
 		s_connection_failed.store(false);
@@ -2858,6 +3195,20 @@ namespace Netplay
 			RollbackRAM::Mark(field, s_player_names.size());
 	}
 
+	bool UseIdleSchedule()
+	{
+		return IsLiveMatch() && s_phase == Phase::Playing && s_config.idle_schedule;
+	}
+
+	void OnDeferredVSync()
+	{
+		if (!IsActive() || s_phase != Phase::Playing)
+			return;
+		WritePlayerNames();
+		if (s_frame % CHECK_INTERVAL == 0)
+			SampleLiveCheck(s_frame, false);
+	}
+
 	void OnSilentVSync()
 	{
 		// The match sampled its check here, before the VBlank interrupt and the
@@ -3118,6 +3469,20 @@ namespace Netplay
 			SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 			WriteDigest(s_replay_frames, s_replay_frames);
 			FinishReplay();
+			return true;
+		}
+		if (UseIdleSchedule() && s_live)
+		{
+			const u32 frame = s_frame;
+			if (BeginLiveFrameIdle(frame))
+				return false;
+			if (IsActive())
+			{
+				if (VMManager::GetState() == VMState::Running)
+					EndAtVSync("rollback_failed", TRANSLATE_NOOP("Netplay", "rollback failed at VSync {}"), frame);
+				else
+					End("stopped", TRANSLATE_NOOP("Netplay", "emulation stopped"));
+			}
 			return true;
 		}
 		if (s_frame == 0)

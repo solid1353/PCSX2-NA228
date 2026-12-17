@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 
 // A session supplies one frame executor and receives checks only for the confirmed
 // prefix. No knowledge of prediction, packets, input delay or replay scheduling.
@@ -25,6 +26,7 @@ public:
 	using Inputs = std::array<Input, 2>;
 	using Execute = bool (*)(u32 frame, const Inputs& inputs, RunMode mode, std::optional<u64>& check);
 	using PublishCheck = void (*)(u32 boundary, u64 checksum);
+	using BetweenJobs = std::function<void()>;
 
 	enum class Correction
 	{
@@ -37,11 +39,12 @@ public:
 
 	RollbackCore(Execute execute, PublishCheck publish, u32 capacity = CAPACITY);
 	Correction Correct(u32 frame, const Inputs& inputs);
+	bool HasChangedInput(u32 frame, const Inputs& inputs) const;
 	// Inputs strictly before boundary are final. Checks waiting on a correction
 	// become publishable only after the corrected frame actually returns.
 	bool Confirm(u32 boundary);
 	// A session with no further input can finish pending corrections at its current boundary.
-	bool Advance(const std::optional<Inputs>& inputs);
+	bool Advance(const std::optional<Inputs>& inputs, const BetweenJobs& between_jobs = {});
 	// A presented frame runs in the normal dispatcher. Begin after draining any
 	// corrections, then finish at the next returned event test with its VSync check.
 	bool BeginFrame(const Inputs& inputs);

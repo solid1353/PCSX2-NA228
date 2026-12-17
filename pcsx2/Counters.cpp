@@ -511,20 +511,27 @@ static __fi void VSyncStart(u64 sCycle)
 	VMManager::Internal::VSyncOnCPUThread();
 
 	const bool silent = Netplay::IsSilentFrame();
+	const bool idle_schedule = !silent && Netplay::UseIdleSchedule();
 	if (!silent)
 	{
 		Netplay::OnNormalFrameEmulated();
-		if (!VMManager::Internal::IsExecutionInterrupted())
+		if (!idle_schedule && !VMManager::Internal::IsExecutionInterrupted())
 			VMManager::Internal::Throttle();
 
 		// Put capture commands on the same GS queue as this completed recording frame.
 		g_InputRecording.prepareVideoFrame();
 		CaptureScript::Runtime::PrepareVideoFrame();
 	}
-	gsPostVsyncStart(); // MUST be after framelimit; doing so before causes funk with frame times!
+	gsPostVsyncStart(idle_schedule); // MUST be after framelimit; doing so before causes funk with frame times!
 
 	if (silent)
 		Netplay::OnSilentVSync();
+	else if (idle_schedule)
+	{
+		g_InputRecording.finishVideoFrame();
+		CaptureScript::Runtime::EndFrame();
+		Netplay::OnDeferredVSync();
+	}
 	else
 	{
 		g_InputRecording.finishVideoFrame();

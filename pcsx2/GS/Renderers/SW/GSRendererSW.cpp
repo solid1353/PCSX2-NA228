@@ -68,7 +68,7 @@ void GSRendererSW::Destroy()
 	m_output = nullptr;
 }
 
-void GSRendererSW::VSync(u32 field, bool registers_written, bool idle_frame, bool silent)
+void GSRendererSW::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present)
 {
 	Sync(0); // IncAge might delete a cached texture in use
 
@@ -89,7 +89,7 @@ void GSRendererSW::VSync(u32 field, bool registers_written, bool idle_frame, boo
 	//
 	*/
 
-	GSRenderer::VSync(field, registers_written, idle_frame, silent);
+	GSRenderer::VSync(field, registers_written, idle_frame, silent, defer_present);
 
 	m_tc->IncAge();
 

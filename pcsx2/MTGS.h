@@ -33,6 +33,7 @@ namespace MTGS
 		MTVUGSPacket,
 		InitAndReadFIFO,
 		AsyncCall,
+		PresentStaged,
 	};
 
 	struct FreezeData
@@ -54,6 +55,9 @@ namespace MTGS
 	/// the current frame with the correct proportions. Should only be called from the CPU thread.
 	void PresentCurrentFrame();
 
+	/// Presents the finished frame staged by a deferred VSync. FIFO-ordered on the GS ring buffer.
+	void PresentStagedFrame();
+
 	/// Wakes the GS thread to check for overlay updates. May be called from any thread.
 	void WakeForUI();
 
@@ -66,7 +70,7 @@ namespace MTGS
 	void Freeze(FreezeAction mode, FreezeData& data);
 
 	int GetCurrentVsyncQueueSize();
-	void PostVsyncStart(bool registers_written);
+	void PostVsyncStart(bool registers_written, bool defer_present = false);
 	void InitAndReadFIFO(u8* mem, u32 qwc);
 
 	void RunOnGSThread(AsyncCallType func);

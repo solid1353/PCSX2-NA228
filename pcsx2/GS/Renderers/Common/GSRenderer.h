@@ -34,6 +34,23 @@ private:
 	void SaveOSDSnapshot();
 	u32 m_skipped_duplicate_frames = 0;
 
+	struct StagedPresent
+	{
+		bool valid = false;
+		bool blank_frame = false;
+		bool registers_written = false;
+		bool fb_sprite_frame = false;
+		bool skip_frame = false;
+		bool idle_frame = false;
+		GSVector2i real_size{0, 0};
+		GSVideoMode video_mode = GSVideoMode::Unknown;
+		u32 field = 0;
+	};
+	GSTexture* m_staged_present = nullptr;
+	StagedPresent m_staged_present_info;
+	bool m_presenting_staged = false;
+	void ReleaseStagedPresent();
+
 protected:
 	GSVector2i m_real_size{0, 0};
 
@@ -50,7 +67,8 @@ public:
 
 	virtual void UpdateRenderFixes();
 
-	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent);
+	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present = false);
+	void PresentStagedFrame();
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

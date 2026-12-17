@@ -64,17 +64,31 @@ GSRenderer::GSRenderer()
 
 GSRenderer::~GSRenderer() = default;
 
+void GSRenderer::ReleaseStagedPresent()
+{
+	if (m_staged_present && g_gs_device)
+		g_gs_device->Recycle(m_staged_present);
+	m_staged_present = nullptr;
+	m_staged_present_info = {};
+	m_presenting_staged = false;
+}
+
 void GSRenderer::Reset(bool hardware_reset)
 {
 	// Clear the current display texture.
 	if (hardware_reset)
+	{
+		ReleaseStagedPresent();
 		g_gs_device->ClearCurrent();
+	}
 
 	GSState::Reset(hardware_reset);
 }
 
 void GSRenderer::Destroy()
 {
+	ReleaseStagedPresent();
+
 	// GSclose ends replay capture; a renderer switch keeps its single output file open.
 	if (!GSCapture::IsRecordingReplay())
 		GSCapture::EndCapture();
@@ -599,7 +613,7 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
-void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool silent)
+void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present)
 {
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -677,6 +691,50 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 		m_recent_gs_dump_frames.clear();
 		if (EmuConfig.SaveStateGSDump)
 			PrepareDumpState();
+		return;
+	}
+
+	if (defer_present)
+	{
+		// Retain the completed display image in a dedicated texture so later
+		// rollback restores or silent reruns cannot overwrite it before the
+		// frame deadline calls PresentStagedFrame().
+		GSTexture* current = g_gs_device->GetCurrent();
+		if (current && !blank_frame)
+		{
+			if (!m_staged_present || m_staged_present->GetWidth() != current->GetWidth() ||
+				m_staged_present->GetHeight() != current->GetHeight() ||
+				m_staged_present->GetFormat() != current->GetFormat())
+			{
+				if (m_staged_present)
+					g_gs_device->Recycle(m_staged_present);
+				m_staged_present = g_gs_device->CreateRenderTarget(
+					current->GetWidth(), current->GetHeight(), current->GetFormat(), false);
+			}
+			if (m_staged_present)
+				g_gs_device->CopyRect(current, m_staged_present, GSVector4i(0, 0, current->GetWidth(), current->GetHeight()), 0, 0);
+		}
+
+		m_staged_present_info = {
+			true,
+			blank_frame,
+			registers_written,
+			fb_sprite_frame,
+			skip_frame,
+			idle_frame,
+			m_real_size,
+			GetVideoMode(),
+			field,
+		};
+
+		if (!idle_frame)
+			g_gs_device->AgePool();
+		g_perfmon.EndFrame(idle_frame);
+		if ((g_perfmon.GetFrame() & 0x1f) == 0)
+			g_perfmon.Update();
+
+		RecordRecentGSDumpFrame(field);
+		g_gs_device->SubmitWithoutPresent();
 		return;
 	}
 
@@ -867,6 +925,116 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()) && GSConfig.SaveTransferImages)
 		DumpTransferImages();
+}
+
+void GSRenderer::PresentStagedFrame()
+{
+	if (!m_staged_present_info.valid)
+		return;
+
+	m_staged_present_info.valid = false;
+	const StagedPresent& staged = m_staged_present_info;
+
+	// Skip presentation when running uncapped while vsync is on.
+	if (staged.skip_frame || g_gs_device->ShouldSkipPresentingFrame())
+	{
+		if (BeginPresentFrame(true))
+			EndPresentFrame();
+
+		PerformanceMetrics::Update(staged.registers_written, staged.fb_sprite_frame, staged.skip_frame);
+	}
+	else
+	{
+		GSVector4i src_rect;
+		GSVector4 src_uv, draw_rect;
+		GSTexture* current = (!staged.blank_frame && m_staged_present) ? m_staged_present : nullptr;
+		if (current)
+		{
+			src_rect = CalculateDrawSrcRect(current, staged.real_size);
+			src_uv = GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy();
+			float present_aspect_ratio;
+			draw_rect = CalculateDrawDstRect(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight(),
+				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
+				staged.video_mode == GSVideoMode::SDTV_480P, &present_aspect_ratio);
+			s_last_draw_rect = draw_rect;
+			s_present_aspect_ratio.store(present_aspect_ratio, std::memory_order_relaxed);
+
+			if (GSConfig.CASMode != GSCASMode::Disabled)
+			{
+				static bool cas_log_once = false;
+				if (g_gs_device->Features().cas_sharpening)
+				{
+					const bool sharpen_only = (GSConfig.CASMode == GSCASMode::SharpenOnly ||
+					                           (current->GetWidth() > g_gs_device->GetWindowWidth() &&
+					                            current->GetHeight() > g_gs_device->GetWindowHeight()));
+					g_gs_device->CAS(current, src_rect, src_uv, draw_rect, sharpen_only);
+				}
+				else if (!cas_log_once)
+				{
+					Host::AddIconOSDMessage("CASUnsupported", ICON_FA_TRIANGLE_EXCLAMATION,
+						TRANSLATE_SV("GS", "CAS is not available, your graphics driver does not support the required functionality."),
+						10.0f);
+					cas_log_once = true;
+				}
+			}
+		}
+
+		if (BeginPresentFrame(false))
+		{
+			if (current)
+			{
+				const u64 current_time = Common::Timer::GetCurrentValue();
+				const float shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(current_time - m_shader_time_start));
+
+				g_gs_device->PresentRect(current, src_uv, nullptr, draw_rect,
+					s_tv_shader_indices[GSConfig.TVShader], shader_time, BilnIf(GSConfig.LinearPresent != GSPostBilinearMode::Off));
+			}
+
+			EndPresentFrame();
+
+			if (!m_osd_snapshot.empty() && --m_osd_snapshot_frames == 0)
+				SaveOSDSnapshot();
+
+			const float gpu_time = g_gs_device->GetAndResetAccumulatedGPUTime();
+			GPUPipelineStatistics gpu_stats = g_gs_device->GetAndResetAccumulatedGPUPipelineStatistics();
+			PerformanceMetrics::OnGPUPresent(gpu_time, gpu_stats.vs_invocations, gpu_stats.ps_invocations);
+		}
+
+		PerformanceMetrics::Update(staged.registers_written, staged.fb_sprite_frame, false);
+	}
+
+	// snapshot
+	if (!m_snapshot.empty())
+	{
+		m_presenting_staged = true;
+		SaveScreenshot();
+		m_presenting_staged = false;
+	}
+
+	// capture
+	if (GSCapture::IsCapturingVideo())
+	{
+		const GSVector2i size = GSCapture::GetSize();
+		if (!staged.blank_frame && m_staged_present)
+		{
+			GSTexture* temp = g_gs_device->CreateRenderTarget(size.x, size.y, GSTexture::Format::Color, false);
+			if (temp)
+			{
+				g_gs_device->StretchRect(m_staged_present, temp, GSVector4(0, 0, size.x, size.y), ShaderConvert::COPY, Biln);
+				GSCapture::DeliverVideoFrame(temp);
+				g_gs_device->Recycle(temp);
+			}
+		}
+		else
+		{
+			GSTexture* temp = g_gs_device->CreateRenderTarget(size.x, size.y, GSTexture::Format::Color, true);
+			if (temp)
+			{
+				GSCapture::DeliverVideoFrame(temp);
+				g_gs_device->Recycle(temp);
+			}
+		}
+	}
 }
 
 static std::string GSGetSnapshotDirectory(const std::string& root);
@@ -1239,7 +1407,9 @@ bool GSRenderer::SaveSnapshotToMemory(u32* width, u32* height, std::vector<u32>*
 bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
 	u32* width, u32* height, std::vector<u32>* pixels)
 {
-	GSTexture* const current = g_gs_device->GetCurrent();
+	GSTexture* const current = m_presenting_staged ?
+								   (!m_staged_present_info.blank_frame ? m_staged_present : nullptr) :
+								   g_gs_device->GetCurrent();
 	if (!current)
 	{
 		*width = 0;
@@ -1248,10 +1418,12 @@ bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool 
 		return false;
 	}
 
-	const GSVector4i src_rect(CalculateDrawSrcRect(current, m_real_size));
+	const GSVector2i real_size = m_presenting_staged ? m_staged_present_info.real_size : m_real_size;
+	const GSVector4i src_rect(CalculateDrawSrcRect(current, real_size));
 	const GSVector4 src_uv(GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy());
 
-	const bool is_progressive = (GetVideoMode() == GSVideoMode::SDTV_480P);
+	const GSVideoMode video_mode = m_presenting_staged ? m_staged_present_info.video_mode : GetVideoMode();
+	const bool is_progressive = (video_mode == GSVideoMode::SDTV_480P);
 	GSVector4 draw_rect;
 	if (window_width == 0 || window_height == 0)
 	{

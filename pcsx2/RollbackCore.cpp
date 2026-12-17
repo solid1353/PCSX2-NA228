@@ -33,6 +33,14 @@ RollbackCore::Correction RollbackCore::Correct(u32 frame, const Inputs& inputs)
 	return Correction::Changed;
 }
 
+bool RollbackCore::HasChangedInput(u32 frame, const Inputs& inputs) const
+{
+	if (frame >= m_frame || frame < m_requested || m_frame - frame > m_snapshots.Capacity())
+		return false;
+	const Entry& entry = m_log[frame % LOG_CAPACITY];
+	return entry.frame == frame && entry.inputs != inputs;
+}
+
 void RollbackCore::Publish()
 {
 	while (m_confirmed < m_requested && m_confirmed < m_frame)
@@ -212,7 +220,7 @@ bool RollbackCore::RestoreBoundary(u32 boundary, bool positioning)
 	return true;
 }
 
-bool RollbackCore::Advance(const std::optional<Inputs>& inputs)
+bool RollbackCore::Advance(const std::optional<Inputs>& inputs, const BetweenJobs& between_jobs)
 {
 	if (m_running)
 		return false;
@@ -225,11 +233,15 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs)
 		if (!RestoreBoundary(m_first, false))
 			return false;
 		m_dirty.reset();
+		if (between_jobs)
+			between_jobs();
 		while (m_frame < m_end)
 		{
 			if (!Run(RunMode::Repeated))
 				return false;
 			depth.repeated++;
+			if (between_jobs && m_frame < m_end)
+				between_jobs();
 		}
 		depth.timing.Add(m_first, start);
 	}

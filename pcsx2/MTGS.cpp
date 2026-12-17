@@ -238,7 +238,7 @@ struct RingCmdPacket_Vsync
 	u32 pad[3];
 };
 
-void MTGS::PostVsyncStart(bool registers_written)
+void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 {
 	// Optimization note: Typically regset1 isn't needed.  The regs in that area are typically
 	// changed infrequently, usually during video mode changes.  However, on modern systems the
@@ -254,7 +254,10 @@ void MTGS::PostVsyncStart(bool registers_written)
 	remainder[1] = GSIMR._u32;
 	(GSRegSIGBLID&)remainder[2] = GSSIGLBLID;
 	// The CPU may be several frames ahead by the time the GS consumes this packet.
-	remainder[4] = static_cast<u32>(registers_written) | (Netplay::IsSilentFrame() ? 2u : 0u);
+	// Wrap the second qword so s_packet_writepos == RingBufferSize - 1 never writes past m_Ring.
+	u32* flags_qword = (u32*)&RingBuffer[(s_packet_writepos + 1) & RingBufferMask];
+	flags_qword[0] = static_cast<u32>(registers_written) | (Netplay::IsSilentFrame() ? 2u : 0u) |
+	                 (defer_present ? 4u : 0u);
 	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
 
 	SendDataPacket();
@@ -513,9 +516,11 @@ void MTGS::MainLoop()
 							((u32&)RingBuffer.Regs[0x1000]) = remainder[0];
 							((u32&)RingBuffer.Regs[0x1010]) = remainder[1];
 							((GSRegSIGBLID&)RingBuffer.Regs[0x1080]) = (GSRegSIGBLID&)remainder[2];
+							const u32 flags = ((const u32*)&RingBuffer[(datapos + 1) & RingBufferMask])[0];
 
 							// CSR & 0x2000; is the pageflip id.
-							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (remainder[4] & 1) != 0, (remainder[4] & 2) != 0);
+							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (flags & 1) != 0, (flags & 2) != 0,
+								(flags & 4) != 0);
 
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))
@@ -533,6 +538,10 @@ void MTGS::MainLoop()
 								(*func)();
 								delete func;
 							}
+							break;
+
+						case Command::PresentStaged:
+							GSpresentStagedFrame();
 							break;
 
 						case Command::Freeze:
@@ -1055,6 +1064,15 @@ void MTGS::PresentCurrentFrame()
 	RunOnGSThread([]() {
 		GSPresentCurrentFrame();
 	});
+}
+
+void MTGS::PresentStagedFrame()
+{
+	if (!IsOpen())
+		return;
+
+	SendSimplePacket(Command::PresentStaged, 0, 0, 0);
+	SetEvent();
 }
 
 void MTGS::SetRunIdle(bool enabled)

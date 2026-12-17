@@ -3107,6 +3107,31 @@ void VMManager::Internal::Throttle()
 	s_limiter_frame_start = uExpectedEnd;
 }
 
+bool VMManager::Internal::GetNextFrameDeadline(u64* target_out)
+{
+	if (s_target_speed == 0.0f || s_use_vsync_for_timing || IsExecutionInterrupted())
+		return false;
+
+	if (target_out)
+		*target_out = s_limiter_frame_start + s_limiter_ticks_per_frame;
+	return true;
+}
+
+void VMManager::Internal::CommitFrameDeadline(u64 target, u64 now)
+{
+	if (s_target_speed == 0.0f || s_use_vsync_for_timing)
+		return;
+
+	const s64 sDeltaTime = static_cast<s64>(now - target);
+	if (sDeltaTime >= s_limiter_ticks_per_frame)
+	{
+		s_limiter_frame_start += (sDeltaTime / s_limiter_ticks_per_frame) * s_limiter_ticks_per_frame;
+		return;
+	}
+
+	s_limiter_frame_start = target;
+}
+
 void VMManager::Internal::FrameRateChanged()
 {
 	UpdateTargetSpeed();
@@ -3952,6 +3977,32 @@ void VMManager::Internal::PollInputOnCPUThread()
 	// and a match writes its own names.
 	if (!Netplay::IsActive())
 		NA228Detection::ApplyLaunchOptions(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+}
+
+void VMManager::Internal::PollInputForNetplay(bool pump_messages)
+{
+	Netplay::BeforeInputPoll();
+	if (pump_messages)
+		Host::PumpMessagesOnCPUThread();
+	InputManager::PollSources();
+	PINEServer::AgentControl::ApplyOverridesAfterInputPoll();
+
+	if (EmuConfig.EnableRecordingTools || g_InputRecording.isActive())
+	{
+		if (g_InputRecording.isActive())
+		{
+			g_InputRecording.processRecordQueue();
+			g_InputRecording.getControls().processControlQueue();
+			g_InputRecording.incFrameCounter();
+			g_InputRecording.handleExceededFrameCounter();
+		}
+		g_InputRecording.handleControllerDataUpdate();
+	}
+
+	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
+	PINEServer::AgentControl::OnInputFrameProcessed();
+	CaptureScript::Runtime::ApplyInput();
+	WaitingRoom::OnVSync();
 }
 
 void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)

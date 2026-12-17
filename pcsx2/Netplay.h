@@ -101,6 +101,8 @@ namespace Netplay
 		std::optional<u64> test_caches_seed;
 		u32 test_caches_odds = 60;
 		std::string test_caches_parts = "eiv";
+		// Dev switch (from PCSX2_NETPLAY_IDLE_SCHEDULE=1): schedule rollback corrections in frame idle time.
+		bool idle_schedule = false;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room
@@ -249,6 +251,12 @@ namespace Netplay
 	/// CPU-thread frame executed internally by the rollback core, with no host side effects.
 	bool IsSilentFrame();
 	void OnSilentVSync();
+
+	/// Whether idle-time correction scheduling is active for the current live match (PCSX2_NETPLAY_IDLE_SCHEDULE=1).
+	bool UseIdleSchedule();
+
+	/// Deterministic pre-INTC VSync work (player names and periodic live check) when idle scheduling defers the rest.
+	void OnDeferredVSync();
 
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
 	/// as it does when its code buffer is full. Each asks where it checks its buffer.
