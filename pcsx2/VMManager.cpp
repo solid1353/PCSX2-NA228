@@ -248,7 +248,26 @@ static bool s_loading_state_as_boot = false;
 static std::string s_boot_state;
 // A replay's reset under way, after which the replay starts again.
 static bool s_restarting_replay = false;
+// Whether the player edited offline P1 controls before pressing Restart, so exit still reports ControlsEdited=true.
+static bool s_offline_controls_edited_before_restart = false;
 static bool s_gs_open_on_initialize = false;
+
+static void PreserveOfflineEditedControls()
+{
+	if (!Host::RunByNA228App() || Netplay::IsActive() || Netplay::IsReplaySession() ||
+		Netplay::IsMakingStateSession() || (g_InputRecording.isActive() && g_InputRecording.getControls().isReplaying()) ||
+		!eeMem)
+		return;
+
+	NA228Detection::ControlScheme scheme{};
+	bool edited = false;
+	if (NA228Detection::ReadLiveControls(std::span<const u8>(eeMem->Main, Ps2MemSize::MainRam), 0, scheme, edited) &&
+		edited)
+	{
+		NA228Detection::SetLaunchControls(scheme);
+		s_offline_controls_edited_before_restart = true;
+	}
+}
 static bool s_thread_affinities_set = false;
 
 static void ResetFrameAdvanceHotkeyState()
@@ -1904,6 +1923,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	UpdateInhibitScreensaver(EmuConfig.InhibitScreensaver);
 
 	SetEmuThreadAffinities();
+	s_offline_controls_edited_before_restart = false;
 
 	// do we want to load state?
 	if (!GSDumpReplayer::IsReplayingDump() && !state_to_load.empty())
@@ -1959,6 +1979,25 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	if (THREAD_VU1)
 		vu1Thread.WaitVU();
 	MTGS::WaitGS();
+
+	if (Host::RunByNA228App() && !restarting && !GSDumpReplayer::IsReplayingDump() &&
+		!Netplay::IsReplaySession() && !Netplay::IsMakingStateSession() &&
+		!(g_InputRecording.isActive() && g_InputRecording.getControls().isReplaying()) && eeMem)
+	{
+		const bool live_match = Netplay::IsLiveMatchSession();
+		const size_t local_side = live_match ? (Netplay::IsHost() ? 0 : 1) : 0;
+		NA228Detection::ControlScheme scheme{};
+		bool edited = false;
+		if (NA228Detection::ReadLiveControls(
+				std::span<const u8>(eeMem->Main, Ps2MemSize::MainRam), local_side, scheme, edited))
+		{
+			if (!live_match)
+				edited = edited || s_offline_controls_edited_before_restart;
+			Host::SetBaseStringSettingValue("NA228", "Controls", NA228Detection::FormatControlScheme(scheme).c_str());
+			Host::SetBaseBoolSettingValue("NA228", "ControlsEdited", edited);
+			Host::CommitBaseSettingChanges();
+		}
+	}
 
 	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state && !Netplay::IsActive())
 	{
@@ -2044,6 +2083,7 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	SaveStateSelectorUI::Clear();
 	UpdateInhibitScreensaver(false);
 	SetEmuThreadAffinities();
+	s_offline_controls_edited_before_restart = false;
 	// A recording restart boots again synchronously; reporting a stop here would exit batch mode.
 	if (!restarting)
 		Host::OnVMDestroyed();
@@ -2170,6 +2210,8 @@ void VMManager::Reset()
 
 	Achievements::ResetClient();
 
+	PreserveOfflineEditedControls();
+
 	mmap_ResetBlockTracking();
 	memSetExtraMemMode(EmuConfig.Cpu.ExtraMemory);
 	Internal::ClearCPUExecutionCaches();
@@ -2242,6 +2284,7 @@ void VMManager::Restart()
 	}
 
 	// Back to the state the game started from, as it started: the clock from the PC and the app's language.
+	PreserveOfflineEditedControls();
 	Error error;
 	s_loading_state_as_boot = true;
 	const bool loaded = DoLoadState(s_boot_state.c_str(), &error, false);
@@ -2395,6 +2438,15 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 
 	// A loaded header can belong to a different launcher. A replay restarts here before its session is active again.
 	ApplyNA228AppMode(netplay_start);
+	if (netplay_start)
+	{
+		Netplay::WriteMatchControls(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+	}
+	else if (!s_loading_state_as_boot)
+	{
+		NA228Detection::ClearLiveControlsEdited(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+		s_offline_controls_edited_before_restart = false;
+	}
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
 	{

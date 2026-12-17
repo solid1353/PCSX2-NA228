@@ -21,11 +21,16 @@ namespace NA228Detection
 	static constexpr uint32_t LAUNCH_LANGUAGE_OFFSET = 0x2c;
 	static constexpr uint32_t PLAYER_NAMES_OFFSET = 0x30;
 	static constexpr uint32_t APP_MODE_OFFSET = 0x54;
+	static constexpr uint32_t LAUNCH_CONTROLS_OFFSET = 0x58;
+	static constexpr uint32_t LIVE_CONTROLS_OFFSET = 0x70;
 	static_assert(PLAYER_NAMES_OFFSET + PLAYER_NAMES_SIZE == APP_MODE_OFFSET);
+	static_assert(APP_MODE_OFFSET + 4 == LAUNCH_CONTROLS_OFFSET);
+	static_assert(LAUNCH_CONTROLS_OFFSET + CONTROL_PAIR_SIZE == LIVE_CONTROLS_OFFSET);
 
 	static std::atomic<uint32_t> s_launch_language{0};
-	// Set from the command line before the game starts, so the CPU thread only reads it.
+	// Set from the command line before the game starts (and updated on offline Restart on the CPU thread).
 	static std::optional<PlayerNames> s_launch_player_names;
+	static std::optional<ControlScheme> s_launch_controls;
 
 	static bool Read32(std::span<const uint8_t> ram, uint32_t address, uint32_t& value)
 	{
@@ -88,6 +93,13 @@ namespace NA228Detection
 		}
 		if (s_launch_player_names.has_value())
 			WritePlayerNames(ram, *s_launch_player_names);
+		if (s_launch_controls.has_value())
+		{
+			ControlPair pair{};
+			const ControlSlot p1 = MakeControlSlot(s_launch_controls);
+			std::memcpy(pair.data(), p1.data(), p1.size());
+			WriteLaunchControls(ram, pair);
+		}
 	}
 
 	// Whether the game's font draws this character, which Latin-1 holds as the same number.
@@ -148,5 +160,152 @@ namespace NA228Detection
 	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
 	{
 		WriteField(ram, PLAYER_NAMES_OFFSET, names);
+	}
+
+	bool IsValidControlScheme(const ControlScheme& scheme)
+	{
+		uint16_t seen = 0;
+		for (const uint8_t action : scheme)
+		{
+			if (action > 11 || action == 5)
+				return false;
+			if (action != 0)
+			{
+				const uint16_t bit = static_cast<uint16_t>(1u << action);
+				if ((seen & bit) != 0)
+					return false;
+				seen |= bit;
+			}
+		}
+		return true;
+	}
+
+	ControlSlot MakeControlSlot(const std::optional<ControlScheme>& scheme)
+	{
+		ControlSlot slot{};
+		if (!scheme.has_value() || !IsValidControlScheme(*scheme))
+			return slot;
+		slot[0] = 1;
+		std::memcpy(slot.data() + 1, scheme->data(), scheme->size());
+		slot[11] = 0;
+		return slot;
+	}
+
+	ControlSlot SanitizeControlSlot(std::span<const uint8_t> slot)
+	{
+		ControlSlot clean{};
+		if (slot.size() != CONTROL_SLOT_SIZE || slot[0] != 1 || slot[11] != 0)
+			return clean;
+		ControlScheme scheme{};
+		std::memcpy(scheme.data(), slot.data() + 1, scheme.size());
+		if (!IsValidControlScheme(scheme))
+			return clean;
+		clean[0] = 1;
+		std::memcpy(clean.data() + 1, scheme.data(), scheme.size());
+		return clean;
+	}
+
+	std::optional<ControlScheme> ParseControlScheme(std::string_view csv)
+	{
+		ControlScheme scheme{};
+		size_t pos = 0;
+		for (size_t i = 0; i < CONTROL_BUTTON_COUNT; i++)
+		{
+			const size_t comma = csv.find(',', pos);
+			if (i + 1 < CONTROL_BUTTON_COUNT)
+			{
+				if (comma == std::string_view::npos)
+					return std::nullopt;
+			}
+			else if (comma != std::string_view::npos)
+			{
+				return std::nullopt;
+			}
+
+			const std::string_view token =
+				comma == std::string_view::npos ? csv.substr(pos) : csv.substr(pos, comma - pos);
+			if (token.empty() || token.size() > 2)
+				return std::nullopt;
+
+			uint32_t value = 0;
+			for (const char ch : token)
+			{
+				if (ch < '0' || ch > '9')
+					return std::nullopt;
+				value = value * 10 + static_cast<uint32_t>(ch - '0');
+			}
+			if (value > 11)
+				return std::nullopt;
+			scheme[i] = static_cast<uint8_t>(value);
+			pos = comma + 1;
+		}
+		return IsValidControlScheme(scheme) ? std::optional<ControlScheme>(scheme) : std::nullopt;
+	}
+
+	std::string FormatControlScheme(const ControlScheme& scheme)
+	{
+		std::string result;
+		result.reserve(24);
+		for (size_t i = 0; i < scheme.size(); i++)
+		{
+			if (i > 0)
+				result.push_back(',');
+			result += std::to_string(scheme[i]);
+		}
+		return result;
+	}
+
+	void SetLaunchControls(const std::optional<ControlScheme>& scheme)
+	{
+		if (scheme.has_value() && IsValidControlScheme(*scheme))
+			s_launch_controls = *scheme;
+		else
+			s_launch_controls.reset();
+	}
+
+	void WriteLaunchControls(std::span<uint8_t> ram, const ControlPair& controls)
+	{
+		WriteField(ram, LAUNCH_CONTROLS_OFFSET, controls);
+	}
+
+	bool ReadLiveControls(std::span<const uint8_t> ram, size_t side, ControlScheme& out_scheme, bool& out_edited)
+	{
+		if (side > 1)
+			return false;
+		const std::optional<uint32_t> base = HeaderBase(ram);
+		const uint32_t offset = LIVE_CONTROLS_OFFSET + static_cast<uint32_t>(side * CONTROL_SLOT_SIZE);
+		if (!base.has_value() || *base + offset + CONTROL_SLOT_SIZE > std::min<size_t>(ram.size(), EE_RAM_SIZE))
+			return false;
+
+		ControlSlot slot{};
+		const volatile uint8_t* bytes = ram.data() + *base + offset;
+		for (size_t i = 0; i < CONTROL_SLOT_SIZE; i++)
+			slot[i] = bytes[i];
+
+		if (slot[0] != 1 && slot[0] != 2)
+			return false;
+
+		ControlScheme scheme{};
+		std::memcpy(scheme.data(), slot.data() + 1, scheme.size());
+		if (!IsValidControlScheme(scheme))
+			return false;
+
+		out_scheme = scheme;
+		out_edited = (slot[0] == 2);
+		return true;
+	}
+
+	void ClearLiveControlsEdited(std::span<uint8_t> ram)
+	{
+		const std::optional<uint32_t> base = HeaderBase(ram);
+		if (!base.has_value() || *base + LIVE_CONTROLS_OFFSET + CONTROL_PAIR_SIZE > std::min<size_t>(ram.size(), EE_RAM_SIZE))
+			return;
+
+		for (size_t side = 0; side < 2; side++)
+		{
+			uint8_t& flag = ram[*base + LIVE_CONTROLS_OFFSET + side * CONTROL_SLOT_SIZE];
+			if (flag == 2)
+				flag = 1;
+		}
 	}
 } // namespace NA228Detection

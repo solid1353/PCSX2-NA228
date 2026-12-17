@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace NA228Detection
@@ -49,4 +50,35 @@ namespace NA228Detection
 	// Writes the names into 228.BIN's header once a running NA228 build has loaded it, whenever they differ. Same span
 	// rules as Detect.
 	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names);
+
+	// In-game control schemes: 10 editable buttons per player (circle, triangle, square, cross, l1, r1, l2, r2, l3, r3),
+	// action IDs 0..11 with 0 = none and 5 (practice_features) invalid on these buttons, and no duplicate non-zero IDs.
+	// Each player occupies a 12-byte 4-byte-aligned slot: [flag, 10 action IDs, 0]. Both sides form a 24-byte pair:
+	// P1 at [0..11], P2 at [12..23]. Launch controls live at +0x58; live controls written by the mod live at +0x70.
+	inline constexpr size_t CONTROL_BUTTON_COUNT = 10;
+	inline constexpr size_t CONTROL_SLOT_SIZE = 12;
+	inline constexpr size_t CONTROL_PAIR_SIZE = 24;
+	using ControlScheme = std::array<uint8_t, CONTROL_BUTTON_COUNT>;
+	using ControlSlot = std::array<uint8_t, CONTROL_SLOT_SIZE>;
+	using ControlPair = std::array<uint8_t, CONTROL_PAIR_SIZE>;
+
+	bool IsValidControlScheme(const ControlScheme& scheme);
+	ControlSlot MakeControlSlot(const std::optional<ControlScheme>& scheme);
+	ControlSlot SanitizeControlSlot(std::span<const uint8_t> slot);
+	std::optional<ControlScheme> ParseControlScheme(std::string_view csv);
+	std::string FormatControlScheme(const ControlScheme& scheme);
+
+	// P1 launch controls for offline launches (-na228-controls), or none.
+	void SetLaunchControls(const std::optional<ControlScheme>& scheme);
+
+	// Writes the 24-byte P1+P2 launch control slots at +0x58 once 228.BIN is loaded, whenever they differ.
+	void WriteLaunchControls(std::span<uint8_t> ram, const ControlPair& controls);
+
+	// Reads live controls for `side` (0 = P1, 1 = P2) from +0x70. Returns true when 228.BIN is loaded, flag is 1
+	// (initialized) or 2 (edited in-game), and the 10 action IDs are valid.
+	bool ReadLiveControls(std::span<const uint8_t> ram, size_t side, ControlScheme& out_scheme, bool& out_edited);
+
+	// For both sides at +0x70, downgrades flag 2 (edited) to 1 (initialized) so loading an old savestate cannot
+	// overwrite the app's saved controls on exit.
+	void ClearLiveControlsEdited(std::span<uint8_t> ram);
 } // namespace NA228Detection

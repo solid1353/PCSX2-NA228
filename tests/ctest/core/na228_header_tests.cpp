@@ -42,6 +42,7 @@ namespace
 		{
 			NA228Detection::SetLaunchLanguage(0);
 			NA228Detection::SetLaunchPlayerNames(std::nullopt);
+			NA228Detection::SetLaunchControls(std::nullopt);
 		}
 	};
 } // namespace
@@ -125,4 +126,98 @@ TEST_F(LaunchLanguageTest, WritesTheLaunchPlayersNamesAlongsideTheLanguage)
 	ram[BASE + 0x30] = 'X';
 	NA228Detection::ApplyLaunchOptions(ram);
 	EXPECT_EQ(ram[BASE + 0x30], 'X');
+}
+
+TEST(ControlsTest, ValidatesParsesFormatsAndSanitizesControlSchemes)
+{
+	const auto parsed = NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10,11");
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_EQ(NA228Detection::FormatControlScheme(*parsed), "1,2,3,4,6,7,8,9,10,11");
+
+	// Multiple zeros (unbound buttons) are allowed.
+	const auto with_zeros = NA228Detection::ParseControlScheme("0,0,1,2,0,3,4,6,0,0");
+	ASSERT_TRUE(with_zeros.has_value());
+	EXPECT_TRUE(NA228Detection::IsValidControlScheme(*with_zeros));
+
+	// Action 5 (practice_features), > 11, duplicates, and malformed CSV are rejected.
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,5,6,7,8,9,10").has_value());
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10,12").has_value());
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10,1").has_value());
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10").has_value());
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10,11,0").has_value());
+	EXPECT_FALSE(NA228Detection::ParseControlScheme("1,2,3,4,6,7,8,9,10,a").has_value());
+
+	const NA228Detection::ControlSlot slot = NA228Detection::MakeControlSlot(parsed);
+	EXPECT_EQ(slot[0], 1);
+	EXPECT_EQ(slot[11], 0);
+	EXPECT_EQ(NA228Detection::SanitizeControlSlot(slot), slot);
+
+	NA228Detection::ControlSlot bad_flag = slot;
+	bad_flag[0] = 2;
+	EXPECT_EQ(NA228Detection::SanitizeControlSlot(bad_flag), NA228Detection::ControlSlot{});
+
+	NA228Detection::ControlSlot bad_pad = slot;
+	bad_pad[11] = 1;
+	EXPECT_EQ(NA228Detection::SanitizeControlSlot(bad_pad), NA228Detection::ControlSlot{});
+
+	NA228Detection::ControlSlot bad_action = slot;
+	bad_action[5] = 5;
+	EXPECT_EQ(NA228Detection::SanitizeControlSlot(bad_action), NA228Detection::ControlSlot{});
+}
+
+TEST_F(LaunchLanguageTest, WritesLaunchControlsReadsLiveControlsAndClearsEditedFlag)
+{
+	std::vector<uint8_t> ram = LoadedRam();
+	const NA228Detection::ControlScheme p1 = {1, 2, 3, 4, 6, 7, 8, 9, 10, 11};
+	const NA228Detection::ControlScheme p2 = {11, 10, 9, 8, 7, 6, 4, 3, 2, 1};
+
+	NA228Detection::SetLaunchControls(p1);
+	NA228Detection::ApplyLaunchOptions(ram);
+	EXPECT_EQ(ram[BASE + 0x58], 1);
+	EXPECT_EQ(std::memcmp(ram.data() + BASE + 0x59, p1.data(), p1.size()), 0);
+	EXPECT_EQ(ram[BASE + 0x63], 0);
+	// P2 slot is zeroed in offline ApplyLaunchOptions.
+	EXPECT_EQ(ram[BASE + 0x64], 0);
+
+	// Netplay writes both slots.
+	NA228Detection::ControlPair pair{};
+	const NA228Detection::ControlSlot s1 = NA228Detection::MakeControlSlot(p1);
+	const NA228Detection::ControlSlot s2 = NA228Detection::MakeControlSlot(p2);
+	std::memcpy(pair.data(), s1.data(), s1.size());
+	std::memcpy(pair.data() + NA228Detection::CONTROL_SLOT_SIZE, s2.data(), s2.size());
+	NA228Detection::WriteLaunchControls(ram, pair);
+	EXPECT_EQ(std::memcmp(ram.data() + BASE + 0x58, pair.data(), pair.size()), 0);
+
+	// Live controls: flag 0 is not ready, flag 1 is initialized, flag 2 is edited.
+	NA228Detection::ControlScheme read_scheme{};
+	bool edited = false;
+	EXPECT_FALSE(NA228Detection::ReadLiveControls(ram, 0, read_scheme, edited));
+
+	ram[BASE + 0x70] = 2;
+	std::memcpy(ram.data() + BASE + 0x71, p1.data(), p1.size());
+	ram[BASE + 0x7c] = 1;
+	std::memcpy(ram.data() + BASE + 0x7d, p2.data(), p2.size());
+
+	ASSERT_TRUE(NA228Detection::ReadLiveControls(ram, 0, read_scheme, edited));
+	EXPECT_EQ(read_scheme, p1);
+	EXPECT_TRUE(edited);
+
+	ASSERT_TRUE(NA228Detection::ReadLiveControls(ram, 1, read_scheme, edited));
+	EXPECT_EQ(read_scheme, p2);
+	EXPECT_FALSE(edited);
+
+	EXPECT_FALSE(NA228Detection::ReadLiveControls(ram, 2, read_scheme, edited));
+
+	// ClearLiveControlsEdited downgrades 2 -> 1 without changing 1 or 0.
+	NA228Detection::ClearLiveControlsEdited(ram);
+	ASSERT_TRUE(NA228Detection::ReadLiveControls(ram, 0, read_scheme, edited));
+	EXPECT_EQ(read_scheme, p1);
+	EXPECT_FALSE(edited);
+	ASSERT_TRUE(NA228Detection::ReadLiveControls(ram, 1, read_scheme, edited));
+	EXPECT_EQ(read_scheme, p2);
+	EXPECT_FALSE(edited);
+
+	// Invalid live scheme is rejected.
+	ram[BASE + 0x71] = 5;
+	EXPECT_FALSE(NA228Detection::ReadLiveControls(ram, 0, read_scheme, edited));
 }

@@ -143,6 +143,8 @@ static bool s_netplay_replay = false;
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
 static std::array<std::string, 2> s_netplay_players;
+// The local player's in-game control scheme (-na228-controls), used as P1 offline or host P1 / guest P2 in netplay.
+static std::optional<NA228Detection::ControlScheme> s_na228_controls;
 // A PCSX2 input recording an offline game records into, or plays back, from power-on, once its VM starts.
 static std::string s_input_recording;
 static bool s_input_recording_plays = false;
@@ -2678,6 +2680,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    gives the mod, unless a save holds one; the first-boot language screen never opens.\n");
 	std::fprintf(stderr, "  -na228-players <player 1> <player 2>: Outside netplay, the battle HUD shows these names in place of the\n"
 						 "    characters', as in an online match, converted as the netplay host converts its players' names.\n");
+	std::fprintf(stderr, "  -na228-controls <csv>: 10 comma-separated action IDs (0..11, excluding 5, no duplicate non-zero) for the\n"
+						 "    local player's in-game control scheme (P1 offline, or host P1 / guest P2 in netplay).\n");
 	std::fprintf(stderr, "  -na228-owner <window handle>: With -controller-settings or -hotkey-settings, on Windows, the window\n"
 						 "    with this handle owns the controller window and is disabled while it is open; it is enabled again as\n"
 						 "    the controller window closes, so it gets the focus back.\n");
@@ -3209,6 +3213,25 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					std::string_view(player1.constData(), player1.size()), std::string_view(player2.constData(), player2.size())));
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-na228-controls")))
+			{
+				if (std::next(it) == args.end())
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("-na228-controls takes 10 comma-separated action IDs."));
+					return false;
+				}
+				const QByteArray csv = (++it)->toUtf8();
+				const std::optional<NA228Detection::ControlScheme> scheme =
+					NA228Detection::ParseControlScheme(std::string_view(csv.constData(), csv.size()));
+				if (!scheme.has_value())
+				{
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("Invalid -na228-controls value: '%1'").arg(*it));
+					return false;
+				}
+				s_na228_controls = *scheme;
+				NA228Detection::SetLaunchControls(s_na228_controls);
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-na228-owner")))
 			{
 				bool valid = false;
@@ -3485,6 +3508,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->held_pad = s_netplay_held;
 		s_netplay->record_path = s_netplay_record;
 		s_netplay->player_names = s_netplay_players;
+		s_netplay->local_controls = s_na228_controls;
 		if (!s_netplay_state.empty())
 		{
 			if (!s_netplay->replay_path.empty() || !s_netplay->make_state_path.empty())

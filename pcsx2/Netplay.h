@@ -4,9 +4,11 @@
 #pragma once
 
 #include "common/Pcsx2Defs.h"
+#include "pcsx2/NA228Detection.h"
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,6 +81,9 @@ namespace Netplay
 		// character names. The host sends their bytes to the guest with the match's start, both PCs write them into
 		// 228.BIN's header, and the recording keeps them for its replay.
 		std::array<std::string, 2> player_names;
+		// This PC's in-game control scheme (-na228-controls): P1 for the host, P2 for the guest. Exchanged in
+		// Start / StartAck so both PCs write the exact same 24-byte control pair into 228.BIN's header.
+		std::optional<NA228Detection::ControlScheme> local_controls;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room
@@ -212,8 +217,20 @@ namespace Netplay
 	/// Whether the session makes a state rather than playing a match: it may pause and save.
 	bool IsMakingState();
 
+	/// Whether this session was configured to make a state, even after it ends.
+	bool IsMakingStateSession();
+
 	/// Whether a match is played live: a session that neither plays a recorded match back nor makes a state.
 	bool IsLiveMatch();
+
+	/// Whether this session was configured as a live match, even after it ends.
+	bool IsLiveMatchSession();
+
+	/// Whether this PC is the host (P1) in the configured netplay session.
+	bool IsHost();
+
+	/// Writes the agreed/replayed 24-byte control pair into 228.BIN's header if loaded.
+	void WriteMatchControls(std::span<u8> ram);
 
 	/// Whether the game may pause: outside a session, in a replay, or while a state is made. A live match never
 	/// pauses, since the other PC would wait, and end the match after 10 seconds; nor does a game that closes for the
