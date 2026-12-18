@@ -383,6 +383,8 @@ void MTGS::MainLoop()
 				while (GetCPUTicks() < s_gs_staged_target &&
 					s_ReadPos.load(std::memory_order_relaxed) == s_WritePos.load(std::memory_order_acquire))
 				{
+					if (s_sem_event.CheckForWork())
+						break;
 					Threading::SpinWait();
 				}
 				mtvu_lock.lock();

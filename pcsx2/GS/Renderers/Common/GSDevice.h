@@ -1610,6 +1610,9 @@ public:
 	/// The texture the device presents into without a window, once it does.
 	__fi GSTexture* GetOffscreenPresentTarget() const { return m_offscreen_present; }
 
+	/// Transitions a custom present source texture before BeginPresent starts the present pass.
+	virtual void PreparePresentTexture(GSTexture* tex) {}
+
 	/// Returns false if the window was completely occluded. If frame_skip is set, the frame won't be
 	/// displayed, but the GPU command queue will still be flushed.
 	virtual PresentResult BeginPresent(bool frame_skip) = 0;

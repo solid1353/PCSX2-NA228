@@ -75,6 +75,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <pthread.h>
 #endif
 
 #ifdef _M_X86
@@ -3234,7 +3235,7 @@ namespace Netplay
 			policy.computation = ms_to_abs(1);
 			policy.constraint = ms_to_abs(2);
 			policy.preemptible = 1;
-			if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+			if (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
 					reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS)
 			{
 				m_applied = true;
@@ -3251,7 +3252,7 @@ namespace Netplay
 		if (m_applied)
 		{
 			thread_standard_policy_data_t standard{};
-			thread_policy_set(mach_thread_self(), THREAD_STANDARD_POLICY,
+			thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY,
 				reinterpret_cast<thread_policy_t>(&standard), THREAD_STANDARD_POLICY_COUNT);
 		}
 #endif

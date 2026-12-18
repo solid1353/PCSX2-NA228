@@ -2419,6 +2419,15 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	}
 }
 
+void GSDeviceVK::PreparePresentTexture(GSTexture* tex)
+{
+	if (!tex)
+		return;
+
+	EndRenderPass();
+	static_cast<GSTextureVK*>(tex)->TransitionToLayout(GSTextureVK::Layout::ShaderReadOnly);
+}
+
 GSDevice::PresentResult GSDeviceVK::BeginPresent(bool frame_skip)
 {
 	EndRenderPass();

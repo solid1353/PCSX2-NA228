@@ -1005,6 +1005,9 @@ void GSRenderer::PresentStagedFrame(bool gs_timer_fired)
 			}
 		}
 
+		if (current)
+			g_gs_device->PreparePresentTexture(current);
+
 		if (BeginPresentFrame(false))
 		{
 			if (current)
