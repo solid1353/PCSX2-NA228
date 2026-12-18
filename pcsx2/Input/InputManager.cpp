@@ -143,6 +143,10 @@ static BindingMap s_binding_map;
 static bool s_physical_input_disabled = false;
 static VibrationBindingArray s_pad_vibration_array;
 static std::mutex s_binding_map_write_lock;
+static std::mutex s_host_event_mutex;
+static std::vector<std::pair<InputBindingKey, float>> s_host_event_queue;
+static std::vector<std::pair<std::shared_ptr<InputBinding>, s32>> s_deferred_hotkeys;
+static bool s_defer_hotkey_handlers = false;
 
 // Reverse lookups for controller navigation; user bindings take priority over static defaults.
 using ControllerButtonGenericMap = std::unordered_map<InputBindingKey, GenericInputBinding, InputBindingKeyHash>;
@@ -1349,6 +1353,50 @@ bool InputManager::IsShadowedByActiveChord(const InputBinding* binding)
 	return false;
 }
 
+InputManager::ScopedDeferHotkeys::ScopedDeferHotkeys(bool defer)
+	: m_prev(s_defer_hotkey_handlers)
+{
+	s_defer_hotkey_handlers = defer;
+}
+
+InputManager::ScopedDeferHotkeys::~ScopedDeferHotkeys()
+{
+	s_defer_hotkey_handlers = m_prev;
+}
+
+void InputManager::EnqueueHostEvent(InputBindingKey key, float value)
+{
+	bool was_empty;
+	{
+		std::lock_guard lock(s_host_event_mutex);
+		was_empty = s_host_event_queue.empty();
+		s_host_event_queue.emplace_back(key, value);
+	}
+	if (was_empty)
+		Host::RunOnCPUThread([]() { InputManager::DrainHostEvents(false); });
+}
+
+void InputManager::DrainHostEvents(bool defer_hotkeys)
+{
+	std::vector<std::pair<InputBindingKey, float>> events;
+	{
+		std::lock_guard lock(s_host_event_mutex);
+		events.swap(s_host_event_queue);
+	}
+
+	ScopedDeferHotkeys defer(defer_hotkeys);
+	if (!defer_hotkeys && !s_deferred_hotkeys.empty())
+	{
+		auto deferred = std::move(s_deferred_hotkeys);
+		s_deferred_hotkeys.clear();
+		for (const auto& [binding, pressed] : deferred)
+			std::get<InputButtonEventHandler>(binding->handler)(pressed);
+	}
+
+	for (const auto& [key, value] : events)
+		InvokeEvents(key, value);
+}
+
 bool InputManager::InvokeEvents(InputBindingKey key, float value, GenericInputBinding generic_key,
 	GenericInputBinding axis_neg_key, GenericInputBinding axis_pos_key)
 {
@@ -1481,7 +1529,12 @@ bool InputManager::ProcessEvent(InputBindingKey key, float value, bool skip_butt
 							// We only need to cancel the binding if it was fully active before. Which in the above
 							// case of Shift+F1 / F1, it will be.
 							if (other_binding->current_mask == other_binding->full_mask)
-								std::get<InputButtonEventHandler>(other_binding->handler)(-1);
+							{
+								if (s_defer_hotkey_handlers)
+									s_deferred_hotkeys.emplace_back(it->second, -1);
+								else
+									std::get<InputButtonEventHandler>(other_binding->handler)(-1);
+							}
 
 							// Zero out the current bits so that we don't release this binding, if the other part
 							// of the chord releases first.
@@ -1493,7 +1546,10 @@ bool InputManager::ProcessEvent(InputBindingKey key, float value, bool skip_butt
 				if (prev_full_state != new_full_state && binding->num_keys >= min_num_keys)
 				{
 					const s32 pressed = skip_button_handlers ? -1 : static_cast<s32>(value_to_pass > 0.0f);
-					std::get<InputButtonEventHandler>(binding->handler)(pressed);
+					if (s_defer_hotkey_handlers)
+						s_deferred_hotkeys.emplace_back(it->second, pressed);
+					else
+						std::get<InputButtonEventHandler>(binding->handler)(pressed);
 				}
 			}
 
@@ -1580,6 +1636,14 @@ bool InputManager::ProcessEvent(InputBindingKey key, float value, bool skip_butt
 
 void InputManager::ClearBindStateFromSource(InputBindingKey key)
 {
+	{
+		std::lock_guard lock(s_host_event_mutex);
+		s_host_event_queue.erase(
+			std::remove_if(s_host_event_queue.begin(), s_host_event_queue.end(),
+				[key](const auto& entry) { return entry.first.source_type == key.source_type; }),
+			s_host_event_queue.end());
+	}
+
 	// Why are we doing it this way? Because any of the bindings could cause a reload and invalidate our iterators :(.
 	// Axis handlers should be fine, so we'll do those as a first pass.
 	for (const auto& [match_key, binding] : s_binding_map)
@@ -2016,6 +2080,7 @@ void InputManager::ReloadBindings(SettingsInterface& si, SettingsInterface& bind
 	std::unique_lock lock(s_binding_map_write_lock);
 
 	s_binding_map.clear();
+	s_deferred_hotkeys.clear();
 	s_pad_vibration_array.clear();
 	s_keyboard_event_callbacks.clear();
 	s_pointer_move_callbacks.clear();
@@ -2092,6 +2157,12 @@ bool InputManager::ReloadDevices()
 
 void InputManager::CloseSources()
 {
+	s_deferred_hotkeys.clear();
+	{
+		std::lock_guard lock(s_host_event_mutex);
+		s_host_event_queue.clear();
+	}
+
 	for (u32 i = FIRST_EXTERNAL_INPUT_SOURCE; i < LAST_EXTERNAL_INPUT_SOURCE; i++)
 	{
 		if (s_input_sources[i] && s_input_sources[i]->IsInitialized())

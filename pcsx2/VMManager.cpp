@@ -3946,6 +3946,8 @@ void VMManager::Internal::PollInputOnCPUThread()
 {
 	Netplay::BeforeInputPoll();
 	Host::PumpMessagesOnCPUThread();
+	if (Netplay::IsActive())
+		InputManager::DrainHostEvents(false);
 	InputManager::PollSources();
 	PINEServer::AgentControl::ApplyOverridesAfterInputPoll();
 
@@ -3985,7 +3987,11 @@ void VMManager::Internal::PollInputForNetplay(bool pump_messages)
 	Netplay::BeforeInputPoll();
 	if (pump_messages)
 		Host::PumpMessagesOnCPUThread();
-	InputManager::PollSources();
+	InputManager::DrainHostEvents(!pump_messages);
+	{
+		InputManager::ScopedDeferHotkeys defer(!pump_messages);
+		InputManager::PollSources();
+	}
 	PINEServer::AgentControl::ApplyOverridesAfterInputPoll();
 
 	if (EmuConfig.EnableRecordingTools || g_InputRecording.isActive())

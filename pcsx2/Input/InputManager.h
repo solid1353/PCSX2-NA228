@@ -290,6 +290,26 @@ namespace InputManager
 		GenericInputBinding axis_neg_key = GenericInputBinding::Unknown,
 		GenericInputBinding axis_pos_key = GenericInputBinding::Unknown);
 
+	/// Thread-safe queue for host keyboard/mouse events during netplay, drained on the CPU thread.
+	void EnqueueHostEvent(InputBindingKey key, float value);
+
+	/// Drains queued host events on the CPU thread. When defer_hotkeys is true, pad/axis handlers fire
+	/// immediately while hotkey button handlers are queued until a subsequent DrainHostEvents(false).
+	void DrainHostEvents(bool defer_hotkeys);
+
+	/// RAII guard that defers hotkey button handlers on the CPU thread while active.
+	class ScopedDeferHotkeys
+	{
+	public:
+		explicit ScopedDeferHotkeys(bool defer);
+		~ScopedDeferHotkeys();
+		ScopedDeferHotkeys(const ScopedDeferHotkeys&) = delete;
+		ScopedDeferHotkeys& operator=(const ScopedDeferHotkeys&) = delete;
+
+	private:
+		bool m_prev;
+	};
+
 	/// Clears internal state for any binds with a matching source/index.
 	void ClearBindStateFromSource(InputBindingKey key);
 

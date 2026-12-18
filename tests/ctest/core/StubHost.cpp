@@ -331,5 +331,9 @@ const char* InputManager::ConvertHostKeyboardCodeToIcon(u32 code)
 	return nullptr;
 }
 
+std::vector<std::pair<int, s32>> g_stub_hotkey_events;
+
 BEGIN_HOTKEY_LIST(g_host_hotkeys)
+DEFINE_HOTKEY("TestHotkeyA", "Test", "Test Hotkey A", [](s32 pressed) { g_stub_hotkey_events.emplace_back(1, pressed); })
+DEFINE_HOTKEY("TestHotkeyB", "Test", "Test Hotkey B", [](s32 pressed) { g_stub_hotkey_events.emplace_back(2, pressed); })
 END_HOTKEY_LIST()

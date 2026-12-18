@@ -8,6 +8,7 @@
 
 #include "pcsx2/ImGui/FullscreenUI.h"
 #include "pcsx2/ImGui/ImGuiManager.h"
+#include "pcsx2/Netplay.h"
 
 #include "common/Assertions.h"
 #include "common/Console.h"
@@ -292,9 +293,11 @@ void DisplaySurface::handleKeyInputEvent(QEvent* event)
 				m_keys_pressed_with_modifiers.push_back(key);
 			}
 
-			Host::RunOnCPUThread([key, pressed]() {
-				InputManager::InvokeEvents(InputManager::MakeHostKeyboardKey(key), static_cast<float>(pressed));
-			});
+			const InputBindingKey bind_key = InputManager::MakeHostKeyboardKey(key);
+			if (Netplay::IsActive())
+				InputManager::EnqueueHostEvent(bind_key, static_cast<float>(pressed));
+			else
+				Host::RunOnCPUThread([bind_key, pressed]() { InputManager::InvokeEvents(bind_key, static_cast<float>(pressed)); });
 
 			return;
 		}
@@ -383,11 +386,12 @@ bool DisplaySurface::event(QEvent* event)
 		{
 			if (const u32 button_mask = static_cast<u32>(static_cast<const QMouseEvent*>(event)->button()))
 			{
-				Host::RunOnCPUThread([button_index = std::countr_zero(button_mask),
-										 pressed = (event->type() != QEvent::MouseButtonRelease)]() {
-					InputManager::InvokeEvents(
-						InputManager::MakePointerButtonKey(0, button_index), static_cast<float>(pressed));
-				});
+				const InputBindingKey bind_key = InputManager::MakePointerButtonKey(0, std::countr_zero(button_mask));
+				const bool pressed = (event->type() != QEvent::MouseButtonRelease);
+				if (Netplay::IsActive())
+					InputManager::EnqueueHostEvent(bind_key, static_cast<float>(pressed));
+				else
+					Host::RunOnCPUThread([bind_key, pressed]() { InputManager::InvokeEvents(bind_key, static_cast<float>(pressed)); });
 			}
 
 			// don't toggle fullscreen when we're bound.. that wouldn't end well.

@@ -9,6 +9,7 @@
 #include "Config.h"
 #include "Counters.h"
 #include "Host.h"
+#include "Input/InputManager.h"
 #include "MemoryTypes.h"
 #include "MTGS.h"
 #include "NA228Detection.h"
@@ -2743,6 +2744,7 @@ namespace Netplay
 					const Input saved_pad0 = ToInput(PadData(0, 0));
 					PadData(0, 0, s_own_input).OverrideActualController();
 					Host::PumpMessagesOnCPUThread();
+					InputManager::DrainHostEvents(false);
 					s_own_input = ToInput(PadData(0, 0));
 					PadData(0, 0, saved_pad0).OverrideActualController();
 					if (!IsActive() || VMManager::GetState() != VMState::Running)
@@ -2818,6 +2820,7 @@ namespace Netplay
 				}
 				if (!KeepWaiting(now, waiting_since, timeout_ms))
 					return false;
+				InputManager::DrainHostEvents(false);
 			}
 			s_own_input = ToInput(PadData(0, 0));
 			PadData(0, 0, saved_pad0).OverrideActualController();

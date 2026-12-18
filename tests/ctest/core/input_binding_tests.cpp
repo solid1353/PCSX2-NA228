@@ -326,3 +326,99 @@ TEST(InputSources, PhysicalInputDisabledOverridesSettings)
 	InputManager::SetPhysicalInputDisabled(false);
 	EXPECT_TRUE(InputManager::IsInputSourceEnabled(si, InputSourceType::SDL));
 }
+
+extern std::vector<std::pair<int, s32>> g_stub_hotkey_events;
+
+namespace
+{
+	class HostEventQueueTest : public KeyboardPadChordTest
+	{
+	protected:
+		void SetUp() override
+		{
+			g_stub_hotkey_events.clear();
+			KeyboardPadChordTest::SetUp();
+		}
+
+		void TearDown() override
+		{
+			InputManager::CloseSources();
+			KeyboardPadChordTest::TearDown();
+			g_stub_hotkey_events.clear();
+		}
+
+		void ConfigureBindings() override
+		{
+			m_settings.SetStringList("Pad1", "Up", {"Keyboard/W"});
+			m_settings.SetStringList("Pad1", "R1", {"Pointer-0/Button0"});
+			m_settings.SetStringList("Hotkeys/Test", "TestHotkeyA", {"Keyboard/E"});
+			m_settings.SetStringList("Hotkeys/Test", "TestHotkeyB", {"Keyboard/Return"});
+		}
+
+		static float PadInput(u32 input)
+		{
+			return Pad::GetPad(0)->GetEffectiveInput(input);
+		}
+	};
+} // namespace
+
+TEST_F(HostEventQueueTest, DefersHotkeysWhileApplyingPadImmediatelyAndDrainsFifo)
+{
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 1.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(69), 1.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(13), 1.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(69), 0.0f);
+
+	InputManager::DrainHostEvents(true);
+	EXPECT_FLOAT_EQ(PadInput(PadDualshock2::PAD_UP), 255.0f);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+
+	InputManager::DrainHostEvents(false);
+	const std::vector<std::pair<int, s32>> expected = {{1, 1}, {2, 1}, {1, 0}};
+	EXPECT_EQ(g_stub_hotkey_events, expected);
+}
+
+TEST_F(HostEventQueueTest, HotkeyChordShadowsPadKeyWhileDeferringHandler)
+{
+	m_settings.SetStringList("Hotkeys/Test", "TestHotkeyA", {"Keyboard/Alt & Keyboard/W"});
+	InputManager::ReloadBindings(m_layered_settings, m_settings, m_settings, false, false);
+
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(18), 1.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 1.0f);
+	InputManager::DrainHostEvents(true);
+	EXPECT_FLOAT_EQ(PadInput(PadDualshock2::PAD_UP), 0.0f);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(18), 0.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 0.0f);
+	InputManager::DrainHostEvents(true);
+	EXPECT_FLOAT_EQ(PadInput(PadDualshock2::PAD_UP), 0.0f);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+
+	InputManager::DrainHostEvents(false);
+	const std::vector<std::pair<int, s32>> expected = {{1, 1}, {1, 0}};
+	EXPECT_EQ(g_stub_hotkey_events, expected);
+}
+
+TEST_F(HostEventQueueTest, ClearBindStateFromSourceDropsQueuedEventsForThatSourceOnly)
+{
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 1.0f);
+	InputManager::EnqueueHostEvent(InputManager::MakePointerButtonKey(0, 0), 1.0f);
+
+	InputManager::ClearBindStateFromSource(InputManager::MakeHostKeyboardKey(0));
+	InputManager::DrainHostEvents(false);
+
+	EXPECT_FLOAT_EQ(PadInput(PadDualshock2::PAD_UP), 0.0f);
+	EXPECT_FLOAT_EQ(PadInput(PadDualshock2::PAD_R1), 255.0f);
+}
+
+TEST_F(HostEventQueueTest, ReloadBindingsClearsDeferredHotkeys)
+{
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(69), 1.0f);
+	InputManager::DrainHostEvents(true);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+
+	InputManager::ReloadBindings(m_layered_settings, m_settings, m_settings, false, false);
+	InputManager::DrainHostEvents(false);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+}
