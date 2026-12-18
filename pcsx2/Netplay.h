@@ -101,8 +101,8 @@ namespace Netplay
 		std::optional<u64> test_caches_seed;
 		u32 test_caches_odds = 60;
 		std::string test_caches_parts = "eiv";
-		// Dev switch (from PCSX2_NETPLAY_IDLE_SCHEDULE=1): schedule rollback corrections in frame idle time.
-		bool idle_schedule = false;
+		// Schedule rollback corrections in frame idle time by default for live netplay (opt out via PCSX2_NETPLAY_IDLE_SCHEDULE=0).
+		bool idle_schedule = true;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room
@@ -252,7 +252,7 @@ namespace Netplay
 	bool IsSilentFrame();
 	void OnSilentVSync();
 
-	/// Whether idle-time correction scheduling is active for the current live match (PCSX2_NETPLAY_IDLE_SCHEDULE=1).
+	/// Whether idle-time correction scheduling is active for the current live match (enabled by default; opt out via PCSX2_NETPLAY_IDLE_SCHEDULE=0).
 	bool UseIdleSchedule();
 
 	/// Whether the current silent frame is the final repeated frame of a correction under idle scheduling,
@@ -260,7 +260,7 @@ namespace Netplay
 	bool ShouldRefreshStagedFrame();
 
 	/// Deterministic pre-INTC VSync work (player names and periodic live check) when idle scheduling defers the rest.
-	void OnDeferredVSync();
+	void OnDeferredVSync(bool defer_present);
 
 	/// On macOS, temporarily opts the calling thread into THREAD_TIME_CONSTRAINT_POLICY (0/1/2 ms) around a
 	/// live-netplay sleep/wait so background sleeps wake within 1 ms, restoring THREAD_STANDARD_POLICY on exit.

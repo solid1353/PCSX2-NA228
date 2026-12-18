@@ -1150,8 +1150,11 @@ namespace Netplay
 	}
 #endif
 
+	static bool s_staged_present_pending = false;
+
 	static void CloseConnection()
 	{
+		s_staged_present_pending = false;
 		s_stop_session.store(true, std::memory_order_release);
 		s_inbox_changed.notify_all();
 		if (s_session.joinable())
@@ -2660,7 +2663,7 @@ namespace Netplay
 
 		u64 target_t = 0;
 		const bool has_deadline = VMManager::Internal::GetNextFrameDeadline(&target_t);
-		if (has_deadline)
+		if (has_deadline && s_staged_present_pending)
 			MTGS::ScheduleStagedPresent(target_t);
 		bool deadline_handled = false;
 		bool deadline_fired_inside_rerun = false;
@@ -2676,7 +2679,11 @@ namespace Netplay
 			if (has_deadline)
 				VMManager::Internal::CommitFrameDeadline(target_t, now_ticks);
 
-			MTGS::PresentStagedFrame();
+			if (s_staged_present_pending)
+			{
+				s_staged_present_pending = false;
+				MTGS::PresentStagedFrame();
+			}
 
 			const Input saved_pad0 = ToInput(PadData(0, 0));
 			const Input saved_pad1 = ToInput(PadData(1, 0));
@@ -2884,9 +2891,10 @@ namespace Netplay
 	void Configure(SessionConfig config)
 	{
 		CloseConnection();
+		s_staged_present_pending = false;
 		s_config = std::move(config);
 		const char* idle_env = std::getenv("PCSX2_NETPLAY_IDLE_SCHEDULE");
-		s_config.idle_schedule = (idle_env != nullptr && std::strcmp(idle_env, "1") == 0);
+		s_config.idle_schedule = (idle_env == nullptr || std::strcmp(idle_env, "0") != 0);
 		if (s_config.idle_schedule && s_config.replay_path.empty() && s_config.make_state_path.empty())
 			Console.WriteLn("Netplay: idle-time correction scheduling enabled.");
 		s_bios_path = EmuConfig.FullpathToBios();
@@ -3230,7 +3238,7 @@ namespace Netplay
 
 	bool ShouldRefreshStagedFrame()
 	{
-		return s_internal != nullptr && s_internal->mode == RunMode::Repeated &&
+		return s_staged_present_pending && s_internal != nullptr && s_internal->mode == RunMode::Repeated &&
 		       UseIdleSchedule() && s_live && s_internal->frame + 1 == s_live->core.CorrectionEnd();
 	}
 
@@ -3273,10 +3281,11 @@ namespace Netplay
 #endif
 	}
 
-	void OnDeferredVSync()
+	void OnDeferredVSync(bool defer_present)
 	{
 		if (!IsActive() || s_phase != Phase::Playing)
 			return;
+		s_staged_present_pending = defer_present;
 		WritePlayerNames();
 		if (s_frame % CHECK_INTERVAL == 0)
 			SampleLiveCheck(s_frame, false);

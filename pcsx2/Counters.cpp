@@ -512,6 +512,12 @@ static __fi void VSyncStart(u64 sCycle)
 
 	const bool silent = Netplay::IsSilentFrame();
 	const bool idle_schedule = !silent && Netplay::UseIdleSchedule();
+	bool defer_present = false;
+	if (idle_schedule)
+	{
+		u64 next_target = 0;
+		defer_present = VMManager::Internal::GetNextFrameDeadline(&next_target) && GetCPUTicks() < next_target;
+	}
 	if (!silent)
 	{
 		Netplay::OnNormalFrameEmulated();
@@ -522,7 +528,7 @@ static __fi void VSyncStart(u64 sCycle)
 		g_InputRecording.prepareVideoFrame();
 		CaptureScript::Runtime::PrepareVideoFrame();
 	}
-	gsPostVsyncStart(idle_schedule); // MUST be after framelimit; doing so before causes funk with frame times!
+	gsPostVsyncStart(defer_present); // MUST be after framelimit; doing so before causes funk with frame times!
 
 	if (silent)
 		Netplay::OnSilentVSync();
@@ -530,7 +536,7 @@ static __fi void VSyncStart(u64 sCycle)
 	{
 		g_InputRecording.finishVideoFrame();
 		CaptureScript::Runtime::EndFrame();
-		Netplay::OnDeferredVSync();
+		Netplay::OnDeferredVSync(defer_present);
 	}
 	else
 	{
