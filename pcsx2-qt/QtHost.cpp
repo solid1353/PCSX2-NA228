@@ -2680,8 +2680,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    gives the mod, unless a save holds one; the first-boot language screen never opens.\n");
 	std::fprintf(stderr, "  -na228-players <player 1> <player 2>: Outside netplay, the battle HUD shows these names in place of the\n"
 						 "    characters', as in an online match, converted as the netplay host converts its players' names.\n");
-	std::fprintf(stderr, "  -na228-controls <csv>: 10 comma-separated action IDs (0..11, excluding 5, no duplicate non-zero) for the\n"
-						 "    local player's in-game control scheme (P1 offline, or host P1 / guest P2 in netplay).\n");
+	std::fprintf(stderr, "  -na228-controls <csv>: 10 comma-separated action IDs (0..11, excluding 5, no duplicate non-zero) and\n"
+						 "    vibration (0 or 1) for the local player's in-game control scheme (P1 offline, or host P1 / guest P2 in netplay).\n");
 	std::fprintf(stderr, "  -na228-owner <window handle>: With -controller-settings or -hotkey-settings, on Windows, the window\n"
 						 "    with this handle owns the controller window and is disabled while it is open; it is enabled again as\n"
 						 "    the controller window closes, so it gets the focus back.\n");
@@ -3217,7 +3217,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			{
 				if (std::next(it) == args.end())
 				{
-					ReportStartupError(QStringLiteral("Error"), QStringLiteral("-na228-controls takes 10 comma-separated action IDs."));
+					ReportStartupError(QStringLiteral("Error"), QStringLiteral("-na228-controls takes 10 action IDs and vibration (0 or 1)."));
 					return false;
 				}
 				const QByteArray csv = (++it)->toUtf8();

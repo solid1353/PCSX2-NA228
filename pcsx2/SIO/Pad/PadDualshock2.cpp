@@ -9,6 +9,7 @@
 #include "Common.h"
 #include "Input/InputManager.h"
 #include "Host.h"
+#include "Netplay.h"
 
 #include "IconsPromptFont.h"
 
@@ -243,12 +244,30 @@ u8 PadDualshock2::Poll(u8 commandByte)
 			}
 
 			// Order is reversed here - SetPadVibrationIntensity takes large motor first, then small. PS2 orders small motor first, large motor second.
-			InputManager::SetPadVibrationIntensity(this->unifiedSlot,
-				std::min(static_cast<float>(largeMotor) * GetVibrationScale(1) * (1.0f / 255.0f), 1.0f),
-				// Small motor on the PS2 is either on full power or zero power, it has no variable speed. If the game supplies any value here at all,
-				// the pad in turn supplies full power to the motor, or no power at all if zero.
-				std::min(static_cast<float>((smallMotor ? 0xff : 0)) * GetVibrationScale(0) * (1.0f / 255.0f), 1.0f)
-			);
+			if (Netplay::IsActive())
+			{
+				// In a live netplay match, route only the local player's emulated port (P1 for host, P2 for guest)
+				// to physical Pad 1 using Pad 1's vibration scales. Suppress rumble in replays and state-making.
+				const u8 local_port = Netplay::IsHost() ? 0 : 1;
+				const auto [port, slot] = sioConvertPadToPortAndSlot(this->unifiedSlot);
+				if (Netplay::IsLiveMatch() && port == local_port && slot == 0)
+				{
+					const PadBase* const physical_pad = Pad::GetPad(0);
+					const float large_scale = physical_pad ? physical_pad->GetVibrationScale(1) : GetVibrationScale(1);
+					const float small_scale = physical_pad ? physical_pad->GetVibrationScale(0) : GetVibrationScale(0);
+					InputManager::SetPadVibrationIntensity(0,
+						std::min(static_cast<float>(largeMotor) * large_scale * (1.0f / 255.0f), 1.0f),
+						std::min(static_cast<float>((smallMotor ? 0xff : 0)) * small_scale * (1.0f / 255.0f), 1.0f));
+				}
+			}
+			else
+			{
+				InputManager::SetPadVibrationIntensity(this->unifiedSlot,
+					std::min(static_cast<float>(largeMotor) * GetVibrationScale(1) * (1.0f / 255.0f), 1.0f),
+					// Small motor on the PS2 is either on full power or zero power, it has no variable speed. If the game supplies any value here at all,
+					// the pad in turn supplies full power to the motor, or no power at all if zero.
+					std::min(static_cast<float>((smallMotor ? 0xff : 0)) * GetVibrationScale(0) * (1.0f / 255.0f), 1.0f));
+			}
 
 			// PS1 mode: If the controller is still in digital mode, it is time to stop acknowledging.
 			if (this->currentMode == Pad::Mode::DIGITAL)

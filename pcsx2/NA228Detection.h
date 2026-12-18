@@ -52,13 +52,20 @@ namespace NA228Detection
 	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names);
 
 	// In-game control schemes: 10 editable buttons per player (circle, triangle, square, cross, l1, r1, l2, r2, l3, r3),
-	// action IDs 0..11 with 0 = none and 5 (practice_features) invalid on these buttons, and no duplicate non-zero IDs.
-	// Each player occupies a 12-byte 4-byte-aligned slot: [flag, 10 action IDs, 0]. Both sides form a 24-byte pair:
-	// P1 at [0..11], P2 at [12..23]. Launch controls live at +0x58; live controls written by the mod live at +0x70.
+	// action IDs 0..11 with 0 = none and 5 (practice_features) invalid on these buttons, and no duplicate non-zero IDs,
+	// plus vibration (0 = off, 1 = on). Each player occupies a 12-byte 4-byte-aligned slot:
+	// [flag, 10 action IDs, vibration]. Both sides form a 24-byte pair: P1 at [0..11], P2 at [12..23].
+	// Launch controls live at +0x58; live controls written by the mod live at +0x70.
 	inline constexpr size_t CONTROL_BUTTON_COUNT = 10;
 	inline constexpr size_t CONTROL_SLOT_SIZE = 12;
 	inline constexpr size_t CONTROL_PAIR_SIZE = 24;
-	using ControlScheme = std::array<uint8_t, CONTROL_BUTTON_COUNT>;
+	struct ControlScheme
+	{
+		std::array<uint8_t, CONTROL_BUTTON_COUNT> buttons{};
+		bool vibration = false;
+
+		bool operator==(const ControlScheme&) const = default;
+	};
 	using ControlSlot = std::array<uint8_t, CONTROL_SLOT_SIZE>;
 	using ControlPair = std::array<uint8_t, CONTROL_PAIR_SIZE>;
 

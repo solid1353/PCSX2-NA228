@@ -165,7 +165,7 @@ namespace NA228Detection
 	bool IsValidControlScheme(const ControlScheme& scheme)
 	{
 		uint16_t seen = 0;
-		for (const uint8_t action : scheme)
+		for (const uint8_t action : scheme.buttons)
 		{
 			if (action > 11 || action == 5)
 				return false;
@@ -186,33 +186,36 @@ namespace NA228Detection
 		if (!scheme.has_value() || !IsValidControlScheme(*scheme))
 			return slot;
 		slot[0] = 1;
-		std::memcpy(slot.data() + 1, scheme->data(), scheme->size());
-		slot[11] = 0;
+		std::memcpy(slot.data() + 1, scheme->buttons.data(), scheme->buttons.size());
+		slot[11] = scheme->vibration ? 1 : 0;
 		return slot;
 	}
 
 	ControlSlot SanitizeControlSlot(std::span<const uint8_t> slot)
 	{
 		ControlSlot clean{};
-		if (slot.size() != CONTROL_SLOT_SIZE || slot[0] != 1 || slot[11] != 0)
+		if (slot.size() != CONTROL_SLOT_SIZE || slot[0] != 1 || slot[11] > 1)
 			return clean;
 		ControlScheme scheme{};
-		std::memcpy(scheme.data(), slot.data() + 1, scheme.size());
+		std::memcpy(scheme.buttons.data(), slot.data() + 1, scheme.buttons.size());
+		scheme.vibration = (slot[11] != 0);
 		if (!IsValidControlScheme(scheme))
 			return clean;
 		clean[0] = 1;
-		std::memcpy(clean.data() + 1, scheme.data(), scheme.size());
+		std::memcpy(clean.data() + 1, scheme.buttons.data(), scheme.buttons.size());
+		clean[11] = slot[11];
 		return clean;
 	}
 
 	std::optional<ControlScheme> ParseControlScheme(std::string_view csv)
 	{
+		constexpr size_t FIELD_COUNT = CONTROL_BUTTON_COUNT + 1;
 		ControlScheme scheme{};
 		size_t pos = 0;
-		for (size_t i = 0; i < CONTROL_BUTTON_COUNT; i++)
+		for (size_t i = 0; i < FIELD_COUNT; i++)
 		{
 			const size_t comma = csv.find(',', pos);
-			if (i + 1 < CONTROL_BUTTON_COUNT)
+			if (i + 1 < FIELD_COUNT)
 			{
 				if (comma == std::string_view::npos)
 					return std::nullopt;
@@ -234,9 +237,18 @@ namespace NA228Detection
 					return std::nullopt;
 				value = value * 10 + static_cast<uint32_t>(ch - '0');
 			}
-			if (value > 11)
-				return std::nullopt;
-			scheme[i] = static_cast<uint8_t>(value);
+			if (i < CONTROL_BUTTON_COUNT)
+			{
+				if (value > 11)
+					return std::nullopt;
+				scheme.buttons[i] = static_cast<uint8_t>(value);
+			}
+			else
+			{
+				if (value > 1)
+					return std::nullopt;
+				scheme.vibration = (value != 0);
+			}
 			pos = comma + 1;
 		}
 		return IsValidControlScheme(scheme) ? std::optional<ControlScheme>(scheme) : std::nullopt;
@@ -245,13 +257,15 @@ namespace NA228Detection
 	std::string FormatControlScheme(const ControlScheme& scheme)
 	{
 		std::string result;
-		result.reserve(24);
-		for (size_t i = 0; i < scheme.size(); i++)
+		result.reserve(28);
+		for (size_t i = 0; i < scheme.buttons.size(); i++)
 		{
 			if (i > 0)
 				result.push_back(',');
-			result += std::to_string(scheme[i]);
+			result += std::to_string(scheme.buttons[i]);
 		}
+		result.push_back(',');
+		result.push_back(scheme.vibration ? '1' : '0');
 		return result;
 	}
 
@@ -282,11 +296,12 @@ namespace NA228Detection
 		for (size_t i = 0; i < CONTROL_SLOT_SIZE; i++)
 			slot[i] = bytes[i];
 
-		if (slot[0] != 1 && slot[0] != 2)
+		if ((slot[0] != 1 && slot[0] != 2) || slot[11] > 1)
 			return false;
 
 		ControlScheme scheme{};
-		std::memcpy(scheme.data(), slot.data() + 1, scheme.size());
+		std::memcpy(scheme.buttons.data(), slot.data() + 1, scheme.buttons.size());
+		scheme.vibration = (slot[11] != 0);
 		if (!IsValidControlScheme(scheme))
 			return false;
 
