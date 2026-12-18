@@ -12,6 +12,7 @@
 #include "Input/InputManager.h"
 #include "MemoryTypes.h"
 #include "MTGS.h"
+#include "MTVU.h"
 #include "NA228Detection.h"
 #include "R3000A.h"
 #include "R5900.h"
@@ -432,7 +433,27 @@ namespace Netplay
 	// Whether a replay that writes a digest has logged a sync check that came out differently.
 	static bool s_replay_check_differed = false;
 	// How often each recompiler has asked TestCacheFull this session: the cache test's seed picks by it.
-	static std::array<u64, 3> s_test_cache_full_asked = {};
+	// Slot 0 = EE, 1 = IOP, 2 = VU0, 3 = VU1 (atomic so EE VU0 and MTVU VU1 never race).
+	static std::array<std::atomic<u64>, 4> s_test_cache_full_asked = {};
+	static std::atomic<u64> s_mtvu_interrupts{0};
+	static std::atomic<u32> s_mtvu_interrupt_logged{0};
+	static std::atomic<u64> s_mtvu_fake_packets{0};
+	static std::atomic<bool> s_mtvu_fake_packets_logged{false};
+
+	static void ResetMTVUGuards()
+	{
+		s_mtvu_interrupts.store(0, std::memory_order_relaxed);
+		s_mtvu_interrupt_logged.store(0, std::memory_order_relaxed);
+		s_mtvu_fake_packets.store(0, std::memory_order_relaxed);
+		s_mtvu_fake_packets_logged.store(false, std::memory_order_relaxed);
+	}
+
+	static void ReportMTVUGuards()
+	{
+		Console.WriteLnFmt("Netplay MTVU: mtvu_interrupts={} mtvu_fake_packets={}",
+			s_mtvu_interrupts.load(std::memory_order_acquire),
+			s_mtvu_fake_packets.load(std::memory_order_acquire));
+	}
 	// The VSync count of the latest GS download logged, so a frame logs one at most.
 	static std::optional<u32> s_gs_download_logged;
 	// An agent's input from PINE, by the frame each entry starts at; an entry without input hands back to the pad.
@@ -1804,6 +1825,7 @@ namespace Netplay
 			Console.WriteLnFmt("Netplay rollback: depth={} restored={} resimulated={}", depth, counts.restored, counts.repeated);
 		}
 		live.core.ReportMetrics();
+		ReportMTVUGuards();
 	}
 
 	// Settle a sustained lead through the frame limiter, leaving input timing fixed.
@@ -2042,7 +2064,9 @@ namespace Netplay
 				*s_config.test_caches_seed, s_config.test_caches_parts, s_config.test_caches_odds);
 		}
 		g_test_cache_full = s_config.test_caches_seed && s_config.test_caches_parts.find_first_of("EIV") != std::string::npos;
-		s_test_cache_full_asked = {};
+		for (auto& counter : s_test_cache_full_asked)
+			counter.store(0, std::memory_order_relaxed);
+		ResetMTVUGuards();
 		s_replay = std::move(replay);
 		Console.WriteLnFmt("Netplay: replaying {}: {} frames, {} sync checks.", s_config.replay_path, s_replay_frames,
 			s_replay_checks.size());
@@ -2098,11 +2122,13 @@ namespace Netplay
 #endif
 		if (s_digest_file)
 		{
+			if (THREAD_VU1 && vu1Thread.IsOpen())
+				vu1Thread.WaitVU();
 			MTGS::WaitGS(false);
 			// The very last endpoint can have a queued capture and no subsequent restore.
-			if (s_rollback && !s_rollback->core.GraphicsCaptured())
+			if (s_rollback && (!s_rollback->core.GraphicsCaptured() || (THREAD_VU1 && !s_rollback->core.VU1Captured())))
 			{
-				End("rollback_failed", TRANSLATE_NOOP("Netplay", "a rollback graphics snapshot did not fit"));
+				End("rollback_failed", TRANSLATE_NOOP("Netplay", "a rollback snapshot did not fit"));
 				VMManager::SetPaused(true);
 				return;
 			}
@@ -2118,6 +2144,7 @@ namespace Netplay
 				s_replay_frames, replay.trials, replay.wrong, replay.corrected, replay.core.Restored(), replay.core.Repeated(),
 				replay.full, static_cast<int>(replay.rejected), replay.changed);
 		}
+		ReportMTVUGuards();
 		End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
 		VMManager::SetPaused(true);
 	}
@@ -2892,11 +2919,16 @@ namespace Netplay
 	{
 		CloseConnection();
 		s_staged_present_pending = false;
+		ResetMTVUGuards();
 		s_config = std::move(config);
 		const char* idle_env = std::getenv("PCSX2_NETPLAY_IDLE_SCHEDULE");
 		s_config.idle_schedule = (idle_env == nullptr || std::strcmp(idle_env, "0") != 0);
 		if (s_config.idle_schedule && s_config.replay_path.empty() && s_config.make_state_path.empty())
 			Console.WriteLn("Netplay: idle-time correction scheduling enabled.");
+		const char* mtvu_env = std::getenv("PCSX2_NETPLAY_MTVU");
+		s_config.mtvu = (mtvu_env == nullptr || std::strcmp(mtvu_env, "0") != 0);
+		if (s_config.mtvu && s_config.make_state_path.empty())
+			Console.WriteLn("Netplay: deterministic MTVU enabled.");
 		s_bios_path = EmuConfig.FullpathToBios();
 		s_phase = Phase::Lobby;
 		s_connection_failed.store(false);
@@ -3083,6 +3115,7 @@ namespace Netplay
 	{
 		if (!IsReplaySession() || !s_replay)
 			return;
+		ResetMTVUGuards();
 		s_frame = 0;
 		s_playing_frame.store(0, std::memory_order_release);
 		{
@@ -3119,6 +3152,8 @@ namespace Netplay
 		// A change to it resets the recompilers, at a moment the host chose.
 		config.Profiler = defaults.Profiler;
 		config.Speedhacks = defaults.Speedhacks;
+		if (s_config.make_state_path.empty())
+			config.Speedhacks.vuThread = s_config.mtvu;
 		config.Gamefixes = defaults.Gamefixes;
 		config.EnableGameFixes = defaults.EnableGameFixes;
 		config.EnablePatches = defaults.EnablePatches;
@@ -3169,11 +3204,15 @@ namespace Netplay
 		if (s_live)
 		{
 			FinishCapWait();
+			if (THREAD_VU1 && vu1Thread.IsOpen())
+				vu1Thread.WaitVU();
 			if (MTGS::IsOpen())
 				MTGS::WaitGS(false);
 			ReportLive(true);
 			if (!s_live->core.GraphicsCaptured())
 				Console.Error("Netplay: a live rollback graphics snapshot did not fit.");
+			if (THREAD_VU1 && !s_live->core.VU1Captured())
+				Console.Error("Netplay: a live rollback VU1 snapshot did not fit.");
 			s_live.reset();
 		}
 		CloseDigest();
@@ -3389,6 +3428,8 @@ namespace Netplay
 	// and IOP RAM.
 	static void WriteDigest(u32 frame, std::optional<u32> endpoint = std::nullopt)
 	{
+		if (THREAD_VU1 && vu1Thread.IsOpen())
+			vu1Thread.WaitVU();
 		DigestConsole(*s_state_digest);
 		// Read both live machines, including after a restore. The GS thread sees this
 		// marker after the matching VSync and before any packets from the next frame.
@@ -3431,18 +3472,36 @@ namespace Netplay
 			Console.WriteLnFmt("Netplay: frame {} read {} bytes back from the GS, which a session gives as zeros.", frame - 1, bytes);
 	}
 
-	bool TestCacheFullPicked(char recompiler)
+	void OnMTVUInterrupt(u32 flag)
+	{
+		s_mtvu_interrupts.fetch_add(1, std::memory_order_relaxed);
+		if ((s_mtvu_interrupt_logged.fetch_or(flag, std::memory_order_acq_rel) & flag) == 0)
+			Console.Error(fmt::format("Netplay MTVU: unexpected interrupt flag=0x{:x} during active netplay session.", flag));
+	}
+
+	void OnMTVUFakePackets(u32 count)
+	{
+		s_mtvu_fake_packets.fetch_add(count, std::memory_order_relaxed);
+		if (!s_mtvu_fake_packets_logged.exchange(true, std::memory_order_acq_rel))
+			Console.Error(fmt::format("Netplay MTVU: non-zero gifPath[PATH1].mtvu.fakePackets={} at capture boundary.", count));
+	}
+
+	bool TestCacheFullPicked(char recompiler, u32 slot)
 	{
 		if (!IsActive() || !s_config.test_caches_seed || s_config.test_caches_parts.find(recompiler) == std::string::npos)
 			return false;
 
-		const u64 key[2] = {static_cast<u64>(recompiler), s_test_cache_full_asked[recompiler == 'E' ? 0 : (recompiler == 'I' ? 1 : 2)]++};
+		const size_t idx = recompiler == 'E' ? 0 : (recompiler == 'I' ? 1 : (slot ? 3 : 2));
+		const u64 key[2] = {static_cast<u64>(recompiler) | (static_cast<u64>(slot) << 8),
+			s_test_cache_full_asked[idx].fetch_add(1, std::memory_order_relaxed)};
 		return XXH3_64bits_withSeed(key, sizeof(key), *s_config.test_caches_seed) % s_config.test_caches_odds == 0;
 	}
 
 	// For the cache test: what a state load drops, or the parts of it the test names.
 	static void ClearTestCaches()
 	{
+		if (THREAD_VU1 && vu1Thread.IsOpen())
+			vu1Thread.WaitVU();
 		const std::string& parts = s_config.test_caches_parts;
 		const auto has = [&parts](char part) { return parts.find(part) != std::string::npos; };
 

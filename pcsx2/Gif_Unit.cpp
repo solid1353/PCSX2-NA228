@@ -6,6 +6,7 @@
 #include "Gif_Unit.h"
 #include "Vif_Dma.h"
 #include "MTVU.h"
+#include "Netplay.h"
 
 Gif_Unit gifUnit;
 
@@ -99,6 +100,8 @@ void Gif_HandlerAD_MTVU(u8* pMem)
 			Console.Error("GIF Handler MTVU - Double SIGNAL Not Handled");
 		vu1Thread.gsSignal.store(((u64)data[1] << 32) | data[0], std::memory_order_relaxed);
 		vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagSignal, std::memory_order_release);
+		if (Netplay::IsActive())
+			Netplay::OnMTVUInterrupt(VU_Thread::InterruptFlagSignal);
 	}
 	else if (reg == GIF_A_D_REG_FINISH)
 	{ // FINISH
@@ -106,6 +109,8 @@ void Gif_HandlerAD_MTVU(u8* pMem)
 		u32 old = vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagFinish, std::memory_order_relaxed);
 		if (old & VU_Thread::InterruptFlagFinish)
 			Console.Error("GIF Handler MTVU - Double FINISH Not Handled");
+		if (Netplay::IsActive())
+			Netplay::OnMTVUInterrupt(VU_Thread::InterruptFlagFinish);
 	}
 	else if (reg == GIF_A_D_REG_LABEL)
 	{ // LABEL
@@ -124,6 +129,8 @@ void Gif_HandlerAD_MTVU(u8* pMem)
 			wanted = ((u64)wantedMsk << 32) | wantedData;
 		}
 		vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagLabel, std::memory_order_release);
+		if (Netplay::IsActive())
+			Netplay::OnMTVUInterrupt(VU_Thread::InterruptFlagLabel);
 	}
 	else if (reg >= 0x63 && reg != 0x7f)
 	{

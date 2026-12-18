@@ -77,6 +77,7 @@ private:
 };
 
 void TransferConsole(RollbackState& state);
+void TransferVU1(RollbackState& state);
 
 #ifdef _M_X86
 struct IopRestoreRange

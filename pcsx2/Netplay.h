@@ -103,6 +103,8 @@ namespace Netplay
 		std::string test_caches_parts = "eiv";
 		// Schedule rollback corrections in frame idle time by default for live netplay (opt out via PCSX2_NETPLAY_IDLE_SCHEDULE=0).
 		bool idle_schedule = true;
+		// Enable deterministic MTVU inside netplay sessions (opt out via PCSX2_NETPLAY_MTVU=0; make_state always keeps vuThread=false).
+		bool mtvu = true;
 	};
 
 	/// Opens or joins a room and connects to the other PC, before anything runs. Once both PCs are ready, the room
@@ -276,13 +278,17 @@ namespace Netplay
 		bool m_applied = false;
 	};
 
+	/// Determinism guards for online-only MTVU: record/log unexpected MTVU interrupts or non-zero fakePackets at capture.
+	void OnMTVUInterrupt(u32 flag);
+	void OnMTVUFakePackets(u32 count);
+
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
 	/// as it does when its code buffer is full. Each asks where it checks its buffer.
 	extern bool g_test_cache_full;
-	bool TestCacheFullPicked(char recompiler);
-	inline bool TestCacheFull(char recompiler)
+	bool TestCacheFullPicked(char recompiler, u32 slot = 0);
+	inline bool TestCacheFull(char recompiler, u32 slot = 0)
 	{
-		return g_test_cache_full && TestCacheFullPicked(recompiler);
+		return g_test_cache_full && TestCacheFullPicked(recompiler, slot);
 	}
 
 	/// Whether the session makes a state rather than playing a match: it may pause and save.

@@ -75,6 +75,9 @@ public:
 	// Waits till MTVU is done processing
 	void WaitVU();
 
+	// Queues a zero-allocation callback to execute on the VU1 thread in FIFO order.
+	void RunOnVU1Thread(void (*fn)(void*, u32), void* arg, u32 param);
+
 	void Get_MTVUChanges();
 
 	void ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst);

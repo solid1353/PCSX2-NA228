@@ -18,6 +18,8 @@
 #include "IPU/IPU_Fifo.h"
 #include "IPU/IPU_MultiISA.h"
 #include "IPU/IPUdma.h"
+#include "MTVU.h"
+#include "Netplay.h"
 #include "R3000A.h"
 #include "R5900.h"
 #include "RollbackRAM.h"
@@ -257,8 +259,45 @@ static void TransferPeripheralState(RollbackState& state)
 	}
 }
 
+void TransferVU1(RollbackState& state)
+{
+	state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
+	state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
+	state.Begin("vu1");
+	TransferVU(state, vuRegs[1]);
+#ifdef _M_X86
+	mVUState(state, 1);
+#endif
+	state.AddValue(vu1Thread.vif);
+	state.AddValue(vu1Thread.vifRegs);
+	state.AddValue(vu1Thread.vuFBRST);
+	for (size_t i = 0; i < 4; ++i)
+	{
+		unsigned int cycles = vu1Thread.vuCycles[i].load(std::memory_order_relaxed);
+		state.AddValue(cycles);
+		if (state.Restoring())
+			vu1Thread.vuCycles[i].store(cycles, std::memory_order_relaxed);
+	}
+	state.AddValue(vu1Thread.vuCycleIdx);
+	u32 interrupts = vu1Thread.mtvuInterrupts.load(std::memory_order_relaxed);
+	state.AddValue(interrupts);
+	if (state.Restoring())
+		vu1Thread.mtvuInterrupts.store(interrupts, std::memory_order_relaxed);
+	u64 signal = vu1Thread.gsSignal.load(std::memory_order_relaxed);
+	state.AddValue(signal);
+	if (state.Restoring())
+		vu1Thread.gsSignal.store(signal, std::memory_order_relaxed);
+	u64 label = vu1Thread.gsLabel.load(std::memory_order_relaxed);
+	state.AddValue(label);
+	if (state.Restoring())
+		vu1Thread.gsLabel.store(label, std::memory_order_relaxed);
+	TransferGifPath(state, gifUnit.gifPath[GIF_PATH_1]);
+}
+
 void TransferConsole(RollbackState& state)
 {
+	const bool split_vu1 = THREAD_VU1 && !state.Digest();
+
 	// The memories.
 	TransferRAM(state, true);
 	TransferRAM(state, false);
@@ -278,8 +317,11 @@ void TransferConsole(RollbackState& state)
 	gsStateWritten(state);
 	state.Part("vu0_data", vuRegs[0].Mem, VU0_MEMSIZE);
 	state.Part("vu0_code", vuRegs[0].Micro, VU0_PROGSIZE);
-	state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
-	state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
+	if (!split_vu1)
+	{
+		state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
+		state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
+	}
 	state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
 	state.Part("spu2_regs", spu2regs, sizeof(spu2regs));
 
@@ -367,8 +409,20 @@ void TransferConsole(RollbackState& state)
 	state.AddValue(gifUnit.gsSIGNAL);
 	state.AddValue(gifUnit.gsFINISH);
 	state.AddValue(gifUnit.lastTranType);
-	for (Gif_Path& path : gifUnit.gifPath)
-		TransferGifPath(state, path);
+	for (u32 i = 0; i < 3; ++i)
+	{
+		Gif_Path& path = gifUnit.gifPath[i];
+		if (split_vu1 && i == GIF_PATH_1)
+		{
+			if (!state.Restoring() && path.mtvu.fakePackets != 0)
+				Netplay::OnMTVUFakePackets(path.mtvu.fakePackets);
+			state.AddValue(path.mtvu.fakePackets);
+		}
+		else
+		{
+			TransferGifPath(state, path);
+		}
+	}
 	state.AddValue(gif);
 	state.AddValue(gif_fifo);
 
@@ -443,11 +497,15 @@ void TransferConsole(RollbackState& state)
 
 	state.Begin("vu0");
 	TransferVU(state, vuRegs[0]);
-	state.Begin("vu1");
-	TransferVU(state, vuRegs[1]);
+	if (!split_vu1)
+	{
+		state.Begin("vu1");
+		TransferVU(state, vuRegs[1]);
+	}
 #ifdef _M_X86
 	mVUState(state, 0);
-	mVUState(state, 1);
+	if (!split_vu1)
+		mVUState(state, 1);
 #endif
 
 	state.Begin("ba_dve");

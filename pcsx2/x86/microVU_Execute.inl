@@ -348,7 +348,7 @@ _mVUt void mVUcleanUp()
 		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program cache limit reached.", mVU.index);
 		mVUreset(mVU, false);
 	}
-	else if (Netplay::TestCacheFull('V')) [[unlikely]]
+	else if (Netplay::TestCacheFull('V', mVU.index)) [[unlikely]]
 	{
 		mVUreset(mVU, false);
 	}

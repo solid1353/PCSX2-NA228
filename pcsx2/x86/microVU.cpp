@@ -32,7 +32,7 @@ void mVUinit(microVU& mVU, uint vuIndex)
 // Resets Rec Data
 void mVUreset(microVU& mVU, bool resetReserve)
 {
-	if (THREAD_VU1)
+	if (THREAD_VU1 && resetReserve && mVU.index == 1)
 	{
 		DevCon.Warning("mVU Reset");
 		// If MTVU is toggled on during gameplay we need to flush the running VU1 program, else it gets in a mess

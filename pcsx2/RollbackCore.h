@@ -65,6 +65,7 @@ public:
 	const Depth& AtDepth(u32 depth) const { return m_depths[depth - 1]; }
 	bool ReturnToConfirmed();
 	bool GraphicsCaptured() const { return m_snapshots.GraphicsCaptured(); }
+	bool VU1Captured() const { return m_snapshots.VU1Captured(); }
 	void ReportMetrics() const;
 
 private:

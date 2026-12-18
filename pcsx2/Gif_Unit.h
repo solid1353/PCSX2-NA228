@@ -840,7 +840,8 @@ struct Gif_Unit
 		//Some loaders/Refresh Rate selectors and things dont issue "End of Packet" commands
 		//So we look and see if the end of the last tag is all there, if so, stick it in the buffer for the GS :)
 		//(Invisible Screens on Terminator 3 and Growlanser 2/3)
-		if (gifPath[curPath].curOffset == gifPath[curPath].curSize)
+		if (stat.APATH && !gifPath[stat.APATH - 1].isMTVU() &&
+			gifPath[stat.APATH - 1].curOffset == gifPath[stat.APATH - 1].curSize)
 		{
 			FlushToMTGS();
 		}

@@ -33,8 +33,9 @@ public:
 	bool ProveRestore(u32 frame);
 	void ReportProof(u32 frames) const;
 	void ReportMetrics() const;
-	// Query only after the final GS queue drain.
+	// Query only after the final GS/VU1 queue drain.
 	bool GraphicsCaptured() const { return !m_graphics_error; }
+	bool VU1Captured() const { return !m_vu1_error; }
 	u32 Capacity() const { return static_cast<u32>(m_slots.size()); }
 
 	struct Timing
@@ -60,22 +61,30 @@ private:
 	{
 		Image cpu;
 		Image gs;
+		Image vu1;
+		RollbackSnapshots* owner = nullptr;
 	};
 	struct Evidence
 	{
 		bool cpu = false;
 		bool gs = false;
+		bool vu1 = false;
 	};
 
+	static void CaptureVU1Thunk(void* arg, u32 frame);
 	Slot* Find(u32 frame);
 	bool Restore(u32 frame, Evidence* proof, bool positioning = false);
+	const bool m_mtvu;
 	std::vector<Slot> m_slots;
 	size_t m_cpu_capacity;
 	size_t m_gs_capacity;
+	size_t m_vu1_capacity = 0;
 	bool m_graphics_error = false;
-	Timing m_capture_cpu, m_capture_gs, m_drain, m_probe_setup, m_restore_cpu, m_restore_gs, m_join, m_restore;
+	bool m_vu1_error = false;
+	Timing m_capture_cpu, m_capture_gs, m_capture_vu1, m_vu1_drain, m_drain, m_probe_setup, m_restore_cpu, m_restore_gs, m_restore_vu1, m_join, m_restore;
 	Timing m_position;
 	u32 m_restored = 0;
 	u32 m_cpu_overwrites = 0;
 	u32 m_gs_overwrites = 0;
+	u32 m_vu1_overwrites = 0;
 };

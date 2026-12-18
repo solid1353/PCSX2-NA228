@@ -28,7 +28,8 @@ enum MTVU_EVENT
 	MTVU_VIF_WRITE_ROW,  // Write to Vif row reg
 	MTVU_VIF_UNPACK,     // Execute Vif Unpack
 	MTVU_NULL_PACKET,    // Go back to beginning of buffer
-	MTVU_RESET
+	MTVU_RESET,
+	MTVU_CALLBACK
 };
 
 // Calls the vif unpack functions from the MTVU thread
@@ -122,7 +123,10 @@ void VU_Thread::Reset()
 	std::memset(&vifRegs, 0, sizeof(vifRegs));
 	for (size_t i = 0; i < 4; ++i)
 		vu1Thread.vuCycles[i] = 0;
+	vuFBRST = 0;
 	vu1Thread.mtvuInterrupts = 0;
+	vu1Thread.gsSignal.store(0, std::memory_order_relaxed);
+	vu1Thread.gsLabel.store(0, std::memory_order_relaxed);
 }
 
 void VU_Thread::ExecuteRingBuffer()
@@ -192,6 +196,17 @@ void VU_Thread::ExecuteRingBuffer()
 					u32 size = Read();
 					MTVU_Unpack(&buffer[m_read_pos], vifRegs);
 					m_read_pos += size_u32(size);
+					break;
+				}
+				case MTVU_CALLBACK:
+				{
+					void (*fn)(void*, u32) = nullptr;
+					void* arg = nullptr;
+					Read(&fn, sizeof(fn));
+					Read(&arg, sizeof(arg));
+					const u32 param = Read();
+					if (fn)
+						fn(arg, param);
 					break;
 				}
 				case MTVU_NULL_PACKET:
@@ -436,6 +451,18 @@ void VU_Thread::WaitVU()
 {
 	MTVU_LOG("MTVU - WaitVU!");
 	semaEvent.WaitForEmpty();
+}
+
+void VU_Thread::RunOnVU1Thread(void (*fn)(void*, u32), void* arg, u32 param)
+{
+	const u32 packet_words = 1 + size_u32(sizeof(fn)) + size_u32(sizeof(arg)) + 1;
+	ReserveSpace(static_cast<s32>(packet_words));
+	Write(MTVU_CALLBACK);
+	Write(&fn, sizeof(fn));
+	Write(&arg, sizeof(arg));
+	Write(param);
+	CommitWritePos();
+	KickStart();
 }
 
 void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)

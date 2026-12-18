@@ -7,6 +7,7 @@
 #include "Gif_Unit.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "MTGS.h"
+#include "MTVU.h"
 #include "Netplay.h"
 #include "R5900.h"
 #include "RollbackRAM.h"
@@ -45,20 +46,28 @@ void RollbackSnapshots::Timing::Report(const char* label) const
 }
 
 RollbackSnapshots::RollbackSnapshots(u32 capacity)
-	: m_slots(capacity)
+	: m_mtvu(THREAD_VU1)
+	, m_slots(capacity)
 {
 	pxAssertRel(capacity > 0 && capacity <= CAPACITY, "Invalid rollback ring capacity");
 	// Reserve the possible tails too. Only the live bytes are touched on each pass. The CPU
 	// can own an unfinished packet on each GIF path. The GS can hold a whole transfer and
 	// three buffers of vertices (16-bit indices, at most six indices per vertex).
 	m_cpu_capacity = Ps2MemSize::ExposedRam + Ps2MemSize::ExposedIopRam + 3 * _1mb;
-	for (const Gif_Path& path : gifUnit.gifPath)
-		m_cpu_capacity += path.buffSize;
+	for (u32 i = 0; i < 3; ++i)
+	{
+		if (!m_mtvu || i != GIF_PATH_1)
+			m_cpu_capacity += gifUnit.gifPath[i].buffSize;
+	}
 	m_gs_capacity = 2 * VM_SIZE + 3 * 65536 * (sizeof(GSVertex) + 6 * sizeof(u16)) + _1mb;
+	m_vu1_capacity = m_mtvu ? (256 * _1kb + gifUnit.gifPath[GIF_PATH_1].buffSize) : 0;
 	for (Slot& slot : m_slots)
 	{
+		slot.owner = this;
 		slot.cpu.data = std::make_unique_for_overwrite<u8[]>(m_cpu_capacity);
 		slot.gs.data = std::make_unique_for_overwrite<u8[]>(m_gs_capacity);
+		if (m_mtvu)
+			slot.vu1.data = std::make_unique_for_overwrite<u8[]>(m_vu1_capacity);
 	}
 	RollbackRAM::Start(!Netplay::IsLiveMatch());
 }
@@ -66,6 +75,9 @@ RollbackSnapshots::RollbackSnapshots(u32 capacity)
 RollbackSnapshots::~RollbackSnapshots()
 {
 	RollbackRAM::Stop();
+	// Drain VU1 before GS so any in-flight XGkick completes before GS drains.
+	if (m_mtvu && vu1Thread.IsOpen())
+		vu1Thread.WaitVU();
 	// Also covers cancellation between a capture and its matching restore.
 	if (MTGS::IsOpen())
 		MTGS::WaitGS(false);
@@ -106,8 +118,24 @@ void RollbackSnapshots::InvalidateAfter(u32 frame)
 		{
 			slot.cpu.frame.reset();
 			slot.gs.frame.reset();
+			slot.vu1.frame.reset();
 		}
 	}
+}
+
+void RollbackSnapshots::CaptureVU1Thunk(void* arg, u32 frame)
+{
+	Slot& slot = *static_cast<Slot*>(arg);
+	RollbackSnapshots& self = *slot.owner;
+	const auto start_vu1 = Timer::GetCurrentValue();
+	Image& vu1 = slot.vu1;
+	RollbackState state(RollbackState::Mode::Capture, {vu1.data.get(), self.m_vu1_capacity});
+	TransferVU1(state);
+	self.m_vu1_error |= !state.Good();
+	vu1.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
+	vu1.size = state.Size();
+	vu1.high_water = std::max(vu1.high_water, vu1.size);
+	self.m_capture_vu1.Add(frame, start_vu1);
 }
 
 std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 keep_from)
@@ -123,6 +151,8 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 	}
 	Slot& slot = *selected;
 	const auto start = Timer::GetCurrentValue();
+	if (m_mtvu)
+		vu1Thread.RunOnVU1Thread(&CaptureVU1Thunk, &slot, frame);
 	// Only the GS touches slot.gs here. Marker order handles reuse even if the GS trails
 	// the CPU by more than a ring. No drain or wait for the renderer in the capture path.
 	MTGS::RunOnGSThread([this, &slot, frame]() {
@@ -194,17 +224,28 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 		return false;
 	Slot& slot = *selected;
 
+	// Drain VU1 before GS so any in-flight XGkick completes before GS drains.
+	if (m_mtvu)
+	{
+		const auto vu1_drain_start = Timer::GetCurrentValue();
+		vu1Thread.WaitVU();
+		if (!positioning)
+			m_vu1_drain.Add(frame, vu1_drain_start);
+	}
 	// An earlier GS packet can still point into a CPU GIF path, even if the requested
 	// snapshot itself has finished. Drain everything before touching either live image.
+	const auto gs_drain_start = Timer::GetCurrentValue();
 	MTGS::WaitGS(false);
 	if (!positioning)
-		m_drain.Add(frame, start);
+		m_drain.Add(frame, gs_drain_start);
 	if (m_graphics_error || slot.gs.frame != frame)
+		return false;
+	if (m_mtvu && (m_vu1_error || slot.vu1.frame != frame))
 		return false;
 
 	// Keep artificial writes and the work of making a protected page writable outside
 	// the measured restore. Touch RAM once at boot, and a register on each side every frame.
-	OverwriteProbe ee, iop, pc, reg, vram;
+	OverwriteProbe ee, iop, pc, reg, vram, vu1_reg, vu1_mem;
 	Timer::Value setup = 0;
 	if (proof)
 	{
@@ -223,6 +264,12 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 			iop.Change(iopMem->Main);
 		}
 		pc.Change(reinterpret_cast<u8*>(&cpuRegs.pc));
+		if (m_mtvu)
+		{
+			vu1_reg.Change(reinterpret_cast<u8*>(&vuRegs[1].VF[1]));
+			if (frame == 0)
+				vu1_mem.Change(vuRegs[1].Mem + VU1_MEMSIZE - 1);
+		}
 		MTGS::WaitGS(false);
 		setup = m_probe_setup.Add(frame, probe_start);
 	}
@@ -245,8 +292,36 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 	TransferConsole(state);
 	if (!positioning)
 		m_restore_cpu.Add(frame, start_cpu);
+
+	bool vu1_ok = true;
+	if (m_mtvu)
+	{
+		const u32 restored_fake_packets = gifUnit.gifPath[GIF_PATH_1].mtvu.fakePackets;
+		if (restored_fake_packets != 0)
+		{
+			vu1_ok = false;
+		}
+		else
+		{
+			const auto start_vu1 = Timer::GetCurrentValue();
+			while (vu1Thread.semaXGkick.TryWait())
+			{
+			}
+			gifUnit.gifPath[GIF_PATH_1].Reset(false);
+			RollbackState vu1_state(RollbackState::Mode::Restore, {slot.vu1.data.get(), slot.vu1.size});
+			TransferVU1(vu1_state);
+			if (!positioning)
+				m_restore_vu1.Add(frame, start_vu1);
+			vu1_ok = vu1_state.Good() && vu1_state.Size() == slot.vu1.size;
+		}
+	}
+
 	if (proof)
-		proof->cpu = pc.Replaced() && (frame != 0 || (ee.Replaced() && iop.Replaced()));
+	{
+		const bool vu1_replaced = !m_mtvu || (vu1_reg.Replaced() && (frame != 0 || vu1_mem.Replaced()));
+		proof->vu1 = vu1_replaced;
+		proof->cpu = pc.Replaced() && (frame != 0 || (ee.Replaced() && iop.Replaced())) && vu1_replaced;
+	}
 	const auto join = Timer::GetCurrentValue();
 	MTGS::WaitGS(false);
 	if (positioning)
@@ -256,7 +331,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 		m_join.Add(frame, join);
 		m_restore.Add(frame, start, setup);
 	}
-	return gs_ok && state.Good() && state.Size() == slot.cpu.size && RollbackRAM::Verified();
+	return gs_ok && vu1_ok && state.Good() && state.Size() == slot.cpu.size && RollbackRAM::Verified();
 }
 
 bool RollbackSnapshots::ProveRestore(u32 frame)
@@ -266,7 +341,8 @@ bool RollbackSnapshots::ProveRestore(u32 frame)
 		return false;
 	m_cpu_overwrites += proof.cpu;
 	m_gs_overwrites += proof.gs;
-	if (!proof.cpu || !proof.gs)
+	m_vu1_overwrites += proof.vu1;
+	if (!proof.cpu || !proof.gs || !proof.vu1)
 		return false;
 	m_restored++;
 	return true;
@@ -274,22 +350,38 @@ bool RollbackSnapshots::ProveRestore(u32 frame)
 
 void RollbackSnapshots::ReportMetrics() const
 {
-	size_t cpu = 0, gs = 0, used = 0;
+	size_t cpu = 0, gs = 0, vu1 = 0, used = 0;
 	for (const Slot& slot : m_slots)
 	{
 		cpu = std::max(cpu, slot.cpu.high_water);
 		gs = std::max(gs, slot.gs.high_water);
-		used += slot.cpu.high_water + slot.gs.high_water;
+		vu1 = std::max(vu1, slot.vu1.high_water);
+		used += slot.cpu.high_water + slot.gs.high_water + slot.vu1.high_water;
 	}
-	Console.WriteLnFmt("Netplay snapshot: slots={} cpu_peak_bytes={} gs_peak_bytes={} ring_used_bytes={} ring_reserved_bytes={}",
-		Capacity(), cpu, gs, used, (m_cpu_capacity + m_gs_capacity) * Capacity());
+	if (m_mtvu)
+	{
+		Console.WriteLnFmt("Netplay snapshot: slots={} cpu_peak_bytes={} gs_peak_bytes={} vu1_peak_bytes={} ring_used_bytes={} ring_reserved_bytes={}",
+			Capacity(), cpu, gs, vu1, used, (m_cpu_capacity + m_gs_capacity + m_vu1_capacity) * Capacity());
+	}
+	else
+	{
+		Console.WriteLnFmt("Netplay snapshot: slots={} cpu_peak_bytes={} gs_peak_bytes={} ring_used_bytes={} ring_reserved_bytes={}",
+			Capacity(), cpu, gs, used, (m_cpu_capacity + m_gs_capacity) * Capacity());
+	}
 	m_capture_cpu.Report("capture_cpu");
 	m_capture_gs.Report("capture_gs");
+	if (m_mtvu)
+	{
+		m_capture_vu1.Report("capture_vu1");
+		m_vu1_drain.Report("vu1_drain");
+	}
 	m_drain.Report("gs_drain");
 	if (m_probe_setup.count)
 		m_probe_setup.Report("proof_setup");
 	m_restore_cpu.Report("restore_cpu");
 	m_restore_gs.Report("restore_gs");
+	if (m_mtvu)
+		m_restore_vu1.Report("restore_vu1");
 	m_join.Report("gs_join");
 	m_restore.Report("restore_elapsed");
 	if (m_position.count)
@@ -300,6 +392,8 @@ void RollbackSnapshots::ReportMetrics() const
 void RollbackSnapshots::ReportProof(u32 frames) const
 {
 	ReportMetrics();
+	if (m_mtvu)
+		Console.WriteLnFmt("Netplay snapshot: vu1_overwrite={}", static_cast<int>(frames != 0 && m_vu1_overwrites == frames));
 	Console.WriteLnFmt("Netplay proof: restore frames={} restored={} cpu_overwrite={} gs_overwrite={}", frames, m_restored,
 		static_cast<int>(frames != 0 && m_cpu_overwrites == frames), static_cast<int>(frames != 0 && m_gs_overwrites == frames));
 }
