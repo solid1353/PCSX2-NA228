@@ -17,6 +17,8 @@ extern void Gif_MTGS_Wait(bool isMTVU);
 extern void Gif_FinishIRQ();
 extern bool Gif_HandlerAD(u8* pMem);
 extern void Gif_HandlerAD_MTVU(u8* pMem);
+extern void Gif_OnMTVUDeferredFakePacket(u32 count);
+extern void Gif_OnMTVUPath1OnEE();
 extern bool Gif_HandlerAD_Debug(u8* pMem);
 extern void Gif_AddBlankGSPacket(u32 size, GIF_PATH path);
 extern void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path);
@@ -344,6 +346,8 @@ struct Gif_Path
 			done = true;
 			return mtvu.fakePacket;
 		}
+		if (isMTVU())
+			Gif_OnMTVUPath1OnEE();
 		pxAssert(!isMTVU());
 		for (;;)
 		{
@@ -635,6 +639,8 @@ struct Gif_Unit
 				path1.mtvu.fakePackets++;
 				if (CanDoGif())
 					Execute(false, true);
+				if (path1.mtvu.fakePackets != 0)
+					Gif_OnMTVUDeferredFakePacket(path1.mtvu.fakePackets);
 				return 0;
 			}
 		}

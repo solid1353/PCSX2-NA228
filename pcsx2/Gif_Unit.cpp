@@ -87,6 +87,18 @@ bool Gif_HandlerAD(u8* pMem)
 	return false;
 }
 
+void Gif_OnMTVUDeferredFakePacket(u32 count)
+{
+	if (Netplay::IsActive())
+		Netplay::OnMTVUDeferredFakePacket(count);
+}
+
+void Gif_OnMTVUPath1OnEE()
+{
+	if (Netplay::IsActive())
+		Netplay::OnMTVUPath1OnEE();
+}
+
 void Gif_HandlerAD_MTVU(u8* pMem)
 {
 	// Note: Atomic communication is with MTVU.cpp Get_GSChanges

@@ -278,9 +278,11 @@ namespace Netplay
 		bool m_applied = false;
 	};
 
-	/// Determinism guards for online-only MTVU: record/log unexpected MTVU interrupts or non-zero fakePackets at capture.
+	/// Determinism guards for online-only MTVU: record/log unexpected MTVU interrupts, deferred/unconsumed fakePackets, or PATH1 on EE.
 	void OnMTVUInterrupt(u32 flag);
 	void OnMTVUFakePackets(u32 count);
+	void OnMTVUDeferredFakePacket(u32 count);
+	void OnMTVUPath1OnEE();
 
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
 	/// as it does when its code buffer is full. Each asks where it checks its buffer.

@@ -439,6 +439,10 @@ namespace Netplay
 	static std::atomic<u32> s_mtvu_interrupt_logged{0};
 	static std::atomic<u64> s_mtvu_fake_packets{0};
 	static std::atomic<bool> s_mtvu_fake_packets_logged{false};
+	static std::atomic<u64> s_mtvu_deferred_fake_packets{0};
+	static std::atomic<bool> s_mtvu_deferred_fake_packets_logged{false};
+	static std::atomic<u64> s_mtvu_path1_on_ee{0};
+	static std::atomic<bool> s_mtvu_path1_on_ee_logged{false};
 
 	static void ResetMTVUGuards()
 	{
@@ -446,13 +450,19 @@ namespace Netplay
 		s_mtvu_interrupt_logged.store(0, std::memory_order_relaxed);
 		s_mtvu_fake_packets.store(0, std::memory_order_relaxed);
 		s_mtvu_fake_packets_logged.store(false, std::memory_order_relaxed);
+		s_mtvu_deferred_fake_packets.store(0, std::memory_order_relaxed);
+		s_mtvu_deferred_fake_packets_logged.store(false, std::memory_order_relaxed);
+		s_mtvu_path1_on_ee.store(0, std::memory_order_relaxed);
+		s_mtvu_path1_on_ee_logged.store(false, std::memory_order_relaxed);
 	}
 
 	static void ReportMTVUGuards()
 	{
-		Console.WriteLnFmt("Netplay MTVU: mtvu_interrupts={} mtvu_fake_packets={}",
+		Console.WriteLnFmt("Netplay MTVU: mtvu_interrupts={} mtvu_fake_packets={} mtvu_deferred_fake_packets={} mtvu_path1_on_ee={}",
 			s_mtvu_interrupts.load(std::memory_order_acquire),
-			s_mtvu_fake_packets.load(std::memory_order_acquire));
+			s_mtvu_fake_packets.load(std::memory_order_acquire),
+			s_mtvu_deferred_fake_packets.load(std::memory_order_acquire),
+			s_mtvu_path1_on_ee.load(std::memory_order_acquire));
 	}
 	// The VSync count of the latest GS download logged, so a frame logs one at most.
 	static std::optional<u32> s_gs_download_logged;
@@ -3484,6 +3494,20 @@ namespace Netplay
 		s_mtvu_fake_packets.fetch_add(count, std::memory_order_relaxed);
 		if (!s_mtvu_fake_packets_logged.exchange(true, std::memory_order_acq_rel))
 			Console.Error(fmt::format("Netplay MTVU: non-zero gifPath[PATH1].mtvu.fakePackets={} at capture boundary.", count));
+	}
+
+	void OnMTVUDeferredFakePacket(u32 count)
+	{
+		s_mtvu_deferred_fake_packets.fetch_add(1, std::memory_order_relaxed);
+		if (!s_mtvu_deferred_fake_packets_logged.exchange(true, std::memory_order_acq_rel))
+			Console.Error(fmt::format("Netplay MTVU: deferred gifPath[PATH1].mtvu.fakePackets={} remained non-zero after GIF_TRANS_MTVU.", count));
+	}
+
+	void OnMTVUPath1OnEE()
+	{
+		s_mtvu_path1_on_ee.fetch_add(1, std::memory_order_relaxed);
+		if (!s_mtvu_path1_on_ee_logged.exchange(true, std::memory_order_acq_rel))
+			Console.Error("Netplay MTVU: Gif_Path::ExecuteGSPacket entered PATH1 on EE thread while MTVU is active.");
 	}
 
 	bool TestCacheFullPicked(char recompiler, u32 slot)
