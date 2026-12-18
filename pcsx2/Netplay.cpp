@@ -2621,6 +2621,8 @@ namespace Netplay
 
 	static bool BeginLiveFrameIdle(u32 frame)
 	{
+		s_own_input = ToInput(PadData(0, 0));
+		SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 		LiveMatch& live = *s_live;
 		std::optional<u64> check;
 		if (frame % CHECK_INTERVAL == 0)
@@ -2738,7 +2740,11 @@ namespace Netplay
 				if (deadline_fired_inside_rerun)
 				{
 					deadline_fired_inside_rerun = false;
+					const Input saved_pad0 = ToInput(PadData(0, 0));
+					PadData(0, 0, s_own_input).OverrideActualController();
 					Host::PumpMessagesOnCPUThread();
+					s_own_input = ToInput(PadData(0, 0));
+					PadData(0, 0, saved_pad0).OverrideActualController();
 					if (!IsActive() || VMManager::GetState() != VMState::Running)
 						return false;
 				}
@@ -2794,21 +2800,27 @@ namespace Netplay
 		Common::Timer::Value waiting_since = last_send;
 		const auto at_cap = [frame] { return frame >= s_remote_until && frame - s_remote_until >= s_config.timing.cap; };
 		if (at_cap())
-			live.waiting_since = last_send;
-		while (at_cap())
 		{
-			Receive(1.0);
-			if (!IsActive())
-				return false;
-
-			const Common::Timer::Value now = Common::Timer::GetCurrentValue();
-			if (Common::Timer::ConvertValueToMilliseconds(now - last_send) >= RESEND_MS)
+			live.waiting_since = last_send;
+			const Input saved_pad0 = ToInput(PadData(0, 0));
+			PadData(0, 0, s_own_input).OverrideActualController();
+			while (at_cap())
 			{
-				SendInputs();
-				last_send = now;
+				Receive(1.0);
+				if (!IsActive())
+					return false;
+
+				const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+				if (Common::Timer::ConvertValueToMilliseconds(now - last_send) >= RESEND_MS)
+				{
+					SendInputs();
+					last_send = now;
+				}
+				if (!KeepWaiting(now, waiting_since, timeout_ms))
+					return false;
 			}
-			if (!KeepWaiting(now, waiting_since, timeout_ms))
-				return false;
+			s_own_input = ToInput(PadData(0, 0));
+			PadData(0, 0, saved_pad0).OverrideActualController();
 		}
 
 		{
@@ -3265,6 +3277,7 @@ namespace Netplay
 		WritePlayerNames();
 		if (s_frame % CHECK_INTERVAL == 0)
 			SampleLiveCheck(s_frame, false);
+		PadData(0, 0, s_own_input).OverrideActualController();
 	}
 
 	void OnSilentVSync()
