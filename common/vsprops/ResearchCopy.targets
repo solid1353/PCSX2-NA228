@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!--
-    The research copy. After the link, the program is copied beside itself as <name>-dev.exe, the copy with the PCSX2
-    icon in place of the NA2.28 one and the mark that lets it run without the NA2.28 app (QtHost.cpp's
-    MayRunOutsideApp). The app ships only the program; Workshop's deploy takes only the copy.
+    The research copy. After the link, the program is copied beside itself as <name>-dev.exe, and the copy gets the
+    resources PCSX2.rc compiles with PCSX2_RESEARCH_COPY: PCSX2's name and icon in place of the NA2.28 ones, and the
+    mark that lets it run without the NA2.28 app (QtHost.cpp's MayRunOutsideApp). The app ships only the program;
+    Workshop's deploy takes only the copy.
   -->
   <PropertyGroup>
-    <ResearchCopyIcon>$(SolutionDir)pcsx2\windows\PCSX2Standalone.ico</ResearchCopyIcon>
+    <ResearchCopyResources>$(IntDir)PCSX2Research.res</ResearchCopyResources>
     <ResearchCopyPath>$(OutDir)$(TargetName)-dev$(TargetExt)</ResearchCopyPath>
   </PropertyGroup>
 
@@ -14,7 +15,7 @@
     AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
     <ParameterGroup>
       <Program ParameterType="System.String" Required="true" />
-      <Icon ParameterType="System.String" Required="true" />
+      <Resources ParameterType="System.String" Required="true" />
       <Copy ParameterType="System.String" Required="true" />
     </ParameterGroup>
     <Task>
@@ -24,19 +25,19 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Utilities;
 
 public class WriteResearchCopy : Task
 {
 	[Required] public string Program { get; set; }
-	[Required] public string Icon { get; set; }
+	[Required] public string Resources { get; set; }
 	[Required] public string Copy { get; set; }
 
-	// PCSX2.rc's program icon, which QtHost.cpp's GetAppIcon reads, and the mark MayRunOutsideApp looks for.
+	// PCSX2.rc's program icon, which QtHost.cpp's GetAppIcon reads.
 	const string IconGroup = "IDI_ICON2";
-	const string Mark = "NA228_STANDALONE";
-	static readonly IntPtr RT_ICON = (IntPtr)3, RT_RCDATA = (IntPtr)10, RT_GROUP_ICON = (IntPtr)14;
+	const ushort RT_ICON = 3, RT_GROUP_ICON = 14;
 	const uint LOAD_LIBRARY_AS_DATAFILE = 0x2;
 
 	delegate bool EnumLanguage(IntPtr module, IntPtr type, IntPtr name, ushort language, IntPtr parameter);
@@ -57,21 +58,28 @@ public class WriteResearchCopy : Task
 	static extern uint SizeofResource(IntPtr module, IntPtr resource);
 	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 	static extern IntPtr BeginUpdateResourceW(string path, bool deleteExisting);
-	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-	static extern bool UpdateResourceW(IntPtr update, IntPtr type, string name, ushort language, byte[] data, uint size);
 	[DllImport("kernel32.dll", SetLastError = true)]
 	static extern bool UpdateResourceW(IntPtr update, IntPtr type, IntPtr name, ushort language, byte[] data, uint size);
 	[DllImport("kernel32.dll", SetLastError = true)]
 	static extern bool EndUpdateResourceW(IntPtr update, bool discard);
 
+	// A resource of a .res file: its type and name, each a number or a string, its language and its data.
+	class Resource
+	{
+		public object Type, Name;
+		public ushort Language;
+		public byte[] Data;
+	}
+
 	public override bool Execute()
 	{
 		try
 		{
-			ushort language;
-			List<ushort> oldIcons = ReadIconGroup(Program, out language);
+			ushort iconLanguage;
+			List<ushort> oldIcons = ReadIconGroup(Program, out iconLanguage);
+			List<Resource> resources = ReadResources(Resources);
 			File.Copy(Program, Copy, true);
-			WriteIconAndMark(oldIcons, language);
+			Write(resources, oldIcons, iconLanguage);
 			Log.LogMessage(MessageImportance.High, "Research copy: " + Copy);
 			return true;
 		}
@@ -83,7 +91,7 @@ public class WriteResearchCopy : Task
 		}
 	}
 
-	// The program icon's language and the IDs of the icon images its group names.
+	// The program icon's language and the IDs of the icon images its group names, which the copy's icon replaces.
 	List<ushort> ReadIconGroup(string path, out ushort language)
 	{
 		IntPtr module = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
@@ -93,12 +101,12 @@ public class WriteResearchCopy : Task
 		{
 			ushort found = 0;
 			bool any = false;
-			EnumResourceLanguagesW(module, RT_GROUP_ICON, IconGroup,
+			EnumResourceLanguagesW(module, (IntPtr)RT_GROUP_ICON, IconGroup,
 				(m, t, n, l, p) => { found = l; any = true; return false; }, IntPtr.Zero);
 			if (!any)
-				throw new InvalidOperationException(Program + " has no " + IconGroup + " icon.");
+				throw new InvalidOperationException(path + " has no " + IconGroup + " icon.");
 			language = found;
-			IntPtr resource = FindResourceExW(module, RT_GROUP_ICON, IconGroup, language);
+			IntPtr resource = FindResourceExW(module, (IntPtr)RT_GROUP_ICON, IconGroup, language);
 			if (resource == IntPtr.Zero)
 				throw new Win32Exception();
 			byte[] group = new byte[SizeofResource(module, resource)];
@@ -115,48 +123,89 @@ public class WriteResearchCopy : Task
 		}
 	}
 
-	// Replaces the copy's icon images and group with the .ico file's, and adds the mark.
-	void WriteIconAndMark(List<ushort> oldIcons, ushort language)
+	// The resources of a .res file: after an empty first entry, each entry is a header, with its type, name and
+	// language, and its data, both aligned to four bytes.
+	static List<Resource> ReadResources(string path)
 	{
-		byte[] icon = File.ReadAllBytes(Icon);
-		int count = BitConverter.ToUInt16(icon, 4);
+		byte[] file = File.ReadAllBytes(path);
+		List<Resource> resources = new List<Resource>();
+		int position = 0;
+		while (position + 8 <= file.Length)
+		{
+			int dataSize = BitConverter.ToInt32(file, position);
+			int headerSize = BitConverter.ToInt32(file, position + 4);
+			int field = position + 8;
+			object type = ReadNameOrId(file, ref field);
+			object name = ReadNameOrId(file, ref field);
+			field = (field + 3) & ~3;
+			ushort language = BitConverter.ToUInt16(file, field + 6);
+			if (dataSize > 0)
+			{
+				byte[] data = new byte[dataSize];
+				Array.Copy(file, position + headerSize, data, 0, dataSize);
+				resources.Add(new Resource { Type = type, Name = name, Language = language, Data = data });
+			}
+			position = (position + headerSize + dataSize + 3) & ~3;
+		}
+		return resources;
+	}
+
+	static object ReadNameOrId(byte[] file, ref int position)
+	{
+		if (BitConverter.ToUInt16(file, position) == 0xFFFF)
+		{
+			ushort id = BitConverter.ToUInt16(file, position + 2);
+			position += 4;
+			return id;
+		}
+		StringBuilder text = new StringBuilder();
+		for (char c; (c = (char)BitConverter.ToUInt16(file, position)) != 0; position += 2)
+			text.Append(c);
+		position += 2;
+		return text.ToString();
+	}
+
+	// Writes every resource of the .res into the copy, over the program's own where both have one, and removes the
+	// program's icon images the new icon doesn't replace.
+	void Write(List<Resource> resources, List<ushort> oldIcons, ushort iconLanguage)
+	{
+		List<IntPtr> strings = new List<IntPtr>();
+		Func<object, IntPtr> pointer = value =>
+		{
+			if (value is ushort)
+				return (IntPtr)(ushort)value;
+			IntPtr text = Marshal.StringToHGlobalUni((string)value);
+			strings.Add(text);
+			return text;
+		};
 		IntPtr update = BeginUpdateResourceW(Copy, false);
 		if (update == IntPtr.Zero)
 			throw new Win32Exception();
 		bool written = false;
 		try
 		{
-			byte[] group = new byte[6 + count * 14];
-			Array.Copy(icon, 0, group, 0, 6);
-			for (int i = 0; i < count; i++)
+			HashSet<ushort> newIcons = new HashSet<ushort>();
+			foreach (Resource resource in resources)
 			{
-				int entry = 6 + i * 16;
-				int size = BitConverter.ToInt32(icon, entry + 8);
-				int offset = BitConverter.ToInt32(icon, entry + 12);
-				byte[] image = new byte[size];
-				Array.Copy(icon, offset, image, 0, size);
-				ushort id = (ushort)(i + 1);
-				if (!UpdateResourceW(update, RT_ICON, (IntPtr)id, language, image, (uint)size))
+				if (resource.Type is ushort && (ushort)resource.Type == RT_ICON)
+					newIcons.Add((ushort)resource.Name);
+				if (!UpdateResourceW(update, pointer(resource.Type), pointer(resource.Name), resource.Language,
+						resource.Data, (uint)resource.Data.Length))
 					throw new Win32Exception();
-				// A group entry is the file's entry without its offset, and the image's ID in its place.
-				Array.Copy(icon, entry, group, 6 + i * 14, 12);
-				BitConverter.GetBytes(id).CopyTo(group, 6 + i * 14 + 12);
 			}
 			foreach (ushort id in oldIcons)
 			{
-				if (id > count && !UpdateResourceW(update, RT_ICON, (IntPtr)id, language, null, 0))
+				if (!newIcons.Contains(id) && !UpdateResourceW(update, (IntPtr)RT_ICON, (IntPtr)id, iconLanguage, null, 0))
 					throw new Win32Exception();
 			}
-			if (!UpdateResourceW(update, RT_GROUP_ICON, IconGroup, language, group, (uint)group.Length))
-				throw new Win32Exception();
-			byte[] mark = { 1 };
-			if (!UpdateResourceW(update, RT_RCDATA, Mark, language, mark, (uint)mark.Length))
-				throw new Win32Exception();
 			written = true;
 		}
 		finally
 		{
-			if (!EndUpdateResourceW(update, !written) && written)
+			bool ended = EndUpdateResourceW(update, !written);
+			foreach (IntPtr text in strings)
+				Marshal.FreeHGlobal(text);
+			if (!ended && written)
 				throw new Win32Exception();
 		}
 	}
@@ -165,8 +214,22 @@ public class WriteResearchCopy : Task
     </Task>
   </UsingTask>
 
-  <Target Name="ResearchCopy" AfterTargets="Link" Inputs="$(TargetPath);$(ResearchCopyIcon)"
+  <!-- PCSX2.rc as the program compiles it, with PCSX2_RESEARCH_COPY. -->
+  <Target Name="ResearchCopyResources" AfterTargets="Link" Inputs="@(ResourceCompile);$(TargetPath)"
+    Outputs="$(ResearchCopyResources)">
+    <RC Source="%(ResourceCompile.Identity)"
+      AdditionalIncludeDirectories="%(ResourceCompile.AdditionalIncludeDirectories)"
+      PreprocessorDefinitions="%(ResourceCompile.PreprocessorDefinitions);PCSX2_RESEARCH_COPY"
+      ResourceOutputFileName="$(ResearchCopyResources)"
+      SuppressStartupBanner="true"
+      ToolArchitecture="$(RCToolArchitecture)"
+      ToolExe="$(RCToolExe)"
+      ToolPath="$(RCToolPath)"
+      TrackFileAccess="false" />
+  </Target>
+
+  <Target Name="ResearchCopy" AfterTargets="ResearchCopyResources" Inputs="$(TargetPath);$(ResearchCopyResources)"
     Outputs="$(ResearchCopyPath)">
-    <WriteResearchCopy Program="$(TargetPath)" Icon="$(ResearchCopyIcon)" Copy="$(ResearchCopyPath)" />
+    <WriteResearchCopy Program="$(TargetPath)" Resources="$(ResearchCopyResources)" Copy="$(ResearchCopyPath)" />
   </Target>
 </Project>

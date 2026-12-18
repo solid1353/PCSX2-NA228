@@ -311,18 +311,18 @@ TEST(Patch, ResolvesContentAliasFilesIndependentlyAcrossFolders)
 	EXPECT_TRUE(Patch::GetPatchInfo("SLES-55605", 0xC071D4C1, true, false, nullptr).empty());
 	EXPECT_EQ(VMManager::GetGameSettingsPath("SLES-55605", 0xC071D4C1), alias_settings.string());
 	std::filesystem::remove(alias_settings);
-	EXPECT_TRUE(VMManager::GetGameSettingsPath("SLES-55605", 0xC071D4C1).empty());
+	EXPECT_EQ(VMManager::GetGameSettingsPath("SLES-55605", 0xC071D4C1), (primary_directory / "UN5.ini").string());
 	EXPECT_EQ(EmuFolders::GetContentAlias("SLES-55605", 0xC071D4C1), "UN5");
 	EXPECT_EQ(EmuFolders::GetContentIdentitySerial("SLES-55605", 0xC071D4C1), "SLES-55605");
 	EXPECT_EQ(EmuFolders::GetContentIdentitySerial("SLES-55605", 0x12345678), "UN5_Fallback");
-	EXPECT_TRUE(VMManager::GetGameSettingsPath("SLES-55605", 0x12345678).empty());
+	EXPECT_EQ(VMManager::GetGameSettingsPath("SLES-55605", 0x12345678), (primary_directory / "UN5_Fallback.ini").string());
 	EXPECT_TRUE(Patch::GetPnachFilename("SLES-55605", 0x12345678, true).empty());
 
 	const std::filesystem::path old_directory = additional_directory / "games" / "UN5";
 	ASSERT_TRUE(std::filesystem::create_directory(old_directory));
 	std::ofstream(old_directory / "UN5.ini") << "[EmuCore]\nEnableCheats = true\n";
 	std::ofstream(old_directory / "UN5.pnach") << "[Old Alias]\npatch=1,EE,00100000,word,00000001\n";
-	EXPECT_TRUE(VMManager::GetGameSettingsPath("SLES-55605", 0xC071D4C1).empty());
+	EXPECT_EQ(VMManager::GetGameSettingsPath("SLES-55605", 0xC071D4C1), (primary_directory / "UN5.ini").string());
 	EXPECT_TRUE(Patch::GetPnachFilename("SLES-55605", 0xC071D4C1, true).empty());
 	EXPECT_TRUE(Patch::GetPatchInfo("SLES-55605", 0xC071D4C1, true, false, nullptr).empty());
 }

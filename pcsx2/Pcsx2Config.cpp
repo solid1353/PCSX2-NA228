@@ -2422,8 +2422,10 @@ bool EmuFolders::IsContentAlias(const std::string_view alias)
 	});
 }
 
-std::string EmuFolders::FindContentAliasFile(const std::string_view alias, const std::string_view extension)
+std::string EmuFolders::FindContentAliasFile(const std::string_view alias, const std::string_view extension, bool* duplicate)
 {
+	if (duplicate)
+		*duplicate = false;
 	if (!IsContentAlias(alias))
 		return {};
 
@@ -2438,6 +2440,8 @@ std::string EmuFolders::FindContentAliasFile(const std::string_view alias, const
 		{
 			Console.Error("Content alias file '%s' exists in multiple additional content folders; refusing ambiguous content.",
 				filename.c_str());
+			if (duplicate)
+				*duplicate = true;
 			return {};
 		}
 		result = path;

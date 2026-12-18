@@ -4,9 +4,11 @@
 #pragma once
 
 #include "common/Pcsx2Defs.h"
+#include "pcsx2/NA228Detection.h"
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,7 +23,7 @@ class SettingsInterface;
 // sync comparison. A replay uses the same host and guest pad order as the match.
 namespace Netplay
 {
-	// The matchmaking server, matchmaking.js in NA228's scripts/online, deployed by `na online deploy`.
+	// The matchmaking server.
 	inline constexpr const char* MATCHMAKING_URL = "https://matchmaking.na228.com";
 
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
@@ -81,6 +83,9 @@ namespace Netplay
 		// character names. The host sends their bytes to the guest with the match's start, both PCs write them into
 		// 228.BIN's header, and the recording keeps them for its replay.
 		std::array<std::string, 2> player_names;
+		// This PC's in-game control scheme (-na228-controls): P1 for the host, P2 for the guest. Exchanged in
+		// Start / StartAck so both PCs write the exact same 24-byte control pair into 228.BIN's header.
+		std::optional<NA228Detection::ControlScheme> local_controls;
 		// For the rollback proof, with a replay: at every frame boundary this file gets a line, the frame that starts
 		// there and a hash of each part of the console's state (StateDigest).
 		std::string digest_path;
@@ -235,6 +240,9 @@ namespace Netplay
 	/// The savestate the session's VM loads right after it starts, in place of running from power-on, or empty.
 	const std::string& GetStartState();
 
+	/// The game mode agreed before boot or read from the recording. Also used when reloading an ended replay.
+	bool UsesAppMode();
+
 	/// Runs once the session's VM has started, and loaded the match's state if it starts from one, before it runs.
 	void OnVMStarted();
 
@@ -296,8 +304,20 @@ namespace Netplay
 	/// Whether the session makes a state rather than playing a match: it may pause and save.
 	bool IsMakingState();
 
+	/// Whether this session was configured to make a state, even after it ends.
+	bool IsMakingStateSession();
+
 	/// Whether a match is played live: a session that neither plays a recorded match back nor makes a state.
 	bool IsLiveMatch();
+
+	/// Whether this session was configured as a live match, even after it ends.
+	bool IsLiveMatchSession();
+
+	/// Whether this PC is the host (P1) in the configured netplay session.
+	bool IsHost();
+
+	/// Writes the agreed/replayed 24-byte control pair into 228.BIN's header if loaded.
+	void WriteMatchControls(std::span<u8> ram);
 
 	/// Whether the game may pause: outside a session, in a replay, or while a state is made. A live match never
 	/// pauses, since the other PC would wait, and end the match after 10 seconds; nor does a game that closes for the

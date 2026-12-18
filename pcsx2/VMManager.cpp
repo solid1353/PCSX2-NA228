@@ -249,7 +249,26 @@ static bool s_loading_state_as_boot = false;
 static std::string s_boot_state;
 // A replay's reset under way, after which the replay starts again.
 static bool s_restarting_replay = false;
+// Whether the player edited offline P1 controls before pressing Restart, so exit still reports ControlsEdited=true.
+static bool s_offline_controls_edited_before_restart = false;
 static bool s_gs_open_on_initialize = false;
+
+static void PreserveOfflineEditedControls()
+{
+	if (!Host::RunByNA228App() || Netplay::IsActive() || Netplay::IsReplaySession() ||
+		Netplay::IsMakingStateSession() || (g_InputRecording.isActive() && g_InputRecording.getControls().isReplaying()) ||
+		!eeMem)
+		return;
+
+	NA228Detection::ControlScheme scheme{};
+	bool edited = false;
+	if (NA228Detection::ReadLiveControls(std::span<const u8>(eeMem->Main, Ps2MemSize::MainRam), 0, scheme, edited) &&
+		edited)
+	{
+		NA228Detection::SetLaunchControls(scheme);
+		s_offline_controls_edited_before_restart = true;
+	}
+}
 static bool s_thread_affinities_set = false;
 
 static void ResetFrameAdvanceHotkeyState()
@@ -995,7 +1014,14 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
 	if (!sanitized_serial.empty())
 	{
 		if (const std::string content_alias = EmuFolders::GetContentAlias(game_serial, game_crc); !content_alias.empty())
-			return EmuFolders::FindContentAliasFile(content_alias, ".ini");
+		{
+			bool duplicate = false;
+			if (std::string path = EmuFolders::FindContentAliasFile(content_alias, ".ini", &duplicate); !path.empty())
+				return path;
+			if (duplicate)
+				return {};
+			return Path::Combine(EmuFolders::GameSettings, fmt::format("{}.ini", content_alias));
+		}
 
 		const std::string serial_filename = fmt::format("{}.ini", sanitized_serial);
 		const std::string exact_filename = fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc);
@@ -1898,6 +1924,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	UpdateInhibitScreensaver(EmuConfig.InhibitScreensaver);
 
 	SetEmuThreadAffinities();
+	s_offline_controls_edited_before_restart = false;
 
 	// do we want to load state?
 	if (!GSDumpReplayer::IsReplayingDump() && !state_to_load.empty())
@@ -1953,6 +1980,25 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	if (THREAD_VU1)
 		vu1Thread.WaitVU();
 	MTGS::WaitGS();
+
+	if (Host::RunByNA228App() && !restarting && !GSDumpReplayer::IsReplayingDump() &&
+		!Netplay::IsReplaySession() && !Netplay::IsMakingStateSession() &&
+		!(g_InputRecording.isActive() && g_InputRecording.getControls().isReplaying()) && eeMem)
+	{
+		const bool live_match = Netplay::IsLiveMatchSession();
+		const size_t local_side = live_match ? (Netplay::IsHost() ? 0 : 1) : 0;
+		NA228Detection::ControlScheme scheme{};
+		bool edited = false;
+		if (NA228Detection::ReadLiveControls(
+				std::span<const u8>(eeMem->Main, Ps2MemSize::MainRam), local_side, scheme, edited))
+		{
+			if (!live_match)
+				edited = edited || s_offline_controls_edited_before_restart;
+			Host::SetBaseStringSettingValue("NA228", "Controls", NA228Detection::FormatControlScheme(scheme).c_str());
+			Host::SetBaseBoolSettingValue("NA228", "ControlsEdited", edited);
+			Host::CommitBaseSettingChanges();
+		}
+	}
 
 	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state && !Netplay::IsActive())
 	{
@@ -2038,6 +2084,7 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	SaveStateSelectorUI::Clear();
 	UpdateInhibitScreensaver(false);
 	SetEmuThreadAffinities();
+	s_offline_controls_edited_before_restart = false;
 	// A recording restart boots again synchronously; reporting a stop here would exit batch mode.
 	if (!restarting)
 		Host::OnVMDestroyed();
@@ -2164,6 +2211,8 @@ void VMManager::Reset()
 
 	Achievements::ResetClient();
 
+	PreserveOfflineEditedControls();
+
 	mmap_ResetBlockTracking();
 	memSetExtraMemMode(EmuConfig.Cpu.ExtraMemory);
 	Internal::ClearCPUExecutionCaches();
@@ -2236,6 +2285,7 @@ void VMManager::Restart()
 	}
 
 	// Back to the state the game started from, as it started: the clock from the PC and the app's language.
+	PreserveOfflineEditedControls();
 	Error error;
 	s_loading_state_as_boot = true;
 	const bool loaded = DoLoadState(s_boot_state.c_str(), &error, false);
@@ -2354,6 +2404,12 @@ std::string VMManager::GetCurrentSaveStateFileName(s32 slot, bool backup)
 	return GetSaveStateFileName(s_disc_serial.c_str(), s_disc_crc, slot, backup);
 }
 
+static void ApplyNA228AppMode(bool netplay)
+{
+	NA228Detection::WriteAppMode(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam),
+		netplay ? Netplay::UsesAppMode() : Host::RunByNA228App());
+}
+
 bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_start)
 {
 	if (Netplay::IsActive() && !netplay_start)
@@ -2381,6 +2437,17 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 		return false;
 	}
 
+	// A loaded header can belong to a different launcher. A replay restarts here before its session is active again.
+	ApplyNA228AppMode(netplay_start);
+	if (netplay_start)
+	{
+		Netplay::WriteMatchControls(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+	}
+	else if (!s_loading_state_as_boot)
+	{
+		NA228Detection::ClearLiveControlsEdited(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+		s_offline_controls_edited_before_restart = false;
+	}
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
 	{
@@ -3971,6 +4038,11 @@ void VMManager::Internal::PollInputOnCPUThread()
 	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
 	PINEServer::AgentControl::OnInputFrameProcessed();
 	CaptureScript::Runtime::ApplyInput();
+
+	// The game may reload 228.BIN. Restore the launcher's mode offline; active netplay writes it in WriteHeaderFields
+	// with RollbackRAM::Mark.
+	if (!Netplay::IsActive())
+		ApplyNA228AppMode(false);
 
 	// Last, so a replaying input recording supplies the local player's input.
 	Netplay::OnVSync();

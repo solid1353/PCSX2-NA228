@@ -487,18 +487,25 @@ void MainWindow::setupAdditionalUi()
 	setupStatusBarWidgets();
 	setupNetplayMenu();
 
-	// Run by the NA2.28 app, the window shows the game with the toolbar and status bar, and leaves out what would
-	// start another game or reach PCSX2's settings, and video capture: the menu bar, and the toolbar's Start File,
-	// Start Disc, Start BIOS, Big Picture, Change Disc, Settings and Video.
+	// Run by the NA2.28 app, the window shows the game with the toolbar and status bar, leaving out the menu bar and
+	// keeping only the toolbar actions meant for the app.
 	const bool na228_app = Host::RunByNA228App();
 	if (na228_app)
 	{
 		menuBar()->clear();
 		menuBar()->hide();
-		for (QAction* action : {m_ui.actionToolbarStartFile, m_ui.actionToolbarStartDisc, m_ui.actionToolbarStartBios,
-				 m_ui.actionToolbarStartFullscreenUI, m_ui.actionToolbarChangeDisc, m_ui.actionToolbarSettings,
-				 m_ui.actionVideoCapture})
-			m_ui.toolBar->removeAction(action);
+		const std::initializer_list<QAction*> app_actions = {
+			m_ui.actionToolbarPowerOff, m_ui.actionToolbarReset, m_ui.actionToolbarPause,
+			m_ui.actionToolbarScreenshot, m_ui.actionToolbarLoadState, m_ui.actionToolbarSaveState,
+			m_ui.actionToolbarFullscreen, m_ui.actionToolbarRecenter, m_ui.actionToolbarControllerSettings,
+			m_ui.actionToolbarHotkeySettings,
+		};
+		for (QAction* action : m_ui.toolBar->actions())
+		{
+			if (!action->isSeparator() &&
+				std::find(app_actions.begin(), app_actions.end(), action) == app_actions.end())
+				m_ui.toolBar->removeAction(action);
+		}
 
 		// Close ends the game, and Restart takes it back to wherever it started: the state it stood in for a boot with,
 		// power-on, or the replay's start.
@@ -1413,7 +1420,7 @@ void MainWindow::connectSignals()
 	connect(m_ui.actionToolbarSaveState, &QAction::triggered, this, [this]() { m_ui.menuSaveState->exec(QCursor::pos()); });
 	connect(m_ui.actionToolbarSettings, &QAction::triggered, [this]() { doSettings(); });
 	connect(m_ui.actionToolbarControllerSettings, &QAction::triggered,
-		[this]() { doControllerSettings(ControllerSettingsWindow::Category::GlobalSettings); });
+		[this]() { doControllerSettings(ControllerSettingsWindow::Category::FirstControllerSettings); });
 	connect(m_ui.actionToolbarHotkeySettings, &QAction::triggered,
 		[this]() { doControllerSettings(ControllerSettingsWindow::Category::HotkeySettings); });
 	connect(m_ui.actionToolbarScreenshot, &QAction::triggered, this, &MainWindow::onScreenshotActionTriggered);
@@ -4374,9 +4381,9 @@ void MainWindow::displayResizeRequested(qint32 width, qint32 height, bool force_
 	QSize chrome_size = size() - m_ui.mainContainer->size();
 	QSize display_size = get_display_size(screen(), frameGeometry().size(), geometry().size(), chrome_size);
 
-	// Run by the NA2.28 app, the window is sized for the toolbar it will show, unless it shows none: labelled when
-	// those buttons fit the window Recenter makes with them, icons only otherwise.
-	if (center_window && !game_list && Host::RunByNA228App() && m_labelled_toolbar_width > 0 && !m_ui.toolBar->isHidden())
+	// The window is sized for the toolbar it will show, unless it shows none: labelled when those buttons fit the
+	// window Recenter makes with them, icons only otherwise.
+	if (center_window && !game_list && m_labelled_toolbar_width > 0 && !m_ui.toolBar->isHidden())
 	{
 		for (const Qt::ToolButtonStyle style : {Qt::ToolButtonTextUnderIcon, Qt::ToolButtonIconOnly})
 		{

@@ -101,11 +101,15 @@ namespace Netplay
 	static_assert(LiveTiming{}.cap > 0 && LiveTiming{}.cap <= RollbackCore::CAPACITY);
 
 	// Every packet starts with magic, version, delay, input count and type.
+	// Start and StartAck carry app mode in the count byte.
 	static constexpr u32 MAGIC = 0x4e32414e; // "NA2N"
-	static constexpr u8 VERSION = 7;
+	static constexpr u8 VERSION = 8;
 	static constexpr size_t COMMON_SIZE = 8;
-	// A Start: the common part, the match timing and ping, and the players' names.
-	static constexpr size_t START_SIZE = COMMON_SIZE + 8 + NA228Detection::PLAYER_NAMES_SIZE;
+	// A Start: the common part, the match timing and ping, the players' names, and the host's P1 control slot.
+	static constexpr size_t START_SIZE =
+		COMMON_SIZE + 8 + NA228Detection::PLAYER_NAMES_SIZE + NA228Detection::CONTROL_SLOT_SIZE;
+	// A StartAck: the common part, the echoed match timing and ping, and the guest's P2 control slot.
+	static constexpr size_t START_ACK_SIZE = COMMON_SIZE + 8 + NA228Detection::CONTROL_SLOT_SIZE;
 
 	enum class PacketType : u8
 	{
@@ -240,6 +244,9 @@ namespace Netplay
 	// The players' names the game draws, as 228.BIN's header holds them: the host's from its session, the guest's
 	// from the host's Start packet, a replay's from its recording; zero for none.
 	static NA228Detection::PlayerNames s_player_names{};
+	static NA228Detection::ControlPair s_match_controls{};
+	// Both PCs must write the same header even if only one was launched by the app.
+	static bool s_app_mode = false;
 	static std::atomic<bool> s_configured{false};
 	static std::atomic<bool> s_ended{false};
 	// The latest session plays back a recorded match, which it stays once the replay is over.
@@ -1221,7 +1228,7 @@ namespace Netplay
 		Write32(&packet[0], MAGIC);
 		packet[4] = VERSION;
 		packet[5] = static_cast<u8>(s_config.timing.delay);
-		packet[6] = static_cast<u8>(count);
+		packet[6] = static_cast<u8>((type == PacketType::Start || type == PacketType::StartAck) ? s_app_mode : count);
 		packet[7] = static_cast<u8>(type);
 	}
 
@@ -1264,13 +1271,26 @@ namespace Netplay
 		return timing.delay | (timing.cap == LiveTiming{}.cap ? 0u : timing.cap << 8);
 	}
 
-	// The host's Start: the match timing and ping, then the players' names as the game's bytes.
+	// The host's Start: the match timing and ping, the players' names as the game's bytes, and the host's P1 control slot.
 	static void SendStart(u64 value)
 	{
 		std::array<u8, START_SIZE> packet = {};
 		WriteCommon(packet.data(), PacketType::Start);
 		Write64(&packet[COMMON_SIZE], value);
 		std::memcpy(&packet[COMMON_SIZE + 8], s_player_names.data(), s_player_names.size());
+		std::memcpy(&packet[COMMON_SIZE + 8 + s_player_names.size()], s_match_controls.data(),
+			NA228Detection::CONTROL_SLOT_SIZE);
+		SendPacket(packet.data(), packet.size());
+	}
+
+	// The guest's StartAck: the echoed delay and ping, and the guest's P2 control slot.
+	static void SendStartAck(u64 value)
+	{
+		std::array<u8, START_ACK_SIZE> packet = {};
+		WriteCommon(packet.data(), PacketType::StartAck);
+		Write64(&packet[COMMON_SIZE], value);
+		std::memcpy(&packet[COMMON_SIZE + 8], s_match_controls.data() + NA228Detection::CONTROL_SLOT_SIZE,
+			NA228Detection::CONTROL_SLOT_SIZE);
 		SendPacket(packet.data(), packet.size());
 	}
 
@@ -1410,18 +1430,22 @@ namespace Netplay
 			case PacketType::StartAck:
 			{
 				const bool start = type == PacketType::Start;
-				if (start == s_config.host || size < (start ? START_SIZE : COMMON_SIZE + 8))
+				if (start == s_config.host || size < (start ? START_SIZE : START_ACK_SIZE))
 					break;
 
-				// Repeat the acknowledgement if the first was lost, even after boot.
-				// On disagreement, tell the host our own settings so both can stop.
 				const u32 timing = StartTiming();
-				if (start)
-					SendLobbyPacket(PacketType::StartAck, (value & 0xffffffff00000000ULL) | timing);
 				if (s_phase != Phase::Lobby || Stopping())
+				{
+					// Repeat the acknowledgement if the first was lost, even after boot.
+					if (start)
+						SendStartAck((value & 0xffffffff00000000ULL) | timing);
 					break;
+				}
 				if (static_cast<u32>(value) != timing)
 				{
+					// On disagreement, tell the host our own settings so both can stop.
+					if (start)
+						SendStartAck((value & 0xffffffff00000000ULL) | timing);
 					SetSessionError("setup_failed", "the players chose different input delays or rollback limits");
 					s_stop_session.store(true, std::memory_order_release);
 					break;
@@ -1431,10 +1455,23 @@ namespace Netplay
 					s_start_ping_ms = static_cast<u32>(value >> 32);
 					// The host's names, whatever this PC was given, so both write the same bytes.
 					std::memcpy(s_player_names.data(), &packet[COMMON_SIZE + 8], s_player_names.size());
+					const NA228Detection::ControlSlot p1 = NA228Detection::SanitizeControlSlot(
+						std::span<const u8>(&packet[COMMON_SIZE + 8 + s_player_names.size()],
+							NA228Detection::CONTROL_SLOT_SIZE));
+					std::memcpy(s_match_controls.data(), p1.data(), p1.size());
+					// The guest acknowledges the combined mode, including its own launch.
+					s_app_mode = s_app_mode || packet[6] != 0;
 					s_start_received = true;
+					SendStartAck((value & 0xffffffff00000000ULL) | timing);
 				}
 				else
+				{
+					const NA228Detection::ControlSlot p2 = NA228Detection::SanitizeControlSlot(
+						std::span<const u8>(&packet[COMMON_SIZE + 8], NA228Detection::CONTROL_SLOT_SIZE));
+					std::memcpy(s_match_controls.data() + NA228Detection::CONTROL_SLOT_SIZE, p2.data(), p2.size());
+					s_app_mode = s_app_mode || packet[6] != 0;
 					s_start_acknowledged = true;
+				}
 				break;
 			}
 		}
@@ -1906,9 +1943,10 @@ namespace Netplay
 		s_window_longest_late_ms = 0.0f;
 	}
 
-	// The recording's author: "NA2.28", then, when the match has the players' names, their bytes in hex, which its
-	// replay writes as the match did.
+	// The recording keeps the match's names, controls, and app mode together, independent of the replay's launcher.
 	static constexpr std::string_view RECORDING_AUTHOR = "NA2.28";
+	static constexpr std::string_view CONTROLS_PREFIX = " c:";
+	static constexpr std::string_view APP_MODE_SUFFIX = " app";
 
 	static std::string RecordingAuthor()
 	{
@@ -1919,7 +1957,42 @@ namespace Netplay
 			for (const u8 byte : s_player_names)
 				fmt::format_to(std::back_inserter(author), "{:02x}", byte);
 		}
+		if (s_match_controls[0] != 0 || s_match_controls[NA228Detection::CONTROL_SLOT_SIZE] != 0)
+		{
+			author += CONTROLS_PREFIX;
+			for (const u8 byte : s_match_controls)
+				fmt::format_to(std::back_inserter(author), "{:02x}", byte);
+		}
+		if (s_app_mode)
+			author += APP_MODE_SUFFIX;
 		return author;
+	}
+
+	static NA228Detection::ControlPair StripRecordedControls(std::string_view& author)
+	{
+		NA228Detection::ControlPair controls{};
+		const size_t suffix_len = CONTROLS_PREFIX.size() + 2 * controls.size();
+		if (author.size() < suffix_len ||
+			author.substr(author.size() - suffix_len, CONTROLS_PREFIX.size()) != CONTROLS_PREFIX)
+			return controls;
+
+		const std::string_view hex = author.substr(author.size() - 2 * controls.size());
+		NA228Detection::ControlPair parsed{};
+		for (size_t i = 0; i < parsed.size(); i++)
+		{
+			const std::optional<u8> byte = StringUtil::FromChars<u8>(hex.substr(2 * i, 2), 16);
+			if (!byte.has_value())
+				return {};
+			parsed[i] = *byte;
+		}
+		author.remove_suffix(suffix_len);
+		const NA228Detection::ControlSlot p1 = NA228Detection::SanitizeControlSlot(
+			std::span<const u8>(parsed.data(), NA228Detection::CONTROL_SLOT_SIZE));
+		const NA228Detection::ControlSlot p2 = NA228Detection::SanitizeControlSlot(
+			std::span<const u8>(parsed.data() + NA228Detection::CONTROL_SLOT_SIZE, NA228Detection::CONTROL_SLOT_SIZE));
+		std::memcpy(controls.data(), p1.data(), p1.size());
+		std::memcpy(controls.data() + NA228Detection::CONTROL_SLOT_SIZE, p2.data(), p2.size());
+		return controls;
 	}
 
 	static NA228Detection::PlayerNames RecordedPlayerNames(std::string_view author)
@@ -2039,7 +2112,12 @@ namespace Netplay
 		}
 		if (recorded[1] != ours[1])
 			Console.WriteLnFmt("Netplay: the replay was recorded on build {}, this is {}.", recorded[1], ours[1]);
-		s_player_names = RecordedPlayerNames(replay->getAuthor());
+		std::string_view author(replay->getAuthor());
+		s_app_mode = author.ends_with(APP_MODE_SUFFIX);
+		if (s_app_mode)
+			author.remove_suffix(APP_MODE_SUFFIX.size());
+		s_match_controls = StripRecordedControls(author);
+		s_player_names = RecordedPlayerNames(author);
 		s_replay_frames = replay->getTotalFrames();
 		s_replay_checks.clear();
 		s_replay_check_differed = false;
@@ -2939,6 +3017,7 @@ namespace Netplay
 		s_config.mtvu = (mtvu_env == nullptr || std::strcmp(mtvu_env, "0") != 0);
 		if (s_config.mtvu && s_config.make_state_path.empty())
 			Console.WriteLn("Netplay: deterministic MTVU enabled.");
+		s_app_mode = Host::RunByNA228App();
 		s_bios_path = EmuConfig.FullpathToBios();
 		s_phase = Phase::Lobby;
 		s_connection_failed.store(false);
@@ -3012,6 +3091,13 @@ namespace Netplay
 		s_player_names = (s_config.host && s_config.replay_path.empty() && s_config.make_state_path.empty()) ?
 							 NA228Detection::MakePlayerNames(s_config.player_names[0], s_config.player_names[1]) :
 							 NA228Detection::PlayerNames{};
+		s_match_controls = {};
+		if (s_config.replay_path.empty() && s_config.make_state_path.empty())
+		{
+			const NA228Detection::ControlSlot local = NA228Detection::MakeControlSlot(s_config.local_controls);
+			std::memcpy(s_match_controls.data() + (s_config.host ? 0 : NA228Detection::CONTROL_SLOT_SIZE), local.data(),
+				local.size());
+		}
 		s_making_state = false;
 		s_make_state_frame = 0;
 		s_ended.store(false, std::memory_order_release);
@@ -3274,10 +3360,15 @@ namespace Netplay
 		return s_internal != nullptr;
 	}
 
-	static void WritePlayerNames()
+	static void WriteHeaderFields()
 	{
-		if (const u8* field = NA228Detection::WritePlayerNames(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam), s_player_names))
+		const std::span<u8> ram(eeMem->Main, Ps2MemSize::MainRam);
+		if (const u8* field = NA228Detection::WriteAppMode(ram, s_app_mode))
+			RollbackRAM::Mark(field, 4);
+		if (const u8* field = NA228Detection::WritePlayerNames(ram, s_player_names))
 			RollbackRAM::Mark(field, s_player_names.size());
+		if (const u8* field = NA228Detection::WriteLaunchControls(ram, s_match_controls))
+			RollbackRAM::Mark(field, s_match_controls.size());
 	}
 
 	bool UseIdleSchedule()
@@ -3335,7 +3426,7 @@ namespace Netplay
 		if (!IsActive() || s_phase != Phase::Playing)
 			return;
 		s_staged_present_pending = defer_present;
-		WritePlayerNames();
+		WriteHeaderFields();
 		if (s_frame % CHECK_INTERVAL == 0)
 			SampleLiveCheck(s_frame, false);
 		PadData(0, 0, s_own_input).OverrideActualController();
@@ -3345,7 +3436,7 @@ namespace Netplay
 	{
 		// The match sampled its check here, before the VBlank interrupt and the
 		// remainder of the event test. Store a candidate with this execution only.
-		WritePlayerNames();
+		WriteHeaderFields();
 		s_internal->vsyncs++;
 		const u32 boundary = s_internal->frame + 1;
 		// Reconstruction reuses the unchanged input's existing check and live candidate.
@@ -3387,9 +3478,9 @@ namespace Netplay
 		}
 		if (IsActive() && s_phase == Phase::Playing)
 		{
-			// The players' names, at the same VSyncs on both PCs, which find 228.BIN loaded at the same VSyncs, so
-			// their games stay alike.
-			WritePlayerNames();
+			// The app mode, players' names, and controls, at the same VSyncs on both PCs, which find 228.BIN loaded
+			// at the same VSyncs, so their games stay alike.
+			WriteHeaderFields();
 			if (s_replay)
 				ReplayFrame();
 			else if (s_making_state)
@@ -3402,6 +3493,11 @@ namespace Netplay
 	const std::string& GetStartState()
 	{
 		return s_config.state_path;
+	}
+
+	bool UsesAppMode()
+	{
+		return s_app_mode;
 	}
 
 	void OnVMStarted()
@@ -3717,9 +3813,30 @@ namespace Netplay
 		return IsActive() && s_making_state;
 	}
 
+	bool IsMakingStateSession()
+	{
+		return s_configured.load(std::memory_order_acquire) && s_making_state;
+	}
+
 	bool IsLiveMatch()
 	{
 		return IsActive() && !s_replay && !s_making_state;
+	}
+
+	bool IsLiveMatchSession()
+	{
+		return s_configured.load(std::memory_order_acquire) && !s_replay_session.load(std::memory_order_acquire) && !s_making_state;
+	}
+
+	bool IsHost()
+	{
+		return s_config.host;
+	}
+
+	void WriteMatchControls(std::span<u8> ram)
+	{
+		if (const u8* field = NA228Detection::WriteLaunchControls(ram, s_match_controls))
+			RollbackRAM::Mark(field, s_match_controls.size());
 	}
 
 	bool CanPause()

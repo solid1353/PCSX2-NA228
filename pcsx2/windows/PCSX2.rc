@@ -5,14 +5,22 @@
 #define STRINGIZE2(s) #s
 #define STRINGIZE(s) STRINGIZE2(s)
 
-#define VER_FILE_DESCRIPTION_STR    "Narutimate Accel 2.28"
+// PCSX2_RESEARCH_COPY compiles the resources of the research copy, which common/vsprops/ResearchCopy.targets
+// writes into it: its own name and icon, and the mark that lets it run without the NA2.28 app.
+#ifdef PCSX2_RESEARCH_COPY
+#define VER_APP_NAME_STR            "PCSX2"
+#else
+#define VER_APP_NAME_STR            "Narutimate Accel 2.28"
+#endif
+
+#define VER_FILE_DESCRIPTION_STR    VER_APP_NAME_STR
 #define VER_FILE_VERSION            GIT_TAG_HI, GIT_TAG_MID, GIT_TAG_LO, 0
 #define VER_FILE_VERSION_STR        STRINGIZE(GIT_TAG_HI)      \
                                     "." STRINGIZE(GIT_TAG_MID) \
                                     "." STRINGIZE(GIT_TAG_LO)  \
                                     "." STRINGIZE(0)
 
-#define VER_PRODUCTNAME_STR         "Narutimate Accel 2.28"
+#define VER_PRODUCTNAME_STR         VER_APP_NAME_STR
 #define VER_PRODUCT_VERSION         VER_FILE_VERSION
 #define VER_PRODUCT_VERSION_STR     VER_FILE_VERSION_STR
 #define VER_ORIGINAL_FILENAME_STR   "PCSX2.exe"
@@ -116,7 +124,12 @@ END
 
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
+#ifdef PCSX2_RESEARCH_COPY
+IDI_ICON2               ICON                    "PCSX2Standalone.ico"
+NA228_STANDALONE        RCDATA                  { 1 }
+#else
 IDI_ICON2               ICON                    "AppIcon.ico"
+#endif
 /////////////////////////////////////////////////////////////////////////////
 
 

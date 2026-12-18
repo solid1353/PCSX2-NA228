@@ -166,6 +166,35 @@ socket_t udp_create_socket(const udp_socket_config_t *config) {
 		JLOG_DEBUG("Opening UDP socket for %s family", names[i]);
 		socket_t sock = create_socket_for_addrinfo(config, ai);
 		if (sock != INVALID_SOCKET) {
+#ifdef _WIN32
+			if (ai->ai_family == AF_INET6 && !config->bind_address && addr_is_any(ai->ai_addr)) {
+				addr_record_t bound;
+				if (udp_get_bound_addr(sock, &bound) == 0 && bound.addr.ss_family == AF_INET6) {
+					const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&bound.addr;
+					if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+						char bound_str[ADDR_MAX_STRING_LEN];
+						addr_record_to_string(&bound, bound_str, sizeof(bound_str));
+
+						const struct addrinfo *ai4 = find_family(ai_list, AF_INET);
+						if (ai4) {
+							JLOG_WARN("Wildcard IPv6 UDP socket bound to link-local address %s; falling back to IPv4",
+							          bound_str);
+							socket_t sock4 = create_socket_for_addrinfo(config, ai4);
+							if (sock4 != INVALID_SOCKET) {
+								closesocket(sock);
+								freeaddrinfo(ai_list);
+								return sock4;
+							}
+							JLOG_WARN("IPv4 fallback failed for link-local IPv6 UDP socket %s; keeping IPv6 socket",
+							          bound_str);
+						} else {
+							JLOG_WARN("Wildcard IPv6 UDP socket bound to link-local address %s, but no IPv4 bind address is available; keeping IPv6 socket",
+							          bound_str);
+						}
+					}
+				}
+			}
+#endif
 			freeaddrinfo(ai_list);
 			return sock;
 		}

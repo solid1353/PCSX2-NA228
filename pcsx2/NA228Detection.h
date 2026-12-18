@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace NA228Detection
@@ -39,6 +40,9 @@ namespace NA228Detection
 	// Callers skip it in netplay, which writes its own names. Same span rules as Detect.
 	void ApplyLaunchOptions(std::span<uint8_t> ram);
 
+	// The app-mode word is independent of the language. A standalone launch also clears an app state's word.
+	uint8_t* WriteAppMode(std::span<uint8_t> ram, bool app_mode);
+
 	// Both names, given in UTF-8, as the game's bytes: Latin-1, keeping only what the game's font draws, A to Z, a to z,
 	// 0 to 9, space, the 32 ASCII punctuation marks and ÀÁÂÃÇÉÊÍÓÔÕÚÜ àáâãçéêíóôõúü, each cut to 16 bytes.
 	PlayerNames MakePlayerNames(std::string_view player1, std::string_view player2);
@@ -46,4 +50,43 @@ namespace NA228Detection
 	// Writes the names into 228.BIN's header once a running NA228 build has loaded it, whenever they differ. Same span
 	// rules as Detect. Returns the changed field, or null when no write was needed.
 	uint8_t* WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names);
+
+	// In-game control schemes: 10 editable buttons per player (circle, triangle, square, cross, l1, r1, l2, r2, l3, r3),
+	// action IDs 0..11 with 0 = none and 5 (practice_features) invalid on these buttons, and no duplicate non-zero IDs,
+	// plus vibration (0 = off, 1 = on). Each player occupies a 12-byte 4-byte-aligned slot:
+	// [flag, 10 action IDs, vibration]. Both sides form a 24-byte pair: P1 at [0..11], P2 at [12..23].
+	// Launch controls live at +0x58; live controls written by the mod live at +0x70.
+	inline constexpr size_t CONTROL_BUTTON_COUNT = 10;
+	inline constexpr size_t CONTROL_SLOT_SIZE = 12;
+	inline constexpr size_t CONTROL_PAIR_SIZE = 24;
+	struct ControlScheme
+	{
+		std::array<uint8_t, CONTROL_BUTTON_COUNT> buttons{};
+		bool vibration = false;
+
+		bool operator==(const ControlScheme&) const = default;
+	};
+	using ControlSlot = std::array<uint8_t, CONTROL_SLOT_SIZE>;
+	using ControlPair = std::array<uint8_t, CONTROL_PAIR_SIZE>;
+
+	bool IsValidControlScheme(const ControlScheme& scheme);
+	ControlSlot MakeControlSlot(const std::optional<ControlScheme>& scheme);
+	ControlSlot SanitizeControlSlot(std::span<const uint8_t> slot);
+	std::optional<ControlScheme> ParseControlScheme(std::string_view csv);
+	std::string FormatControlScheme(const ControlScheme& scheme);
+
+	// P1 launch controls for offline launches (-na228-controls), or none.
+	void SetLaunchControls(const std::optional<ControlScheme>& scheme);
+
+	// Writes the 24-byte P1+P2 launch control slots at +0x58 once 228.BIN is loaded, whenever they differ.
+	// Returns the changed field, or null when no write was needed.
+	uint8_t* WriteLaunchControls(std::span<uint8_t> ram, const ControlPair& controls);
+
+	// Reads live controls for `side` (0 = P1, 1 = P2) from +0x70. Returns true when 228.BIN is loaded, flag is 1
+	// (initialized) or 2 (edited in-game), and the 10 action IDs are valid.
+	bool ReadLiveControls(std::span<const uint8_t> ram, size_t side, ControlScheme& out_scheme, bool& out_edited);
+
+	// For both sides at +0x70, downgrades flag 2 (edited) to 1 (initialized) so loading an old savestate cannot
+	// overwrite the app's saved controls on exit.
+	void ClearLiveControlsEdited(std::span<uint8_t> ram);
 } // namespace NA228Detection
