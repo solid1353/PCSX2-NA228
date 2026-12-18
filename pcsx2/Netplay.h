@@ -255,8 +255,26 @@ namespace Netplay
 	/// Whether idle-time correction scheduling is active for the current live match (PCSX2_NETPLAY_IDLE_SCHEDULE=1).
 	bool UseIdleSchedule();
 
+	/// Whether the current silent frame is the final repeated frame of a correction under idle scheduling,
+	/// so GS should refresh any still-pending staged frame with the corrected picture.
+	bool ShouldRefreshStagedFrame();
+
 	/// Deterministic pre-INTC VSync work (player names and periodic live check) when idle scheduling defers the rest.
 	void OnDeferredVSync();
+
+	/// On macOS, temporarily opts the calling thread into THREAD_TIME_CONSTRAINT_POLICY (0/1/2 ms) around a
+	/// live-netplay sleep/wait so background sleeps wake within 1 ms, restoring THREAD_STANDARD_POLICY on exit.
+	class ScopedRealtimeSleep
+	{
+	public:
+		explicit ScopedRealtimeSleep(bool active);
+		~ScopedRealtimeSleep();
+		ScopedRealtimeSleep(const ScopedRealtimeSleep&) = delete;
+		ScopedRealtimeSleep& operator=(const ScopedRealtimeSleep&) = delete;
+
+	private:
+		bool m_applied = false;
+	};
 
 	/// For the rollback proof's cache test: whether the recompiler asking, 'E', 'I' or 'V', is to empty its cache now
 	/// as it does when its code buffer is full. Each asks where it checks its buffer.

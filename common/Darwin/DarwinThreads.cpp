@@ -146,6 +146,18 @@ bool Threading::KernelSemaphore::TryWait()
 	return true;
 }
 
+bool Threading::KernelSemaphore::WaitTimeout(u32 timeout_ms)
+{
+	mach_timespec_t time;
+	time.tv_sec = timeout_ms / 1000;
+	time.tv_nsec = static_cast<clock_res_t>((timeout_ms % 1000) * 1000000u);
+	kern_return_t res = semaphore_timedwait(m_sema, time);
+	if (res == KERN_OPERATION_TIMED_OUT || res == KERN_ABORTED)
+		return false;
+	MACH_CHECK(res);
+	return true;
+}
+
 Threading::ThreadHandle::ThreadHandle() = default;
 
 Threading::ThreadHandle::ThreadHandle(const ThreadHandle& handle)

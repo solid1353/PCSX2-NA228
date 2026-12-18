@@ -613,7 +613,7 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
-void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present)
+void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present, bool refresh_staged)
 {
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -679,6 +679,31 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 	m_last_transfer_n = s_transfer_n;
 	if (silent)
 	{
+		if (refresh_staged && m_staged_present_info.valid)
+		{
+			GSTexture* current = g_gs_device->GetCurrent();
+			if (current && !blank_frame)
+			{
+				if (!m_staged_present || m_staged_present->GetWidth() != current->GetWidth() ||
+					m_staged_present->GetHeight() != current->GetHeight() ||
+					m_staged_present->GetFormat() != current->GetFormat())
+				{
+					if (m_staged_present)
+						g_gs_device->Recycle(m_staged_present);
+					m_staged_present = g_gs_device->CreateRenderTarget(
+						current->GetWidth(), current->GetHeight(), current->GetFormat(), false);
+				}
+				if (m_staged_present)
+					g_gs_device->CopyRect(current, m_staged_present, GSVector4i(0, 0, current->GetWidth(), current->GetHeight()), 0, 0);
+			}
+			m_staged_present_info.blank_frame = blank_frame;
+			m_staged_present_info.registers_written = m_staged_present_info.registers_written || registers_written;
+			m_staged_present_info.fb_sprite_frame = m_staged_present_info.fb_sprite_frame || fb_sprite_frame;
+			m_staged_present_info.real_size = m_real_size;
+			m_staged_present_info.video_mode = GetVideoMode();
+			m_staged_present_info.field = field;
+			m_staged_present_info.refreshed = true;
+		}
 		// Process the draw, display merge and render queue as usual. The host sees
 		// neither a presentation nor a capture, including any queued screenshot.
 		if (!idle_frame)
@@ -927,8 +952,9 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 		DumpTransferImages();
 }
 
-void GSRenderer::PresentStagedFrame()
+void GSRenderer::PresentStagedFrame(bool gs_timer_fired)
 {
+	(void)gs_timer_fired;
 	if (!m_staged_present_info.valid)
 		return;
 

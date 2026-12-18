@@ -45,6 +45,7 @@ private:
 		GSVector2i real_size{0, 0};
 		GSVideoMode video_mode = GSVideoMode::Unknown;
 		u32 field = 0;
+		bool refreshed = false;
 	};
 	GSTexture* m_staged_present = nullptr;
 	StagedPresent m_staged_present_info;
@@ -67,8 +68,8 @@ public:
 
 	virtual void UpdateRenderFixes();
 
-	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present = false);
-	void PresentStagedFrame();
+	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present = false, bool refresh_staged = false);
+	void PresentStagedFrame(bool gs_timer_fired = false);
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

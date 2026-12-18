@@ -256,8 +256,10 @@ void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 	// The CPU may be several frames ahead by the time the GS consumes this packet.
 	// Wrap the second qword so s_packet_writepos == RingBufferSize - 1 never writes past m_Ring.
 	u32* flags_qword = (u32*)&RingBuffer[(s_packet_writepos + 1) & RingBufferMask];
-	flags_qword[0] = static_cast<u32>(registers_written) | (Netplay::IsSilentFrame() ? 2u : 0u) |
-	                 (defer_present ? 4u : 0u);
+	const bool silent = Netplay::IsSilentFrame();
+	const bool refresh_staged = silent && Netplay::ShouldRefreshStagedFrame();
+	flags_qword[0] = static_cast<u32>(registers_written) | (silent ? 2u : 0u) |
+	                 (defer_present ? 4u : 0u) | (refresh_staged ? 8u : 0u);
 	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
 
 	SendDataPacket();
@@ -337,6 +339,10 @@ void MTGS::MainLoop()
 
 	std::unique_lock mtvu_lock(s_mtx_RingBufferBusy2);
 
+	u64 s_gs_staged_target = 0;
+	const u64 staged_spin_margin_ticks =
+		static_cast<u64>(1.5 * static_cast<double>(GetTickFrequency()) / 1000.0);
+
 	while (true)
 	{
 		const VMState state = VMManager::GetState();
@@ -350,6 +356,43 @@ void MTGS::MainLoop()
 				GSThrottlePresentation();
 			}
 		}
+		else if (s_gs_staged_target != 0)
+		{
+			const u64 now_ticks = GetCPUTicks();
+			if (now_ticks >= s_gs_staged_target)
+			{
+				s_gs_staged_target = 0;
+				GSpresentStagedFrame(true);
+				continue;
+			}
+			const u64 remaining = s_gs_staged_target - now_ticks;
+			if (remaining > staged_spin_margin_ticks)
+			{
+				const u32 wait_ms = std::max<u32>(
+					1u, static_cast<u32>((remaining - staged_spin_margin_ticks) * 1000ull / GetTickFrequency()));
+				mtvu_lock.unlock();
+				{
+					Netplay::ScopedRealtimeSleep rt_sleep(true);
+					s_sem_event.WaitForWorkTimeout(wait_ms);
+				}
+				mtvu_lock.lock();
+			}
+			else if (!s_sem_event.CheckForWork())
+			{
+				mtvu_lock.unlock();
+				while (GetCPUTicks() < s_gs_staged_target &&
+					s_ReadPos.load(std::memory_order_relaxed) == s_WritePos.load(std::memory_order_acquire))
+				{
+					Threading::SpinWait();
+				}
+				mtvu_lock.lock();
+				if (GetCPUTicks() >= s_gs_staged_target)
+				{
+					s_gs_staged_target = 0;
+					GSpresentStagedFrame(true);
+				}
+			}
+		}
 		else
 		{
 			mtvu_lock.unlock();
@@ -358,7 +401,10 @@ void MTGS::MainLoop()
 		}
 
 		if (!s_open_flag.load(std::memory_order_acquire))
+		{
+			s_gs_staged_target = 0;
 			break;
+		}
 
 		// note: m_ReadPos is intentionally not volatile, because it should only
 		// ever be modified by this thread.
@@ -520,7 +566,7 @@ void MTGS::MainLoop()
 
 							// CSR & 0x2000; is the pageflip id.
 							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (flags & 1) != 0, (flags & 2) != 0,
-								(flags & 4) != 0);
+								(flags & 4) != 0, (flags & 8) != 0);
 
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))
@@ -541,8 +587,22 @@ void MTGS::MainLoop()
 							break;
 
 						case Command::PresentStaged:
-							GSpresentStagedFrame();
+							s_gs_staged_target = 0;
+							GSpresentStagedFrame(false);
 							break;
+
+						case Command::ScheduleStagedPresent:
+						{
+							const u64 target = static_cast<u64>(static_cast<u32>(tag.data[0])) |
+							                   (static_cast<u64>(static_cast<u32>(tag.data[1])) << 32);
+							s_gs_staged_target = target;
+							if (s_gs_staged_target == 0 || GetCPUTicks() >= s_gs_staged_target)
+							{
+								s_gs_staged_target = 0;
+								GSpresentStagedFrame(true);
+							}
+						}
+						break;
 
 						case Command::Freeze:
 						{
@@ -554,6 +614,7 @@ void MTGS::MainLoop()
 
 						case Command::Reset:
 							MTGS_LOG("(MTGS Packet Read) ringtype=Reset");
+							s_gs_staged_target = 0;
 							GSreset(tag.data[0] != 0);
 							break;
 
@@ -561,6 +622,7 @@ void MTGS::MainLoop()
 						{
 							int mask = tag.data[0];
 							MTGS_LOG("(MTGS Packet Read) ringtype=SoftReset");
+							s_gs_staged_target = 0;
 							GSgifSoftReset(mask);
 						}
 						break;
@@ -603,6 +665,12 @@ void MTGS::MainLoop()
 					s_sem_OnRingReset.Post();
 					continue;
 				}
+			}
+
+			if (s_gs_staged_target != 0 && GetCPUTicks() >= s_gs_staged_target)
+			{
+				s_gs_staged_target = 0;
+				GSpresentStagedFrame(true);
 			}
 		}
 
@@ -1072,6 +1140,16 @@ void MTGS::PresentStagedFrame()
 		return;
 
 	SendSimplePacket(Command::PresentStaged, 0, 0, 0);
+	SetEvent();
+}
+
+void MTGS::ScheduleStagedPresent(u64 target_t)
+{
+	if (!IsOpen())
+		return;
+
+	SendSimplePacket(Command::ScheduleStagedPresent, static_cast<int>(static_cast<u32>(target_t)),
+		static_cast<int>(static_cast<u32>(target_t >> 32)), 0);
 	SetEvent();
 }
 

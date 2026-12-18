@@ -34,6 +34,7 @@ namespace MTGS
 		InitAndReadFIFO,
 		AsyncCall,
 		PresentStaged,
+		ScheduleStagedPresent,
 	};
 
 	struct FreezeData
@@ -57,6 +58,9 @@ namespace MTGS
 
 	/// Presents the finished frame staged by a deferred VSync. FIFO-ordered on the GS ring buffer.
 	void PresentStagedFrame();
+
+	/// Arms the GS thread to present the staged frame at target_t (in GetCPUTicks() units).
+	void ScheduleStagedPresent(u64 target_t);
 
 	/// Wakes the GS thread to check for overlay updates. May be called from any thread.
 	void WakeForUI();

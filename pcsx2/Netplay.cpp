@@ -71,6 +71,10 @@
 #include "common/RedtapeWindows.h"
 // libjuice draws its random numbers from Windows' cryptography API.
 #pragma comment(lib, "bcrypt.lib")
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #endif
 
 #ifdef _M_X86
@@ -1427,8 +1431,11 @@ namespace Netplay
 				}
 				if (!packets.empty() || now >= deadline)
 					break;
-				s_inbox_changed.wait_for(lock, std::chrono::duration<double, std::milli>(
-					Common::Timer::ConvertValueToMilliseconds(next - now)));
+				{
+					ScopedRealtimeSleep rt_sleep(IsLiveMatch());
+					s_inbox_changed.wait_for(lock, std::chrono::duration<double, std::milli>(
+						Common::Timer::ConvertValueToMilliseconds(next - now)));
+				}
 			}
 		}
 		for (const Received& packet : packets)
@@ -2649,6 +2656,8 @@ namespace Netplay
 
 		u64 target_t = 0;
 		const bool has_deadline = VMManager::Internal::GetNextFrameDeadline(&target_t);
+		if (has_deadline)
+			MTGS::ScheduleStagedPresent(target_t);
 		bool deadline_handled = false;
 		bool deadline_fired_inside_rerun = false;
 
@@ -2762,7 +2771,10 @@ namespace Netplay
 				wait_ms = std::min(wait_ms, Common::Timer::ConvertValueToMilliseconds(pkt.arrived - now_timer));
 			}
 			if (!packet_ready && wait_ms > 0.0 && !Stopping())
+			{
+				ScopedRealtimeSleep rt_sleep(true);
 				s_inbox_changed.wait_for(lock, std::chrono::duration<double, std::milli>(wait_ms));
+			}
 		}
 
 		if (!deadline_handled)
@@ -3198,6 +3210,51 @@ namespace Netplay
 	bool UseIdleSchedule()
 	{
 		return IsLiveMatch() && s_phase == Phase::Playing && s_config.idle_schedule;
+	}
+
+	bool ShouldRefreshStagedFrame()
+	{
+		return s_internal != nullptr && s_internal->mode == RunMode::Repeated &&
+		       UseIdleSchedule() && s_live && s_internal->frame + 1 == s_live->core.CorrectionEnd();
+	}
+
+	ScopedRealtimeSleep::ScopedRealtimeSleep(bool active)
+	{
+#ifdef __APPLE__
+		if (!active)
+			return;
+		mach_timebase_info_data_t tb{};
+		if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0)
+		{
+			const auto ms_to_abs = [&](u32 ms) -> uint32_t {
+				return static_cast<uint32_t>((static_cast<uint64_t>(ms) * 1000000ull * tb.denom) / tb.numer);
+			};
+			thread_time_constraint_policy_data_t policy{};
+			policy.period = 0;
+			policy.computation = ms_to_abs(1);
+			policy.constraint = ms_to_abs(2);
+			policy.preemptible = 1;
+			if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+					reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS)
+			{
+				m_applied = true;
+			}
+		}
+#else
+		(void)active;
+#endif
+	}
+
+	ScopedRealtimeSleep::~ScopedRealtimeSleep()
+	{
+#ifdef __APPLE__
+		if (m_applied)
+		{
+			thread_standard_policy_data_t standard{};
+			thread_policy_set(mach_thread_self(), THREAD_STANDARD_POLICY,
+				reinterpret_cast<thread_policy_t>(&standard), THREAD_STANDARD_POLICY_COUNT);
+		}
+#endif
 	}
 
 	void OnDeferredVSync()

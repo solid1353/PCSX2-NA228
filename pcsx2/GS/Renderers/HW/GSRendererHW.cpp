@@ -95,7 +95,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	SetTCOffset();
 }
 
-void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present)
+void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present, bool refresh_staged)
 {
 	if (GSConfig.LoadTextureReplacements)
 		GSTextureReplacements::ProcessAsyncLoadedTextures();
@@ -143,7 +143,7 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame, boo
 	m_skip = 0;
 	m_skip_offset = 0;
 
-	GSRenderer::VSync(field, registers_written, idle_frame, silent, defer_present);
+	GSRenderer::VSync(field, registers_written, idle_frame, silent, defer_present, refresh_staged);
 }
 
 GSTexture* GSRendererHW::GetOutput(int i, float& scale, int& y_offset)

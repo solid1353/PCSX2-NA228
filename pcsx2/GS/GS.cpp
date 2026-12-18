@@ -453,7 +453,7 @@ void GSgifTransfer3(u8* mem, u32 size)
 	g_gs_renderer->Transfer<2>(const_cast<u8*>(mem), size);
 }
 
-void GSvsync(u32 field, bool registers_written, bool silent, bool defer_present)
+void GSvsync(u32 field, bool registers_written, bool silent, bool defer_present, bool refresh_staged)
 {
 	// Update this here because we need to check if the pending draw affects the current frame, so our regs need to be updated.
 	g_gs_renderer->PCRTCDisplays.SetVideoMode(g_gs_renderer->GetVideoMode());
@@ -467,13 +467,13 @@ void GSvsync(u32 field, bool registers_written, bool silent, bool defer_present)
 	// Do not move the flush into the VSync() method. It's here because EE transfers
 	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
 	g_gs_renderer->Flush(GSState::VSYNC);
-	g_gs_renderer->VSync(field, registers_written, g_gs_renderer->IsIdleFrame(), silent, defer_present);
+	g_gs_renderer->VSync(field, registers_written, g_gs_renderer->IsIdleFrame(), silent, defer_present, refresh_staged);
 }
 
-void GSpresentStagedFrame()
+void GSpresentStagedFrame(bool gs_timer_fired)
 {
 	if (g_gs_renderer)
-		g_gs_renderer->PresentStagedFrame();
+		g_gs_renderer->PresentStagedFrame(gs_timer_fired);
 }
 
 int GSfreeze(FreezeAction mode, freezeData* data)

@@ -52,6 +52,7 @@ public:
 
 	u32 Frame() const { return m_frame; }
 	u32 Confirmed() const { return m_confirmed; }
+	u32 CorrectionEnd() const { return m_end; }
 	u32 Restored() const { return m_restored; }
 	u64 Repeated() const { return m_repeated; }
 	struct Depth

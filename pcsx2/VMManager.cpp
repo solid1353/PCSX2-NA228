@@ -3094,6 +3094,7 @@ void VMManager::Internal::Throttle()
 	// further testing suggests instead that this was utter bullshit.
 	if (msec > 1)
 	{
+		Netplay::ScopedRealtimeSleep rt_sleep(Netplay::IsLiveMatch());
 		Threading::Sleep(msec - 1);
 	}
 

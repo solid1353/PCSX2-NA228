@@ -7,6 +7,9 @@
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
+#else
+#include <cerrno>
+#include <ctime>
 #endif
 
 #include <limits>
@@ -58,6 +61,34 @@ void Threading::WorkSema::WaitForWork()
 		// Acknowledge any additional work added between wake up request and getting here
 		m_state.fetch_and(STATE_FLAG_WAITING_EMPTY, std::memory_order_acquire);
 	}
+}
+
+bool Threading::WorkSema::WaitForWorkTimeout(u32 timeout_ms)
+{
+	s32 value = m_state.load(std::memory_order_relaxed);
+	pxAssert(!IsDead(value));
+	while (!m_state.compare_exchange_weak(value, NextStateWaitForWork(value), std::memory_order_acq_rel, std::memory_order_relaxed))
+		;
+	if (!IsReadyForSleep(value))
+		return true;
+
+	if (value & STATE_FLAG_WAITING_EMPTY)
+		m_empty_sema.Post();
+
+	if (m_sema.WaitTimeout(timeout_ms))
+	{
+		m_state.fetch_and(STATE_FLAG_WAITING_EMPTY, std::memory_order_acquire);
+		return true;
+	}
+
+	s32 cur = STATE_SLEEPING;
+	if (m_state.compare_exchange_strong(cur, STATE_RUNNING_0, std::memory_order_acq_rel, std::memory_order_acquire))
+		return false;
+
+	// A producer concurrently transitioned out of STATE_SLEEPING and posted m_sema.
+	m_sema.Wait();
+	m_state.fetch_and(STATE_FLAG_WAITING_EMPTY, std::memory_order_acquire);
+	return true;
 }
 
 void Threading::WorkSema::WaitForWorkWithSpin()
@@ -181,6 +212,29 @@ bool Threading::KernelSemaphore::TryWait()
 	return WaitForSingleObject(m_sema, 0) == WAIT_OBJECT_0;
 #else
 	return sem_trywait(&m_sema) == 0;
+#endif
+}
+
+bool Threading::KernelSemaphore::WaitTimeout(u32 timeout_ms)
+{
+#ifdef _WIN32
+	return WaitForSingleObject(m_sema, timeout_ms) == WAIT_OBJECT_0;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += timeout_ms / 1000;
+	ts.tv_nsec += static_cast<long>(timeout_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L)
+	{
+		ts.tv_sec += 1;
+		ts.tv_nsec -= 1000000000L;
+	}
+	int res;
+	do
+	{
+		res = sem_timedwait(&m_sema, &ts);
+	} while (res == -1 && errno == EINTR);
+	return res == 0;
 #endif
 }
 

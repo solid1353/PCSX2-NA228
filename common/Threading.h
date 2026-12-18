@@ -141,6 +141,7 @@ namespace Threading
 		void Post();
 		void Wait();
 		bool TryWait();
+		bool WaitTimeout(u32 timeout_ms);
 	};
 
 	/// A semaphore for notifying a work-processing thread of new work in a (separate) queue
@@ -205,6 +206,9 @@ namespace Threading
 		bool CheckForWork();
 		/// Wait for work to be added to the queue
 		void WaitForWork();
+		/// Wait for work to be added to the queue, up to timeout_ms milliseconds.
+		/// Returns true if work was signaled, false if the timeout elapsed.
+		bool WaitForWorkTimeout(u32 timeout_ms);
 		/// Wait for work to be added to the queue, spinning for a bit before sleeping the thread
 		void WaitForWorkWithSpin();
 		/// Wait for the worker thread to finish processing all entries in the queue or die

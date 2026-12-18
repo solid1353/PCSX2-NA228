@@ -83,3 +83,46 @@ TEST(StateDigest, PatchedPointersLeaveTheHostAddressOut)
 	// The source keeps its pointer.
 	EXPECT_EQ(a.pointer, &one);
 }
+
+#include "common/Threading.h"
+#include <atomic>
+#include <thread>
+
+TEST(WorkSemaTimeout, HandlesTimeoutConcurrentNotifyAndWaitForEmpty)
+{
+	Threading::WorkSema sema;
+
+	// Timeout returns false when idle, and a subsequent CheckForWork sees no leaked token.
+	EXPECT_FALSE(sema.WaitForWorkTimeout(5));
+	EXPECT_FALSE(sema.CheckForWork());
+
+	// WaitForEmpty returns promptly while the worker is sleeping in WaitForWorkTimeout,
+	// and concurrent NotifyOfWork never loses a wakeup or leaks a semaphore token.
+	std::atomic<bool> stop{false};
+	std::atomic<u32> produced{0};
+	std::atomic<u32> consumed{0};
+	std::thread worker([&]() {
+		while (!stop.load(std::memory_order_acquire))
+		{
+			sema.WaitForWorkTimeout(2);
+			consumed.store(produced.load(std::memory_order_acquire), std::memory_order_release);
+		}
+		consumed.store(produced.load(std::memory_order_acquire), std::memory_order_release);
+		sema.CheckForWork();
+	});
+
+	for (u32 i = 1; i <= 200; i++)
+	{
+		produced.store(i, std::memory_order_release);
+		sema.NotifyOfWork();
+		if (i % 7 == 0)
+			ASSERT_TRUE(sema.WaitForEmpty());
+	}
+	ASSERT_TRUE(sema.WaitForEmpty());
+	EXPECT_EQ(consumed.load(std::memory_order_acquire), 200u);
+
+	stop.store(true, std::memory_order_release);
+	sema.NotifyOfWork();
+	worker.join();
+	EXPECT_FALSE(sema.WaitForWorkTimeout(2));
+}
