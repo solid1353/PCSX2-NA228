@@ -69,6 +69,7 @@ void GSRendererHW::CaptureRollbackTargets(u32 slot_index)
 
 void GSRendererHW::RestoreRollbackTargets(u32 slot_index)
 {
+	m_last_rt = nullptr;
 	g_texture_cache->RestoreRollbackTargets(slot_index);
 }
 
