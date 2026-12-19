@@ -23,9 +23,11 @@ namespace NA228Detection
 	static constexpr uint32_t APP_MODE_OFFSET = 0x54;
 	static constexpr uint32_t LAUNCH_CONTROLS_OFFSET = 0x58;
 	static constexpr uint32_t LIVE_CONTROLS_OFFSET = 0x70;
+	static constexpr uint32_t ONLINE_MODE_OFFSET = 0x88;
 	static_assert(PLAYER_NAMES_OFFSET + PLAYER_NAMES_SIZE == APP_MODE_OFFSET);
 	static_assert(APP_MODE_OFFSET + 4 == LAUNCH_CONTROLS_OFFSET);
 	static_assert(LAUNCH_CONTROLS_OFFSET + CONTROL_PAIR_SIZE == LIVE_CONTROLS_OFFSET);
+	static_assert(LIVE_CONTROLS_OFFSET + CONTROL_PAIR_SIZE == ONLINE_MODE_OFFSET);
 
 	static std::atomic<uint32_t> s_launch_language{0};
 	// Set from the command line before the game starts (and updated on offline Restart on the CPU thread).
@@ -151,10 +153,20 @@ namespace NA228Detection
 			std::memcpy(field, bytes.data(), bytes.size());
 	}
 
+	static void WriteMode(std::span<uint8_t> ram, uint32_t offset, bool enabled)
+	{
+		const std::array<uint8_t, 4> word{static_cast<uint8_t>(enabled), 0, 0, 0};
+		WriteField(ram, offset, word);
+	}
+
 	void WriteAppMode(std::span<uint8_t> ram, bool app_mode)
 	{
-		const std::array<uint8_t, 4> word{static_cast<uint8_t>(app_mode), 0, 0, 0};
-		WriteField(ram, APP_MODE_OFFSET, word);
+		WriteMode(ram, APP_MODE_OFFSET, app_mode);
+	}
+
+	void WriteOnlineMode(std::span<uint8_t> ram, bool online_mode)
+	{
+		WriteMode(ram, ONLINE_MODE_OFFSET, online_mode);
 	}
 
 	void WritePlayerNames(std::span<uint8_t> ram, const PlayerNames& names)
