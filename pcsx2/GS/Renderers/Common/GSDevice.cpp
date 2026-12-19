@@ -969,7 +969,7 @@ void GSDevice::Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, con
 	m_current = m_merge;
 }
 
-void GSDevice::Interlace(const GSVector2i& ds, int field, int mode, float yoffset)
+void GSDevice::Interlace(const GSVector2i& ds, int field, int mode, float yoffset, bool preserve_history)
 {
 	static int bufIdx = 0;
 	float offset = yoffset * static_cast<float>(field);
@@ -999,6 +999,26 @@ void GSDevice::Interlace(const GSVector2i& ds, int field, int mode, float yoffse
 		GL_PUSH("DoInterlace %dx%d Shader:%d Filter:%d", ds_i.x, ds_i.y, static_cast<int>(shader), filter);
 		DoInterlace(sTex, sRect, dTex, dRect, shader, filter, cb);
 	};
+
+	if (preserve_history)
+	{
+		switch (mode)
+		{
+			case 0: // Weave (m_weavebob holds history; render stateless bob into m_blend)
+			case 2: // Blend (m_weavebob holds history; render stateless bob into m_blend)
+				ResizeRenderTarget(&m_blend, ds.x, ds.y, true, false);
+				do_interlace(m_merge, m_blend, ShaderInterlace::BOB, Biln, yoffset * (1 - field), 0);
+				m_current = m_blend;
+				return;
+			case 3: // FastMAD (m_mad and bufIdx hold history; m_weavebob is output-only)
+				ResizeRenderTarget(&m_weavebob, ds.x, ds.y, true, false);
+				do_interlace(m_merge, m_weavebob, ShaderInterlace::BOB, Biln, yoffset * (1 - field), 0);
+				m_current = m_weavebob;
+				return;
+			default:
+				break;
+		}
+	}
 
 	switch (mode)
 	{

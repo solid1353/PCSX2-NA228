@@ -80,7 +80,14 @@ RollbackSnapshots::~RollbackSnapshots()
 		vu1Thread.WaitVU();
 	// Also covers cancellation between a capture and its matching restore.
 	if (MTGS::IsOpen())
+	{
 		MTGS::WaitGS(false);
+		MTGS::RunOnGSThread([]() {
+			if (g_gs_renderer)
+				g_gs_renderer->ClearRollbackTargets();
+		});
+		MTGS::WaitGS(false);
+	}
 }
 
 RollbackSnapshots::Slot* RollbackSnapshots::Find(u32 frame)
@@ -112,14 +119,29 @@ std::optional<u32> RollbackSnapshots::FindAnchor(u32 frame) const
 
 void RollbackSnapshots::InvalidateAfter(u32 frame)
 {
-	for (Slot& slot : m_slots)
+	u32 invalidated_mask = 0;
+	for (u32 i = 0; i < m_slots.size(); ++i)
 	{
+		Slot& slot = m_slots[i];
 		if (slot.cpu.frame > frame)
 		{
 			slot.cpu.frame.reset();
 			slot.gs.frame.reset();
 			slot.vu1.frame.reset();
+			invalidated_mask |= (1u << i);
 		}
+	}
+	if (invalidated_mask != 0 && MTGS::IsOpen())
+	{
+		MTGS::RunOnGSThread([invalidated_mask]() {
+			if (!g_gs_renderer)
+				return;
+			for (u32 i = 0; i < CAPACITY; ++i)
+			{
+				if (invalidated_mask & (1u << i))
+					g_gs_renderer->InvalidateRollbackTargets(i);
+			}
+		});
 	}
 }
 
@@ -150,16 +172,19 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 			return std::nullopt;
 	}
 	Slot& slot = *selected;
+	const u32 slot_index = static_cast<u32>(selected - m_slots.data());
 	const auto start = Timer::GetCurrentValue();
 	if (m_mtvu)
 		vu1Thread.RunOnVU1Thread(&CaptureVU1Thunk, &slot, frame);
 	// Only the GS touches slot.gs here. Marker order handles reuse even if the GS trails
 	// the CPU by more than a ring. No drain or wait for the renderer in the capture path.
-	MTGS::RunOnGSThread([this, &slot, frame]() {
+	MTGS::RunOnGSThread([this, &slot, slot_index, frame]() {
 		const auto start_gs = Timer::GetCurrentValue();
 		Image& gs = slot.gs;
 		RollbackState state(RollbackState::Mode::Capture, {gs.data.get(), m_gs_capacity});
 		g_gs_renderer->TransferRollbackState(state);
+		if (state.Good())
+			g_gs_renderer->CaptureRollbackTargets(slot_index);
 		m_graphics_error |= !state.Good();
 		gs.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
 		gs.size = state.Size();
@@ -169,7 +194,7 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 
 	Image& cpu = slot.cpu;
 	RollbackState state(RollbackState::Mode::Capture, {cpu.data.get(), m_cpu_capacity});
-	RollbackRAM::PrepareCapture(frame, static_cast<u32>(selected - m_slots.data()));
+	RollbackRAM::PrepareCapture(frame, slot_index);
 	TransferConsole(state);
 	cpu.size = state.Size();
 	cpu.high_water = std::max(cpu.high_water, cpu.size);
@@ -274,11 +299,14 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 		setup = m_probe_setup.Add(frame, probe_start);
 	}
 
+	const u32 slot_index = static_cast<u32>(selected - m_slots.data());
 	bool gs_ok = false;
-	MTGS::RunOnGSThread([this, &slot, &gs_ok, &reg, &vram, proof, frame, positioning]() {
+	MTGS::RunOnGSThread([this, &slot, slot_index, &gs_ok, &reg, &vram, proof, frame, positioning]() {
 		const auto start_gs = Timer::GetCurrentValue();
 		RollbackState state(RollbackState::Mode::Restore, {slot.gs.data.get(), slot.gs.size});
 		g_gs_renderer->TransferRollbackState(state);
+		if (state.Good())
+			g_gs_renderer->RestoreRollbackTargets(slot_index);
 		if (!positioning)
 			m_restore_gs.Add(frame, start_gs);
 		gs_ok = state.Good() && state.Size() == slot.gs.size;
@@ -288,7 +316,7 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 
 	const auto start_cpu = Timer::GetCurrentValue();
 	RollbackState state(RollbackState::Mode::Restore, {slot.cpu.data.get(), slot.cpu.size});
-	RollbackRAM::PrepareRestore(frame, static_cast<u32>(selected - m_slots.data()));
+	RollbackRAM::PrepareRestore(frame, slot_index);
 	TransferConsole(state);
 	if (!positioning)
 		m_restore_cpu.Add(frame, start_cpu);

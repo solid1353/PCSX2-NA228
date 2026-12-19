@@ -98,7 +98,7 @@ void GSRenderer::UpdateRenderFixes()
 {
 }
 
-bool GSRenderer::Merge(int field)
+bool GSRenderer::Merge(int field, bool silent, bool need_output)
 {
 	GSVector2i fs(0, 0);
 	GSTexture* tex[3] = { nullptr, nullptr, nullptr };
@@ -158,7 +158,7 @@ bool GSRenderer::Merge(int field)
 		m_real_size = GSVector2i(0, 0);
 
 		// Clear out the MAD buffer as some remnants of the previously shown frame came be left over, causing a flash for one frame.
-		if (GSConfig.InterlaceMode == GSInterlaceMode::Automatic || GSConfig.InterlaceMode >= GSInterlaceMode::AdaptiveTFF)
+		if (!silent && (GSConfig.InterlaceMode == GSInterlaceMode::Automatic || GSConfig.InterlaceMode >= GSInterlaceMode::AdaptiveTFF))
 		{
 			GSTexture* mad_tex = g_gs_device->GetMAD();
 
@@ -254,26 +254,29 @@ bool GSRenderer::Merge(int field)
 		tex[0] = nullptr;
 	}
 
-	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
-	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
-
-	if (isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
+	if (need_output)
 	{
-		const float offset = is_bob ? (tex[1] ? tex_scale[1] : tex_scale[0]) : 0.0f;
+		const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
+		g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
 
-		g_gs_device->Interlace(fs, field ^ field2, mode, offset);
-	}
+		if (isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
+		{
+			const float offset = is_bob ? (tex[1] ? tex_scale[1] : tex_scale[0]) : 0.0f;
 
-	if (GSConfig.ShadeBoost)
-		g_gs_device->ShadeBoost();
+			g_gs_device->Interlace(fs, field ^ field2, mode, offset, silent);
+		}
 
-	if (GSConfig.FXAA)
-		g_gs_device->FXAA();
+		if (GSConfig.ShadeBoost)
+			g_gs_device->ShadeBoost();
 
-	// Sharpens biinear at lower resolutions, almost nearest but with more uniform pixels.
-	if (GSConfig.LinearPresent == GSPostBilinearMode::BilinearSharp && (g_gs_device->GetWindowWidth() > fs.x || g_gs_device->GetWindowHeight() > fs.y))
-	{
-		g_gs_device->Resize(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight());
+		if (GSConfig.FXAA)
+			g_gs_device->FXAA();
+
+		// Sharpens biinear at lower resolutions, almost nearest but with more uniform pixels.
+		if (GSConfig.LinearPresent == GSPostBilinearMode::BilinearSharp && (g_gs_device->GetWindowWidth() > fs.x || g_gs_device->GetWindowHeight() > fs.y))
+		{
+			g_gs_device->Resize(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight());
+		}
 	}
 
 	if (m_scanmask_used)
@@ -666,7 +669,8 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 		}
 	}
 
-	const bool blank_frame = !Merge(field);
+	const bool need_merge_output = !silent || (refresh_staged && m_staged_present_info.valid);
+	const bool blank_frame = !Merge(field, silent, need_merge_output);
 	if (!silent && m_replay_capture_start)
 	{
 		// Merge has established this selected frame's internal size, even at counter zero.
@@ -702,6 +706,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 			m_staged_present_info.real_size = m_real_size;
 			m_staged_present_info.video_mode = GetVideoMode();
 			m_staged_present_info.field = field;
+			m_staged_present_info.skip_frame = false;
 			m_staged_present_info.refreshed = true;
 		}
 		// Process the draw, display merge and render queue as usual. The host sees
@@ -962,7 +967,7 @@ void GSRenderer::PresentStagedFrame(bool gs_timer_fired)
 	const StagedPresent& staged = m_staged_present_info;
 
 	// Skip presentation when running uncapped while vsync is on.
-	if (staged.skip_frame || g_gs_device->ShouldSkipPresentingFrame())
+	if ((!staged.refreshed && staged.skip_frame) || g_gs_device->ShouldSkipPresentingFrame())
 	{
 		if (BeginPresentFrame(true))
 			EndPresentFrame();

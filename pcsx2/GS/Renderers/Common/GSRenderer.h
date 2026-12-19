@@ -11,7 +11,7 @@
 class GSRenderer : public GSState
 {
 private:
-	bool Merge(int field);
+	bool Merge(int field, bool silent = false, bool need_output = true);
 	bool BeginPresentFrame(bool frame_skip);
 	void EndPresentFrame();
 	void SaveScreenshot();
@@ -70,6 +70,10 @@ public:
 
 	virtual void VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present = false, bool refresh_staged = false);
 	void PresentStagedFrame(bool gs_timer_fired = false);
+	virtual void CaptureRollbackTargets(u32 slot_index) {}
+	virtual void RestoreRollbackTargets(u32 slot_index) {}
+	virtual void InvalidateRollbackTargets(u32 slot_index) {}
+	virtual void ClearRollbackTargets() {}
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

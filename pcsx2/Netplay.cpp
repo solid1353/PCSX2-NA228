@@ -185,8 +185,9 @@ namespace Netplay
 	// stutter; this PC ran a VSync late when it took this long besides waiting.
 	static constexpr float NOTICEABLE_WAIT_MS = 3.0f;
 	static constexpr float LATE_VSYNC_MS = static_cast<float>(VSYNC_MS * 1.5);
-	// A PC ahead by more than this over a second settles later.
-	static constexpr double SETTLE_LEAD_FRAMES = 0.75;
+	// A PC ahead by more than this over a second settles later, bounded per window to avoid pacing jumps.
+	static constexpr double SETTLE_LEAD_FRAMES = 0.15;
+	static constexpr double MAX_SETTLE_FRAMES = 1.5;
 	// Once a second, the waits, late VSyncs and speed are summed, and logged when the second had noticeable waits or
 	// late VSyncs, waited this long in all, or ran below this share of full speed: a PC that runs a little slow all
 	// the time makes the other wait a little every VSync, never noticeably once.
@@ -1887,7 +1888,7 @@ namespace Netplay
 		// SETTLE_LEAD_FRAMES over a second moves its schedule later by half its lead, which settles it in step with the
 		// other within a few seconds; a hiccup on either PC moves neither for long.
 		const double lead_frames = frames != 0 ? s_window_lead_frames / frames : 0.0;
-		const double settled_ms = lead_frames > SETTLE_LEAD_FRAMES ? lead_frames / 2.0 * VSYNC_MS : 0.0;
+		const double settled_ms = lead_frames > SETTLE_LEAD_FRAMES ? std::min(lead_frames * 0.5, MAX_SETTLE_FRAMES) * VSYNC_MS : 0.0;
 		s_live->lead_frames = lead_frames;
 		if (settled_ms > 0.0)
 		{

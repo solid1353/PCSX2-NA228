@@ -62,6 +62,26 @@ void GSRendererHW::ReadbackTextureCache()
 	g_texture_cache->ReadbackAll();
 }
 
+void GSRendererHW::CaptureRollbackTargets(u32 slot_index)
+{
+	g_texture_cache->CaptureRollbackTargets(slot_index);
+}
+
+void GSRendererHW::RestoreRollbackTargets(u32 slot_index)
+{
+	g_texture_cache->RestoreRollbackTargets(slot_index);
+}
+
+void GSRendererHW::InvalidateRollbackTargets(u32 slot_index)
+{
+	g_texture_cache->InvalidateRollbackTargets(slot_index);
+}
+
+void GSRendererHW::ClearRollbackTargets()
+{
+	g_texture_cache->ClearRollbackTargets();
+}
+
 GSTexture* GSRendererHW::LookupPaletteSource(u32 CBP, u32 CPSM, u32 CBW, GSVector2i& offset, float* scale, const GSVector2i& size)
 {
 	return g_texture_cache->LookupPaletteSource(CBP, CPSM, CBW, offset, scale, size);
@@ -93,6 +113,8 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	GSRenderer::UpdateSettings(old_config);
 	m_mipmap = GSConfig.HWMipmap;
 	SetTCOffset();
+	if (old_config.UpscaleMultiplier != GSConfig.UpscaleMultiplier)
+		g_texture_cache->ClearRollbackTargets();
 }
 
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame, bool silent, bool defer_present, bool refresh_staged)

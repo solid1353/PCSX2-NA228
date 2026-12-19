@@ -75,6 +75,265 @@ void GSTextureCache::ReadbackAll()
 	}
 }
 
+void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
+{
+	if (m_rollback_slots.size() <= slot_index)
+		m_rollback_slots.resize(slot_index + 1);
+
+	RollbackSlot& slot = m_rollback_slots[slot_index];
+	std::vector<GSTexture*> reusable;
+	reusable.reserve(slot.targets.size());
+	for (RollbackTargetEntry& old_entry : slot.targets)
+	{
+		if (old_entry.texture)
+			reusable.push_back(old_entry.texture);
+	}
+	slot.targets.clear();
+	slot.valid = false;
+
+	auto acquire_texture = [&reusable](int type, const GSTexture* src) -> GSTexture* {
+		const int w = src->GetWidth();
+		const int h = src->GetHeight();
+		const GSTexture::Format fmt = src->GetFormat();
+		const bool depth = (type == DepthStencil);
+		for (auto it = reusable.begin(); it != reusable.end(); ++it)
+		{
+			GSTexture* tex = *it;
+			if (tex->GetWidth() == w && tex->GetHeight() == h && tex->GetFormat() == fmt && tex->IsDepthStencil() == depth)
+			{
+				reusable.erase(it);
+				return tex;
+			}
+		}
+		const GSTexture::Usage usage = depth ? g_gs_device->GetDepthStencilUsage() : GSTexture::FeedbackTarget;
+		return g_gs_device->FetchSurface(usage, w, h, 1, fmt, false, false);
+	};
+
+	for (int type = 0; type < 2; type++)
+	{
+		for (Target* t : m_dst[type])
+		{
+			if (!t || !t->m_texture)
+				continue;
+
+			GSTexture* copy = acquire_texture(type, t->m_texture);
+			if (!copy)
+				continue;
+
+			RollbackTargetEntry entry;
+			entry.type = type;
+			entry.tex0 = t->m_TEX0;
+			entry.texa = t->m_TEXA;
+			entry.unscaled_size = t->m_unscaled_size;
+			entry.scale = t->m_scale;
+			entry.age = t->m_age;
+			entry.end_block = t->m_end_block;
+			entry.fmt_32_bits = t->m_32_bits_fmt;
+			entry.was_dst_matched = t->m_was_dst_matched;
+			entry.alpha_max = t->m_alpha_max;
+			entry.alpha_min = t->m_alpha_min;
+			entry.alpha_range = t->m_alpha_range;
+			entry.valid_alpha_low = t->m_valid_alpha_low;
+			entry.valid_alpha_high = t->m_valid_alpha_high;
+			entry.valid_rgb = t->m_valid_rgb;
+			entry.rt_alpha_scale = t->m_rt_alpha_scale;
+			entry.downscaled = t->m_downscaled;
+			entry.last_draw = t->m_last_draw;
+			entry.is_frame = t->m_is_frame;
+			entry.used = t->m_used;
+			entry.offset_hack_modxy = t->OffsetHack_modxy;
+			entry.dirty = t->m_dirty;
+			entry.valid = t->m_valid;
+			entry.drawn_since_read = t->m_drawn_since_read;
+			entry.readbacks_since_draw = t->readbacks_since_draw;
+			entry.texture = copy;
+
+			if (t->m_texture->GetState() == GSTexture::State::Invalidated)
+			{
+				entry.texture_invalidated = true;
+				copy->SetState(GSTexture::State::Invalidated);
+			}
+			else
+			{
+				entry.texture_invalidated = false;
+				const GSVector4i full_rect(0, 0, t->m_texture->GetWidth(), t->m_texture->GetHeight());
+				g_gs_device->CopyRect(t->m_texture, copy, full_rect, 0, 0);
+			}
+
+			slot.targets.push_back(std::move(entry));
+		}
+	}
+
+	for (GSTexture* leftover : reusable)
+		g_gs_device->Recycle(leftover);
+
+	slot.valid = true;
+}
+
+void GSTextureCache::RestoreRollbackTargets(u32 slot_index)
+{
+	InvalidateTemporaryZ();
+
+	// Remove any cached sources backed by targets so restored/deleted targets
+	// cannot leave stale target-backed sources behind.
+	std::vector<Source*> target_sources;
+	for (Source* src : m_src.m_surfaces)
+	{
+		if (src->m_from_target != nullptr)
+			target_sources.push_back(src);
+	}
+	for (Source* src : target_sources)
+		m_src.RemoveAt(src);
+
+	m_surface_offset_cache.clear();
+	m_expected_src_bp = -1;
+	m_remembered_src_bp = -1;
+	m_expected_dst_bp = -1;
+	m_remembered_dst_bp = -1;
+
+	if (slot_index >= m_rollback_slots.size() || !m_rollback_slots[slot_index].valid)
+	{
+		for (int type = 0; type < 2; type++)
+		{
+			for (Target* t : m_dst[type])
+			{
+				if (t->m_last_draw > GSState::s_n)
+					t->m_last_draw = GSState::s_n;
+			}
+		}
+		return;
+	}
+
+	const RollbackSlot& slot = m_rollback_slots[slot_index];
+
+	std::vector<Target*> existing[2];
+	for (int type = 0; type < 2; type++)
+	{
+		for (Target* t : m_dst[type])
+			existing[type].push_back(t);
+		m_dst[type].clear();
+	}
+
+	auto take_matching_existing = [&existing](const RollbackTargetEntry& entry) -> Target* {
+		auto& list = existing[entry.type];
+		auto best = list.end();
+		for (auto it = list.begin(); it != list.end(); ++it)
+		{
+			Target* t = *it;
+			if (!t->m_texture || !entry.texture)
+				continue;
+			if (t->m_texture->GetWidth() != entry.texture->GetWidth() ||
+				t->m_texture->GetHeight() != entry.texture->GetHeight() ||
+				t->m_texture->GetFormat() != entry.texture->GetFormat() ||
+				t->m_scale != entry.scale ||
+				t->m_unscaled_size != entry.unscaled_size)
+				continue;
+			if (t->m_TEX0.TBP0 == entry.tex0.TBP0)
+			{
+				best = it;
+				break;
+			}
+			if (best == list.end())
+				best = it;
+		}
+		if (best == list.end())
+			return nullptr;
+		Target* t = *best;
+		list.erase(best);
+		return t;
+	};
+
+	std::vector<Target*> restored[2];
+	for (const RollbackTargetEntry& entry : slot.targets)
+	{
+		Target* t = take_matching_existing(entry);
+		if (!t)
+		{
+			t = Target::Create(entry.tex0, entry.unscaled_size.x, entry.unscaled_size.y, entry.scale, entry.type, false);
+			if (!t)
+				continue;
+			// Target::Create inserts at the front of m_dst[entry.type]; detach so we can
+			// rebuild m_dst[entry.type] in the exact captured order below.
+			m_dst[entry.type].erase(m_dst[entry.type].begin());
+		}
+
+		t->m_TEX0 = entry.tex0;
+		t->m_TEXA = entry.texa;
+		t->m_unscaled_size = entry.unscaled_size;
+		t->m_scale = entry.scale;
+		t->m_age = entry.age;
+		t->m_end_block = entry.end_block;
+		t->m_32_bits_fmt = entry.fmt_32_bits;
+		t->m_was_dst_matched = entry.was_dst_matched;
+		t->m_alpha_max = entry.alpha_max;
+		t->m_alpha_min = entry.alpha_min;
+		t->m_alpha_range = entry.alpha_range;
+		t->m_valid_alpha_low = entry.valid_alpha_low;
+		t->m_valid_alpha_high = entry.valid_alpha_high;
+		t->m_valid_rgb = entry.valid_rgb;
+		t->m_rt_alpha_scale = entry.rt_alpha_scale;
+		t->m_downscaled = entry.downscaled;
+		t->m_last_draw = std::min(entry.last_draw, GSState::s_n);
+		t->m_is_frame = entry.is_frame;
+		t->m_used = entry.used;
+		t->OffsetHack_modxy = entry.offset_hack_modxy;
+		t->m_dirty = entry.dirty;
+		t->m_valid = entry.valid;
+		t->m_drawn_since_read = entry.drawn_since_read;
+		t->readbacks_since_draw = entry.readbacks_since_draw;
+
+		if (entry.texture_invalidated || !entry.texture)
+		{
+			t->m_texture->SetState(GSTexture::State::Invalidated);
+		}
+		else
+		{
+			const GSVector4i full_rect(0, 0, entry.texture->GetWidth(), entry.texture->GetHeight());
+			g_gs_device->CopyRect(entry.texture, t->m_texture, full_rect, 0, 0);
+		}
+
+		restored[entry.type].push_back(t);
+	}
+
+	for (int type = 0; type < 2; type++)
+	{
+		for (Target* leftover : existing[type])
+			delete leftover;
+		for (auto it = restored[type].rbegin(); it != restored[type].rend(); ++it)
+			m_dst[type].push_front(*it);
+	}
+}
+
+void GSTextureCache::InvalidateRollbackTargets(u32 slot_index)
+{
+	if (slot_index >= m_rollback_slots.size())
+		return;
+
+	RollbackSlot& slot = m_rollback_slots[slot_index];
+	for (RollbackTargetEntry& entry : slot.targets)
+	{
+		if (entry.texture)
+			g_gs_device->Recycle(entry.texture);
+	}
+	slot.targets.clear();
+	slot.valid = false;
+}
+
+void GSTextureCache::ClearRollbackTargets()
+{
+	for (RollbackSlot& slot : m_rollback_slots)
+	{
+		for (RollbackTargetEntry& entry : slot.targets)
+		{
+			if (entry.texture)
+				g_gs_device->Recycle(entry.texture);
+		}
+		slot.targets.clear();
+		slot.valid = false;
+	}
+	m_rollback_slots.clear();
+}
+
 void GSTextureCache::RemoveAll(bool sources, bool targets, bool hash_cache)
 {
 	InvalidateTemporaryZ();
@@ -88,6 +347,8 @@ void GSTextureCache::RemoveAll(bool sources, bool targets, bool hash_cache)
 
 	if (targets)
 	{
+		ClearRollbackTargets();
+
 		for (int type = 0; type < 2; type++)
 		{
 			for (auto t : m_dst[type])

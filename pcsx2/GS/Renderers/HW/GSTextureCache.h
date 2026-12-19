@@ -460,6 +460,47 @@ protected:
 	std::unique_ptr<GSDownloadTexture> m_uint16_download_texture;
 	std::unique_ptr<GSDownloadTexture> m_uint32_download_texture;
 
+	struct RollbackTargetEntry
+	{
+		int type = RenderTarget;
+		GIFRegTEX0 tex0 = {};
+		GIFRegTEXA texa = {};
+		GSVector2i unscaled_size = GSVector2i(0, 0);
+		float scale = 1.0f;
+		u32 age = 0;
+		u32 end_block = 0;
+		bool fmt_32_bits = false;
+		bool was_dst_matched = false;
+
+		int alpha_max = 0;
+		int alpha_min = 0;
+		bool alpha_range = false;
+		bool valid_alpha_low = false;
+		bool valid_alpha_high = false;
+		bool valid_rgb = false;
+		bool rt_alpha_scale = false;
+		bool downscaled = false;
+		u64 last_draw = 0;
+		bool is_frame = false;
+		bool used = false;
+		float offset_hack_modxy = 0.0f;
+		GSDirtyRectList dirty;
+		GSVector4i valid = GSVector4i::zero();
+		GSVector4i drawn_since_read = GSVector4i::zero();
+		int readbacks_since_draw = 0;
+
+		GSTexture* texture = nullptr;
+		bool texture_invalidated = false;
+	};
+
+	struct RollbackSlot
+	{
+		std::vector<RollbackTargetEntry> targets;
+		bool valid = false;
+	};
+
+	std::vector<RollbackSlot> m_rollback_slots;
+
 	Source* CreateSource(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, Target* t, int x_offset, int y_offset, const GSVector2i* lod, const GSVector4i* src_range, GSTexture* gpu_clut, SourceRegion region, bool force_temporary = false);
 
 	bool PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, const GSVector2i& valid_size, bool is_frame,
@@ -614,6 +655,11 @@ public:
 
 	/// Injects a texture into the hash cache, by using GSTexture::Swap(), transitively applying to all sources. Ownership of tex is transferred.
 	void InjectHashCacheTexture(const HashCacheKey& key, GSTexture* tex, const std::pair<u8, u8>& alpha_minmax);
+
+	void CaptureRollbackTargets(u32 slot_index);
+	void RestoreRollbackTargets(u32 slot_index);
+	void InvalidateRollbackTargets(u32 slot_index);
+	void ClearRollbackTargets();
 };
 
 extern std::unique_ptr<GSTextureCache> g_texture_cache;
