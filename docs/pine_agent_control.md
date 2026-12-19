@@ -1,9 +1,9 @@
 # PINE agent control
 
-The fork extends PINE protocol version 1 with opcodes `0x10` through `0x21`
+The fork extends PINE protocol version 1 with opcodes `0x10` through `0x2A`
 and `0x80` through `0x88`.
 Opcodes `0x00` through `0x0F` keep their upstream meaning. The server is in
-`pcsx2/PINE.cpp` and `pcsx2/PINE.h`.
+`pcsx2/PINE.cpp` and the CPU debugger in `pcsx2/PINEDebugger.cpp`.
 
 ## Transport and framing
 
@@ -14,27 +14,115 @@ for one process.
 
 All integers are little-endian. A request is `u32 total_size` (including the
 size field) followed by one or more commands, each an opcode byte and its
-arguments. One server thread handles one client at a time and executes the
-commands of a message in order. A successful reply is
+arguments. Clients have separate connections. The server serializes messages
+and executes each message's commands in order. A successful reply is
 `u32 total_size, u8 0x00` followed by each command's reply payload. If any
 command fails, the whole reply is `u32 5, u8 0xFF`; commands earlier in the
 same message have already run.
 
 ## Netplay sessions
 
-During a netplay session, a live match or a replay, nothing but the
-session's input log reaches the console: the memory writes `0x04` through
-`0x07`, which would write EE memory from the PINE thread at any moment, fail,
-and so do `0x10` and `0x14`, which reload patches and reset the recompilers at
-a moment the host chose. Memory reads, screenshots, status, the netplay
-opcodes and [agent input](#agent-input-opcodes) work as outside a session;
-agent input reaches the console through the session's own input.
+An active netplay session, including match replay and starting state
+creation, rejects memory writes (`0x04` through `0x07`), patch reloads
+(`0x10`), cache resets (`0x14`) and CPU debugger commands (`0x22` through
+`0x2A`).
+Memory reads, screenshots, status and the netplay opcodes remain available.
+[Agent input](#agent-input-opcodes) reaches the console through the session's
+own input handling.
 
 During a connected live match, `0x88` takes `u8 1, u16 lag_ms, u16 jitter_ms`
 and replies `u8 1`. Each new incoming packet waits for `lag_ms` plus a random
 delay from zero through `jitter_ms`. Queued packets keep their arrival times.
 Send the command to both peers to change both directions. Two zeros remove
 the added delay. The command fails outside live play.
+
+## CPU debugger
+
+Use the same persistent TCP connection for all commands in a session. Each
+request below starts with the opcode and `u8 1`. Every successful payload
+starts with `u8 1`. The table omits those bytes. Fields are packed, with no
+padding. `str` is a little-endian `u16` byte count followed by exactly that
+many UTF-8 bytes, without a terminator. All addresses are unsigned.
+
+| Opcode | Request | Reply |
+| --- | --- | --- |
+| `0x22` inspect | `u8 cpu` | `context` |
+| `0x23` registers | `u8 cpu` | `u16 count`, then count × `{u8 category, u8 index, u16 bits, str group, str name, u8 value[16]}` |
+| `0x24` threads | `u8 cpu` | `u16 count`, then count × `{u32 tid, pc, entry, priority, status, wait, wait_id}` |
+| `0x25` stack | `u8 cpu, u32 tid` | `u16 count`, then count × `{u32 entry, pc, sp, i32 size}` |
+| `0x26` add | `point` | `u32 id` |
+| `0x27` remove | `u32 id` | none |
+| `0x28` list | none | `u16 count`, then count × `{u32 id, point}` |
+| `0x29` run until or step | `u8 cpu, u8 mode, u32 max_vblanks, str condition` | `context` |
+| `0x2A` evaluate | `u8 cpu, str expression` | `u64 value` |
+
+`cpu` is 1 for EE or 2 for IOP. These commands require a valid offline VM,
+including read-only input replays. Pause with `0x12` before inspecting CPU
+data, changing points or starting a run. Inspect and list also work while
+running. A running inspection is a sample. Collect a stable snapshot by
+reading registers, stack and memory while paused after `0x29`.
+
+`context` is `u8 cpu, u8 paused, u8 reason, u8 access`, then **ten u32**
+fields in order `vblank, replay_frame, replay_total, pc, instruction, id,
+hit_pc, hit_instruction, address, size`, then `str disassembly`. The text
+describes the instruction at the current PC. An unreadable instruction
+has value zero and empty text. Both replay fields are `0xffffffff` outside
+a replay. Inspect returns the requested CPU. Run returns the CPU that hit,
+or the requested CPU for a non-hit stop.
+
+| Reason | Meaning |
+| --- | --- |
+| 0 | No recorded stop for this CPU |
+| 1 | Execution breakpoint |
+| 2 | Watchpoint |
+| 3 | Run condition true |
+| 4 | VBlank limit |
+| 5 | Instruction step target reached |
+| 6 | End of replay |
+| 7 | Other pause, including an independent debugger stop |
+| 8 | Condition evaluation failed |
+
+For reasons 1 and 2, `id` identifies the triggering point and `hit_pc` and
+`hit_instruction` identify the instruction before it executes. A delay-slot
+hit can have its branch at `pc` and the slot at `hit_pc`. A watchpoint also
+reports `access` (1 read, 2 write), actual virtual start `address` and
+access width `size` in bytes. Unused hit fields are zero.
+
+`point` is `u8 cpu, u8 kind, u32 address, u32 size, str condition`.
+Kind 1 is execution at an aligned PC with size 4. Kinds 2, 3 and 4 watch
+CPU reads, writes or both over the half-open interval starting at address
+with positive byte size. The range must not wrap. A session can hold 256
+points. CPU watchpoints cover overlapping guest instructions, excluding
+DMA and host memory edits.
+Watchpoints check the same EE address aliases as the desktop debugger
+and the IOP's masked physical address, including mirrored RAM. Hit details
+retain the actual virtual address. A branch and its slot are inspected
+together from the state before the branch. An annulled branch-likely
+slot cannot hit.
+Conditions use PCSX2 debugger expressions, up to 1024 bytes. An empty
+condition means unconditional. The first matching point in insertion order
+wins. IDs are nonzero. Removing ID zero clears this connection's points.
+List returns only this connection's points. A second connection cannot take
+over another connection's active debugger. Disconnect, reset and shutdown
+clear the relevant session without deleting desktop debugger points.
+
+Mode 0 continues to any installed point, a nonzero condition, the VBlank
+limit, replay end or another pause. A nonempty run condition is checked
+before resuming and at each VBlank after the input poll. For an exact
+instruction condition, install a conditional point first. Modes 1, 2 and
+3 step into, over and out respectively and take an empty condition. A
+branch includes its delay slot. Over skips calls. Out requires an available
+caller. All modes require a positive VBlank bound. Stops leave the VM paused.
+Resume skips the triggering instruction's checks once so it can execute.
+An invalid request, unavailable step target or a stopped VM returns standard
+PINE failure. No command changes read-only replay input.
+
+Registers carry raw little-endian bits. Thread status is the BIOS value
+(1 running, 2 ready, 4 waiting, 8 suspended, 12 suspended and waiting,
+16 dormant). Wait codes 0 through 7 mean none, semaphore, sleep, delay,
+event flag, mailbox, variable pool and fixed pool. For stack, `0xffffffff`
+selects the running CPU. Frames are innermost first. An unavailable thread
+list or stack can be empty, especially before BIOS initialization.
 
 ## VM control opcodes
 
@@ -110,8 +198,9 @@ successful reply payload starts with that version byte.
 
 A record is `{u8 slot, u8 state[18]}`. Set, step, and get take one through
 eight unique slots; release takes zero through eight, where zero releases
-every controlled slot. `frames` must be positive. Every slot named by set,
-step, or get must hold a DualShock 2.
+every slot owned by the requesting connection. `frames` must be positive.
+Every slot named by set, step, or get must hold a DualShock 2. A set or
+step that would take over another connection's slot fails as a whole.
 
 - **Set states** installs persistent overrides for the listed slots and applies
   them immediately. Other controlled slots keep their states. Overrides stay
@@ -125,7 +214,7 @@ step, or get must hold a DualShock 2.
 - **Get states** reports, for each requested slot, whether an override
   controls it and the pad's effective state after overrides are applied.
 - **Release** removes overrides from the listed slots, ignores listed slots
-  that are not controlled, and sets each released slot to neutral. Host input
+  owned by other clients or uncontrolled, and sets each released slot to neutral. Host input
   is no longer overridden for those slots.
 
 Agent input is refused while an input recording is replaying. It is allowed
@@ -170,17 +259,16 @@ counter, and a successful step satisfies
 
 ### Fail-closed behavior
 
-A failed agent request clears every override, aborts any step in progress,
-sets the released slots to neutral, and returns the standard failure reply.
-Failures include a malformed or wrongly versioned request, a missing VM, a
+A failed agent request clears the requesting connection's overrides, aborts
+its step, sets the released slots to neutral and returns the standard failure
+reply. Failures include a malformed or wrongly versioned request, a missing VM, a
 replay conflict, a slot without a DualShock 2, a step while another step is
 in progress, and a step that cannot start or whose frame advance does not
 start.
 
-Overrides are also cleared, any step aborted, and released slots set to
-neutral when the client disconnects, the VM resets or shuts down, a replay
-starts while overrides are installed, or the VM pauses during a step for any
-reason other than a paused step's frame advance completing.
+Disconnect releases only that connection's overrides. An unexpected pause
+during a step clears that step owner's overrides. VM reset, shutdown or
+switching into replay clears all overrides. Released slots return to neutral.
 
 ## Replay analysis opcodes
 
@@ -218,7 +306,8 @@ with that version byte.
 
 A failed replay-analysis request returns the standard failure reply and does
 not change agent input overrides. A replay step in progress is aborted when
-the client disconnects or the VM resets or shuts down.
+its own connection ends or the VM resets or shuts down. Another client's
+disconnect has no effect.
 
 ## Agent replay
 
@@ -231,15 +320,16 @@ still succeeds once the VM is paused again.
 
 ## Lifecycle limitations
 
-- The PINE thread notices a client disconnect only after an in-flight agent
-  or replay step returns.
+- A debugger run checks the client connection while awaiting a stop.
+  The server checks for a disconnect during `0x17` or `0x1B` only after
+  that step finishes.
 - Disabling PINE or changing its slot while a step is in progress can
   deadlock. The new setting is applied on the CPU thread, which calls
   `PINEServer::Deinitialize()` and joins the PINE thread while that thread
   waits for the CPU thread to finish the step. Nothing aborts the step before
-  the join; aborting and neutralizing agent control first, with the step's
-  wait observing the abort, would remove the deadlock. The same wait affects
-  any PINE request that is waiting for the CPU thread at that moment.
+  the join. The same wait affects synchronous PINE requests that are
+  waiting for the CPU thread at that moment. The debugger commands use
+  asynchronous CPU calls and abandon their wait on shutdown.
 - A failed VM-control, upstream, unknown, video capture, or replay-analysis command does not
   clear installed agent overrides. They remain until released, replaced, or
   cleared by an agent failure, disconnect, reset, or shutdown.
@@ -247,9 +337,12 @@ still succeeds once the VM is paused again.
 ## Tests
 
 - `tests/ctest/core/pine_agent_control_tests.cpp` covers agent opcode values,
-  request parsing and rejection, slot lists, override and step-scoped restore
+  request parsing and rejection, slot ownership, override and step-scoped restore
   state, running-step frame sequencing and half-open intervals, the
   recording/replay rule, and the state layout.
+- `tests/ctest/core/pine_debugger_tests.cpp` covers framing, limits, point
+  validation, IOP transfers, expression failures and signed, partial and
+  aligned access ranges.
 - `tests/ctest/core/pine_replay_analysis_tests.cpp` covers replay-analysis
   request parsing, path validation, the read-only replay rule, step bounds,
   interval matching, and the versioned Matroska capture path.

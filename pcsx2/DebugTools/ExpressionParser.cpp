@@ -217,7 +217,7 @@ bool initPostfixExpression(const char* infix, IExpressionFunctions* funcs, Postf
 
 	while (infixPos < infixLen)
 	{
-		char first = tolower(infix[infixPos]);
+		char first = static_cast<char>(tolower(static_cast<unsigned char>(infix[infixPos])));
 		char subStr[256];
 		int subPos = 0;
 
@@ -379,7 +379,7 @@ bool initPostfixExpression(const char* infix, IExpressionFunctions* funcs, Postf
 		ExpressionOpcodeType t = opcodeStack[opcodeStack.size()-1];
 		opcodeStack.pop_back();
 
-		if (t == EXOP_BRACKETL)	// opening bracket without closing one
+		if (t == EXOP_BRACKETL || t == EXOP_MEML)
 		{
 			error = TRANSLATE("ExpressionParser", "Parenthesis not closed.");
 			return false;
@@ -453,7 +453,7 @@ bool parsePostfixExpression(PostfixExpression& exp, IExpressionFunctions* funcs,
 			switch (opcode)
 			{
 			case EXOP_MEMSIZE:	// must be followed by EXOP_MEM
-				if (exp[num++].second != EXOP_MEM)
+				if (num >= exp.size() || exp[num].first != EXCOMM_OP || exp[num++].second != EXOP_MEM)
 				{
 					error = TRANSLATE("ExpressionParser", "Invalid memsize operator.");
 					return false;
@@ -527,11 +527,14 @@ bool parsePostfixExpression(PostfixExpression& exp, IExpressionFunctions* funcs,
 				else
 					valueStack.push_back(arg[1]-arg[0]);
 				break;
-			case EXOP_SHL:			// a<<b
-				valueStack.push_back(arg[1]<<arg[0]);
-				break;
-			case EXOP_SHR:			// a>>b
-				valueStack.push_back(arg[1]>>arg[0]);
+			case EXOP_SHL:
+			case EXOP_SHR:
+				if (arg[0] >= 64)
+				{
+					error = TRANSLATE("ExpressionParser", "Invalid shift count.");
+					return false;
+				}
+				valueStack.push_back(opcode == EXOP_SHL ? arg[1] << arg[0] : arg[1] >> arg[0]);
 				break;
 			case EXOP_GREATEREQUAL:		// a >= b
 				if (useFloat)
@@ -587,7 +590,7 @@ bool parsePostfixExpression(PostfixExpression& exp, IExpressionFunctions* funcs,
 			case EXOP_TERTIF:			// darf so nicht vorkommen
 				return false;
 			case EXOP_TERTELSE:			// exp ? exp : exp, else muss zuerst kommen!
-				if (exp[num++].second != EXOP_TERTIF)
+				if (num >= exp.size() || exp[num].first != EXCOMM_OP || exp[num++].second != EXOP_TERTIF)
 				{
 					error = TRANSLATE("ExpressionParser", "Invalid tertiary operator.");
 					return false;

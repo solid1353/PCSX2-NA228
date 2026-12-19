@@ -128,6 +128,23 @@ bool DebugInterface::parseExpression(PostfixExpression& exp, u64& dest, std::str
 	return parsePostfixExpression(exp, &funcs, dest, error);
 }
 
+u32 DebugInterface::GetInstructionFlags(BreakPointCpu cpu, u32 op)
+{
+	// The IOP has two GTE transfers instead of the EE's extended load/store
+	// set. Only the common branch and memory opcodes share the EE decoder.
+	if (cpu == BREAKPOINT_IOP)
+	{
+		const u32 code = op >> 26;
+		if (code == 50 || code == 58)
+			return IS_MEMORY | MEMTYPE_WORD | (code == 50 ? IS_LOAD : IS_STORE);
+		if (code > 7 && !(code >= 32 && code <= 38) && !(code >= 40 && code <= 43) && code != 46)
+			return 0;
+		if (code == 1 && (op & 0x000e0000))
+			return 0;
+	}
+	return R5900::GetInstruction(op).flags;
+}
+
 DebugInterface& DebugInterface::get(BreakPointCpu cpu)
 {
 	switch (cpu)
@@ -1323,13 +1340,13 @@ u64 MipsExpressionFunctions::getReferenceValue(u64 referenceIndex)
 	if (referenceIndex & REF_INDEX_IS_OPSL)
 	{
 		const u32 OP = m_cpu->Read32(m_cpu->getPC());
-		const R5900::OPCODE& opcode = R5900::GetInstruction(OP);
-		if (opcode.flags & IS_MEMORY)
+		const u32 flags = DebugInterface::GetInstructionFlags(m_cpu->getCpuType(), OP);
+		if (flags & IS_MEMORY)
 		{
 			// Fetch the address in the base register
-			u32 target = cpuRegs.GPR.r[(OP >> 21) & 0x1F].UD[0];
-			// Add the offset (lower 16 bits)
-			target += static_cast<u16>(OP);
+			u32 target = m_cpu->getRegister(0, (OP >> 21) & 0x1F)._u32[0];
+			// Memory operands use a signed 16-bit displacement on both CPUs.
+			target += static_cast<s16>(OP);
 
 			if (referenceIndex & REF_INDEX_OPTARGET)
 			{
@@ -1337,11 +1354,11 @@ u64 MipsExpressionFunctions::getReferenceValue(u64 referenceIndex)
 			}
 			else if (referenceIndex & REF_INDEX_OPLOAD)
 			{
-				return (opcode.flags & IS_LOAD) ? target : 0;
+				return (flags & IS_LOAD) ? target : 0;
 			}
 			else if (referenceIndex & REF_INDEX_OPSTORE)
 			{
-				return (opcode.flags & IS_STORE) ? target : 0;
+				return (flags & IS_STORE) ? target : 0;
 			}
 		}
 		return 0;
@@ -1383,21 +1400,24 @@ bool MipsExpressionFunctions::getMemoryValue(u32 address, int size, u64& dest, s
 		return false;
 	}
 
+	bool valid = false;
 	switch (size)
 	{
 		case 1:
-			dest = m_cpu->Read8(address);
+			dest = m_cpu->Read8(address, &valid);
 			break;
 		case 2:
-			dest = m_cpu->Read16(address);
+			dest = m_cpu->Read16(address, &valid);
 			break;
 		case 4:
-			dest = m_cpu->Read32(address);
+			dest = m_cpu->Read32(address, &valid);
 			break;
 		case 8:
-			dest = m_cpu->Read64(address);
+			dest = m_cpu->Read64(address, &valid);
 			break;
 	}
 
-	return true;
+	if (!valid)
+		error = TRANSLATE("ExpressionParser", "Invalid memory address.");
+	return valid;
 }

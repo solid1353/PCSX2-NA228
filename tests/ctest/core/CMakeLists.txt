@@ -28,6 +28,7 @@ add_pcsx2_test(core_test
 	launch_setting_tests.cpp
 	memory_card_tests.cpp
 	pine_agent_control_tests.cpp
+	pine_debugger_tests.cpp
 	pine_replay_analysis_tests.cpp
 	patch_tests.cpp
 	screenshot_tests.cpp

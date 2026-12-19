@@ -818,6 +818,9 @@
     <ClCompile Include="PINE.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="PINEDebugger.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="FW.cpp">
       <Filter>System\Ps2\Iop\FW</Filter>
     </ClCompile>
@@ -1791,6 +1794,9 @@
       <Filter>System\Ps2\Iop\CDVD</Filter>
     </ClInclude>
     <ClInclude Include="PINE.h">
+      <Filter>System\Include</Filter>
+    </ClInclude>
+    <ClInclude Include="PINEDebugger.h">
       <Filter>System\Include</Filter>
     </ClInclude>
     <ClInclude Include="FW.h">

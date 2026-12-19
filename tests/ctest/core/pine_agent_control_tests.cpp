@@ -131,6 +131,29 @@ TEST(PINEAgentControlState, ControlsOnlySubmittedSlotsAndReleasesExplicitly)
 	EXPECT_FALSE(state.IsControlled(3));
 }
 
+TEST(PINEAgentControlState, ReleaseAndConflictsRespectTheOwningConnection)
+{
+	OverrideState state;
+	const PadStateRecord first[] = {{0, MakeState(0x10)}};
+	const PadStateRecord other[] = {{1, MakeState(0x30)}};
+	const PadStateRecord conflict[] = {{2, MakeState(0x40)}, {0, MakeState(0x50)}};
+	ASSERT_TRUE(state.SetStates(first, 1));
+	ASSERT_TRUE(state.SetStates(other, 2));
+	EXPECT_FALSE(state.SetStates(conflict, 2));
+	EXPECT_FALSE(state.IsControlled(2));
+	EXPECT_EQ(state.GetState(0), first[0].state);
+	EXPECT_TRUE(state.Release({}, 3).empty());
+	EXPECT_EQ(state.Release({}, 2), (std::vector<u8>{1}));
+	EXPECT_EQ(state.GetState(0), first[0].state);
+
+	// Ownership can change after release. Delayed cleanup for the old
+	// socket must not clear the new connection's state.
+	EXPECT_EQ(state.Release({}, 1), (std::vector<u8>{0}));
+	ASSERT_TRUE(state.SetStates(first, 3));
+	EXPECT_TRUE(state.Release({}, 1).empty());
+	EXPECT_EQ(state.GetState(0), first[0].state);
+}
+
 TEST(PINEAgentControlState, RestoresPersistentStateAfterStepScopedInput)
 {
 	OverrideState state;

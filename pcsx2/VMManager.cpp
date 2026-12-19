@@ -30,6 +30,7 @@
 #include "RollbackState.h"
 #include "WaitingRoom.h"
 #include "PINE.h"
+#include "PINEDebugger.h"
 #include "NA228Widescreen.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
@@ -398,9 +399,14 @@ void VMManager::SetState(VMState state)
 			AccumulateSessionPlaytime();
 			PINEServer::AgentControl::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
 			PINEServer::ReplayAnalysis::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
+			PINEServer::Debugger::OnVMPaused();
+			// A breakpoint may interrupt an otherwise longer PINE frame advance.
+			if (PINEServer::Debugger::g_active_cpus)
+				s_frame_advance_count = 0;
 		}
 		else
 		{
+			PINEServer::Debugger::OnVMResumed();
 			FullscreenUI::OnVMResumed();
 			Host::OnVMResumed();
 			ResetResumeTimestamp();
@@ -1973,6 +1979,7 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	ResetFrameAdvanceHotkeyState();
 	PINEServer::AgentControl::OnVMShutdown();
 	PINEServer::ReplayAnalysis::OnVMShutdown();
+	PINEServer::Debugger::Reset();
 
 	SetTimerResolutionIncreased(false);
 
@@ -2134,6 +2141,7 @@ void VMManager::Reset()
 	ResetFrameAdvanceHotkeyState();
 	PINEServer::AgentControl::OnVMReset();
 	PINEServer::ReplayAnalysis::OnVMReset();
+	PINEServer::Debugger::Reset();
 
 	// A netplay match is never reset: the other PC's game would run on without this one. A replay restarting is.
 	if (Netplay::IsActive() && !s_restarting_replay)
@@ -2404,10 +2412,11 @@ std::string VMManager::GetCurrentSaveStateFileName(s32 slot, bool backup)
 	return GetSaveStateFileName(s_disc_serial.c_str(), s_disc_crc, slot, backup);
 }
 
-static void ApplyNA228AppMode(bool netplay)
+static void ApplyNA228OfflineModes()
 {
-	NA228Detection::WriteAppMode(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam),
-		netplay ? Netplay::UsesAppMode() : Host::RunByNA228App());
+	const std::span<u8> ram(eeMem->Main, Ps2MemSize::MainRam);
+	NA228Detection::WriteAppMode(ram, Host::RunByNA228App());
+	NA228Detection::WriteOnlineMode(ram, false);
 }
 
 bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_start)
@@ -2437,16 +2446,21 @@ bool VMManager::DoLoadState(const char* filename, Error* error, bool netplay_sta
 		return false;
 	}
 
-	// A loaded header can belong to a different launcher. A replay restarts here before its session is active again.
-	ApplyNA228AppMode(netplay_start);
+	// A loaded header can belong to a different session. A replay restarts here before its session is active again.
 	if (netplay_start)
 	{
-		Netplay::WriteMatchControls(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+		// A replay restarted from a state bypasses Reset(). Drop any points set after it ended.
+		PINEServer::Debugger::Reset();
+		Netplay::WriteMatchSettings(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
 	}
-	else if (!s_loading_state_as_boot)
+	else
 	{
-		NA228Detection::ClearLiveControlsEdited(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
-		s_offline_controls_edited_before_restart = false;
+		ApplyNA228OfflineModes();
+		if (!s_loading_state_as_boot)
+		{
+			NA228Detection::ClearLiveControlsEdited(std::span<u8>(eeMem->Main, Ps2MemSize::MainRam));
+			s_offline_controls_edited_before_restart = false;
+		}
 	}
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
@@ -4037,12 +4051,12 @@ void VMManager::Internal::PollInputOnCPUThread()
 
 	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
 	PINEServer::AgentControl::OnInputFrameProcessed();
+	PINEServer::Debugger::OnInputFrameProcessed();
 	CaptureScript::Runtime::ApplyInput();
 
-	// The game may reload 228.BIN. Restore the launcher's mode offline; active netplay writes it in WriteHeaderFields
-	// with RollbackRAM::Mark.
+	// Netplay handles 228.BIN reloads at its own VSync boundary, including silent frames.
 	if (!Netplay::IsActive())
-		ApplyNA228AppMode(false);
+		ApplyNA228OfflineModes();
 
 	// Last, so a replaying input recording supplies the local player's input.
 	Netplay::OnVSync();

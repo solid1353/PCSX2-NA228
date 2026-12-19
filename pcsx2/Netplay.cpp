@@ -3361,15 +3361,23 @@ namespace Netplay
 		return s_internal != nullptr;
 	}
 
+	void WriteMatchSettings(std::span<u8> ram)
+	{
+		if (const u8* field = NA228Detection::WriteAppMode(ram, s_app_mode))
+			RollbackRAM::Mark(field, 4);
+		// Making the starting state still needs the offline player-mode dialog.
+		if (const u8* field = NA228Detection::WriteOnlineMode(ram, !s_making_state))
+			RollbackRAM::Mark(field, 4);
+		if (const u8* field = NA228Detection::WriteLaunchControls(ram, s_match_controls))
+			RollbackRAM::Mark(field, s_match_controls.size());
+	}
+
 	static void WriteHeaderFields()
 	{
 		const std::span<u8> ram(eeMem->Main, Ps2MemSize::MainRam);
-		if (const u8* field = NA228Detection::WriteAppMode(ram, s_app_mode))
-			RollbackRAM::Mark(field, 4);
+		WriteMatchSettings(ram);
 		if (const u8* field = NA228Detection::WritePlayerNames(ram, s_player_names))
 			RollbackRAM::Mark(field, s_player_names.size());
-		if (const u8* field = NA228Detection::WriteLaunchControls(ram, s_match_controls))
-			RollbackRAM::Mark(field, s_match_controls.size());
 	}
 
 	bool UseIdleSchedule()
@@ -3479,8 +3487,7 @@ namespace Netplay
 		}
 		if (IsActive() && s_phase == Phase::Playing)
 		{
-			// The app mode, players' names, and controls, at the same VSyncs on both PCs, which find 228.BIN loaded
-			// at the same VSyncs, so their games stay alike.
+			// Both peers must refresh the session settings and names at the same VSync when 228.BIN reloads.
 			WriteHeaderFields();
 			if (s_replay)
 				ReplayFrame();
@@ -3494,11 +3501,6 @@ namespace Netplay
 	const std::string& GetStartState()
 	{
 		return s_config.state_path;
-	}
-
-	bool UsesAppMode()
-	{
-		return s_app_mode;
 	}
 
 	void OnVMStarted()
@@ -3832,12 +3834,6 @@ namespace Netplay
 	bool IsHost()
 	{
 		return s_config.host;
-	}
-
-	void WriteMatchControls(std::span<u8> ram)
-	{
-		if (const u8* field = NA228Detection::WriteLaunchControls(ram, s_match_controls))
-			RollbackRAM::Mark(field, s_match_controls.size());
 	}
 
 	bool CanPause()

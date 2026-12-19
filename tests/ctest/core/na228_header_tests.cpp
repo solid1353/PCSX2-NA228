@@ -76,6 +76,46 @@ TEST_F(LaunchLanguageTest, WritesNothingBefore228BinLoadsOrWithoutALanguage)
 	EXPECT_EQ(Get32(ram, BASE + 0x2c), 0u);
 }
 
+TEST(SessionModeTest, OnlineModeFollowsTheSessionAndPreservesAppModeAndControls)
+{
+	std::vector<uint8_t> ram = LoadedRam();
+	Put32(ram, BASE + 0x84, 0x010b0a09);
+	Put32(ram, BASE + 0x88, 0xffffffff);
+	Put32(ram, BASE + 0x8c, 0x12345678);
+
+	// A standalone match and an offline app launch have opposite flag pairs.
+	EXPECT_EQ(NA228Detection::WriteOnlineMode(ram, true), ram.data() + BASE + 0x88);
+	EXPECT_EQ(NA228Detection::WriteOnlineMode(ram, true), nullptr);
+	EXPECT_EQ(Get32(ram, BASE + 0x54), 0u);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 1u);
+	EXPECT_EQ(NA228Detection::WriteAppMode(ram, true), ram.data() + BASE + 0x54);
+	EXPECT_EQ(NA228Detection::WriteAppMode(ram, true), nullptr);
+	EXPECT_EQ(NA228Detection::WriteOnlineMode(ram, false), ram.data() + BASE + 0x88);
+	EXPECT_EQ(Get32(ram, BASE + 0x54), 1u);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 0u);
+
+	// Restore the online flag after the game reloads its header.
+	NA228Detection::WriteOnlineMode(ram, true);
+	EXPECT_EQ(Get32(ram, BASE + 0x54), 1u);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 1u);
+	EXPECT_EQ(Get32(ram, BASE + 0x84), 0x010b0a09u);
+	EXPECT_EQ(Get32(ram, BASE + 0x8c), 0x12345678u);
+}
+
+TEST(SessionModeTest, OnlineModeRequiresALoadedHeaderAndTheWholeWord)
+{
+	std::vector<uint8_t> ram = LoadedRam();
+	Put32(ram, BASE + 0x88, 0xabcdef01);
+	EXPECT_EQ(NA228Detection::WriteOnlineMode(std::span(ram).first(BASE + 0x8b), false), nullptr);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 0xabcdef01u);
+	NA228Detection::WriteOnlineMode(std::span(ram).first(BASE + 0x8c), false);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 0u);
+
+	Put32(ram, BASE + 0x20, 0);
+	EXPECT_EQ(NA228Detection::WriteOnlineMode(ram, true), nullptr);
+	EXPECT_EQ(Get32(ram, BASE + 0x88), 0u);
+}
+
 TEST(PlayerNamesTest, KeepsWhatTheGameDrawsAsLatin1AndCutsEachTo16Bytes)
 {
 	// "João" keeps its ã, "Zoë" loses the ë the game can't draw, and a long name stops at 16 bytes.

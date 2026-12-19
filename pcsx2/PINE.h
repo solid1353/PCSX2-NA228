@@ -111,16 +111,17 @@ namespace PINEServer
 		class OverrideState
 		{
 		public:
-			bool SetStates(std::span<const PadStateRecord> states);
+			bool SetStates(std::span<const PadStateRecord> states, u64 owner = 0);
 			std::vector<PadStateSnapshot> Capture(std::span<const PadStateRecord> states) const;
 			std::vector<u8> Restore(std::span<const PadStateSnapshot> states);
-			std::vector<u8> Release(std::span<const u8> slots);
+			std::vector<u8> Release(std::span<const u8> slots, u64 owner = 0);
 			bool HasAny() const;
 			bool IsControlled(u8 slot) const;
 			std::optional<PadStateBytes> GetState(u8 slot) const;
 
 		private:
 			std::array<std::optional<PadStateBytes>, MAX_UNIFIED_SLOTS> m_states;
+			std::array<u64, MAX_UNIFIED_SLOTS> m_owners{};
 		};
 
 		const PadStateBytes& GetNeutralPadState();
@@ -132,7 +133,7 @@ namespace PINEServer
 		std::optional<ParsedSlotRequest> ParseSlotRequest(std::span<const u8> payload, bool allow_empty);
 
 		void ApplyOverridesAfterInputPoll();
-		void OnClientDisconnected();
+		void OnClientDisconnected(u64 owner);
 		void OnVMReset();
 		void OnVMShutdown();
 		void OnVMPaused(u32 frame_count, bool frame_advance_completed);
@@ -200,12 +201,12 @@ namespace PINEServer
 		std::optional<ParsedFileCaptureRequest> ParseFileCaptureRequest(std::span<const u8> payload, std::string_view extension = {});
 		std::optional<ParsedGSDumpRequest> ParseGSDumpRequest(std::span<const u8> payload);
 		bool QueryStatusFromServer(ReplayStatus* status);
-		bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket);
+		bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket, u64 owner);
 		bool WaitForStepFromServer(const StepTicket& ticket, ReplayStepResult* result);
 		bool SaveScreenshotFromServer(std::string path);
 		bool QueueGSDumpFromServer(std::string path, u32 frame_count);
 		bool RequestShutdownFromServer();
-		void OnClientDisconnected();
+		void OnClientDisconnected(u64 owner);
 		void OnVMReset();
 		void OnVMShutdown();
 		void OnVMPaused(u32 vblank, bool frame_advance_completed);

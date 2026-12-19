@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "CDVD/CDVD.h"
 #include "DebugTools/Breakpoints.h"
+#include "PINEDebugger.h"
 #include "Elfheader.h"
 #include "GS.h"
 #include "Host.h"
@@ -1501,6 +1502,12 @@ bool COP2IsQOP(u32 code)
 }
 
 
+static void CheckPINEBreakpoint()
+{
+	if (PINEServer::Debugger::Check(BREAKPOINT_EE))
+		recExitExecution();
+}
+
 void dynarecCheckBreakpoint()
 {
 	u32 pc = cpuRegs.pc;
@@ -1678,7 +1685,13 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			xFastCall((void*)CaptureScript::Runtime::OnHook);
 		}
 
-		if(encodeBreakpoint() || encodeMemcheck())
+		if (PINEServer::Debugger::Active(BREAKPOINT_EE) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_EE, pc))
+		{
+			iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+			xFastCall((void*)CheckPINEBreakpoint);
+		}
+
+		if (encodeBreakpoint() || encodeMemcheck())
 			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_EE);
 	}
 	else
@@ -2400,7 +2413,8 @@ static void recRecompile(const u32 startpc)
 	while (1)
 	{
 		// stop before breakpoints
-		if (isBreakpointNeeded(i) != 0 || isMemcheckNeeded(i) != 0)
+		if (isBreakpointNeeded(i) != 0 || isMemcheckNeeded(i) != 0 ||
+			(i != startpc && PINEServer::Debugger::Active(BREAKPOINT_EE) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_EE, i)))
 		{
 			s_nEndBlock = i;
 			break;
@@ -2684,7 +2698,8 @@ StartRecomp:
 	memory_protect_recompiled_code(startpc, (codeEnd - startpc) >> 2);
 
 	// Skip Recompilation if sceMpegIsEnd Pattern detected
-	const bool doRecompilation = !skipMPEG_By_Pattern(startpc) && !recSkipTimeoutLoop(timeout_reg, is_timeout_loop);
+	const bool doRecompilation = PINEServer::Debugger::Active(BREAKPOINT_EE) ||
+		(!skipMPEG_By_Pattern(startpc) && !recSkipTimeoutLoop(timeout_reg, is_timeout_loop));
 
 	if (doRecompilation)
 	{

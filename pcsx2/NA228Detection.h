@@ -40,8 +40,12 @@ namespace NA228Detection
 	// Callers skip it in netplay, which writes its own names. Same span rules as Detect.
 	void ApplyLaunchOptions(std::span<uint8_t> ram);
 
+	// Both mode writers return the changed word for rollback tracking, or null if nothing was written.
 	// The app-mode word is independent of the language. A standalone launch also clears an app state's word.
 	uint8_t* WriteAppMode(std::span<uint8_t> ram, bool app_mode);
+
+	// The online flag at +0x88 applies to live matches and their replays, independently of the launcher.
+	uint8_t* WriteOnlineMode(std::span<uint8_t> ram, bool online_mode);
 
 	// Both names, given in UTF-8, as the game's bytes: Latin-1, keeping only what the game's font draws, A to Z, a to z,
 	// 0 to 9, space, the 32 ASCII punctuation marks and ÀÁÂÃÇÉÊÍÓÔÕÚÜ àáâãçéêíóôõúü, each cut to 16 bytes.

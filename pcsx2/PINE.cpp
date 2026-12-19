@@ -19,6 +19,7 @@
 #include "Recording/PadData.h"
 #include "SaveState.h"
 #include "PINE.h"
+#include "PINEDebugger.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadDualshock2.h"
 #include "SIO/Sio.h"
@@ -61,6 +62,7 @@
 #include <WinSock2.h>
 #else
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #define read_portable(a, b, c) (recv(a, b, c, 0))
@@ -124,6 +126,7 @@ namespace PINEServer
 		struct StepState
 		{
 			u64 sequence = 0;
+			u64 owner = 0;
 			StepStatus status = StepStatus::Idle;
 			StepExecutionMode mode = StepExecutionMode::PausedFrameAdvance;
 			u32 start_frame = 0;
@@ -209,7 +212,7 @@ namespace PINEServer
 			return captured_frame + 1;
 		}
 
-		bool OverrideState::SetStates(const std::span<const PadStateRecord> states)
+		bool OverrideState::SetStates(const std::span<const PadStateRecord> states, u64 owner)
 		{
 			if (states.empty() || states.size() > MAX_UNIFIED_SLOTS)
 				return false;
@@ -217,13 +220,17 @@ namespace PINEServer
 			std::array<bool, MAX_UNIFIED_SLOTS> seen = {};
 			for (const PadStateRecord& record : states)
 			{
-				if (record.slot >= MAX_UNIFIED_SLOTS || seen[record.slot])
+				if (record.slot >= MAX_UNIFIED_SLOTS || seen[record.slot] ||
+					(IsControlled(record.slot) && m_owners[record.slot] != owner))
 					return false;
 				seen[record.slot] = true;
 			}
 
 			for (const PadStateRecord& record : states)
+			{
 				m_states[record.slot] = record.state;
+				m_owners[record.slot] = owner;
+			}
 			return true;
 		}
 
@@ -251,35 +258,33 @@ namespace PINEServer
 				else if (m_states[snapshot.slot].has_value())
 				{
 					m_states[snapshot.slot].reset();
+					m_owners[snapshot.slot] = 0;
 					released.push_back(snapshot.slot);
 				}
 			}
 			return released;
 		}
 
-		std::vector<u8> OverrideState::Release(const std::span<const u8> slots)
+		std::vector<u8> OverrideState::Release(const std::span<const u8> slots, u64 owner)
 		{
 			std::vector<u8> released;
-			if (slots.empty())
-			{
-				for (u8 slot = 0; slot < m_states.size(); slot++)
-				{
-					if (m_states[slot].has_value())
-					{
-						released.push_back(slot);
-						m_states[slot].reset();
-					}
-				}
-				return released;
-			}
-
-			for (const u8 slot : slots)
-			{
-				if (slot < m_states.size() && m_states[slot].has_value())
+			const auto release = [&](u8 slot) {
+				if (IsControlled(slot) && (!owner || m_owners[slot] == owner))
 				{
 					released.push_back(slot);
 					m_states[slot].reset();
+					m_owners[slot] = 0;
 				}
+			};
+			if (slots.empty())
+			{
+				for (u8 slot = 0; slot < m_states.size(); slot++)
+					release(slot);
+			}
+			else
+			{
+				for (u8 slot : slots)
+					release(slot);
 			}
 			return released;
 		}
@@ -424,14 +429,14 @@ namespace PINEServer
 			}
 		}
 
-		static std::vector<u8> ClearOverridesAndAbortStep()
+		static std::vector<u8> ClearOverridesAndAbortStep(u64 owner)
 		{
 			std::vector<u8> released;
 			{
 				std::unique_lock lock(s_mutex);
-				released = s_overrides.Release(std::span<const u8>());
-				s_has_overrides.store(false, std::memory_order_release);
-				if (IsStepInProgress(s_step.status))
+				released = s_overrides.Release({}, owner);
+				s_has_overrides.store(s_overrides.HasAny(), std::memory_order_release);
+				if (IsStepInProgress(s_step.status) && (!owner || s_step.owner == owner))
 				{
 					s_step.status = StepStatus::Aborted;
 					s_step.running_frames.reset();
@@ -442,9 +447,9 @@ namespace PINEServer
 			return released;
 		}
 
-		static void ClearOverridesAndNeutralizeOnCPUThread()
+		static void ClearOverridesAndNeutralizeOnCPUThread(u64 owner = 0)
 		{
-			const std::vector<u8> released = ClearOverridesAndAbortStep();
+			const std::vector<u8> released = ClearOverridesAndAbortStep(owner);
 			NeutralizeSlots(released);
 		}
 
@@ -459,22 +464,15 @@ namespace PINEServer
 			return std::ranges::all_of(states, [](const PadStateRecord& record) { return IsUsablePadSlot(record.slot); });
 		}
 
-		static bool InstallStatesOnCPUThread(const std::span<const PadStateRecord> states, const bool require_paused)
+		static bool InstallStatesOnCPUThread(const std::span<const PadStateRecord> states, u64 owner)
 		{
-			if (!ValidateStateOperation(states, require_paused))
-			{
-				ClearOverridesAndNeutralizeOnCPUThread();
+			if (!ValidateStateOperation(states, false))
 				return false;
-			}
 
 			{
-				std::unique_lock lock(s_mutex);
-				if (!s_overrides.SetStates(states))
-				{
-					lock.unlock();
-					ClearOverridesAndNeutralizeOnCPUThread();
+				std::lock_guard lock(s_mutex);
+				if (!s_overrides.SetStates(states, owner))
 					return false;
-				}
 				s_has_overrides.store(true, std::memory_order_release);
 			}
 
@@ -483,10 +481,10 @@ namespace PINEServer
 			return true;
 		}
 
-		static bool SetStatesFromServer(const std::span<const PadStateRecord> states)
+		static bool SetStatesFromServer(const std::span<const PadStateRecord> states, u64 owner)
 		{
 			bool success = false;
-			Host::RunOnCPUThread([&success, states]() { success = InstallStatesOnCPUThread(states, false); }, true);
+			Host::RunOnCPUThread([&success, states, owner]() { success = InstallStatesOnCPUThread(states, owner); }, true);
 			return success;
 		}
 
@@ -495,23 +493,17 @@ namespace PINEServer
 			u64 sequence;
 		};
 
-		static bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket)
+		static bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket, u64 owner)
 		{
 			bool success = false;
 			Host::RunOnCPUThread(
-				[&request, ticket, &success]() {
+				[&request, ticket, &success, owner]() {
 					if (!ValidateStateOperation(request.states, false))
-					{
-						ClearOverridesAndNeutralizeOnCPUThread();
 						return;
-					}
 
 					const VMState vm_state = VMManager::GetState();
 					if (vm_state != VMState::Running && vm_state != VMState::Paused)
-					{
-						ClearOverridesAndNeutralizeOnCPUThread();
 						return;
-					}
 					const StepExecutionMode mode = (vm_state == VMState::Running) ?
 				                                       StepExecutionMode::Running :
 				                                       StepExecutionMode::PausedFrameAdvance;
@@ -519,20 +511,14 @@ namespace PINEServer
 					{
 						std::unique_lock lock(s_mutex);
 						if (IsStepInProgress(s_step.status))
-						{
-							lock.unlock();
-							ClearOverridesAndNeutralizeOnCPUThread();
 							return;
-						}
-						s_step.previous_states = s_overrides.Capture(request.states);
-						if (!s_overrides.SetStates(request.states))
-						{
-							lock.unlock();
-							ClearOverridesAndNeutralizeOnCPUThread();
+						auto previous = s_overrides.Capture(request.states);
+						if (!s_overrides.SetStates(request.states, owner))
 							return;
-						}
+						s_step.previous_states = std::move(previous);
 						s_has_overrides.store(true, std::memory_order_release);
 						s_step.sequence++;
+						s_step.owner = owner;
 						s_step.status = StepStatus::Pending;
 						s_step.mode = mode;
 						s_step.start_frame = g_FrameCount;
@@ -551,10 +537,7 @@ namespace PINEServer
 
 						VMManager::FrameAdvance(request.frame_count);
 						if (VMManager::GetState() != VMState::Running)
-						{
-							ClearOverridesAndNeutralizeOnCPUThread();
 							return;
-						}
 					}
 					success = true;
 				},
@@ -592,10 +575,7 @@ namespace PINEServer
 				[slots, readback, &success]() {
 					if (!VMManager::HasValidVM() || !IsAgentControlAllowedForCurrentInputRecording() ||
 						!std::ranges::all_of(slots, [](const u8 slot) { return IsUsablePadSlot(slot); }))
-					{
-						ClearOverridesAndNeutralizeOnCPUThread();
 						return;
-					}
 
 					ApplyOverridesAfterInputPoll();
 					readback->clear();
@@ -617,21 +597,18 @@ namespace PINEServer
 			return success;
 		}
 
-		static bool ReleaseFromServer(const std::span<const u8> slots)
+		static bool ReleaseFromServer(const std::span<const u8> slots, u64 owner)
 		{
 			bool success = false;
 			Host::RunOnCPUThread(
-				[slots, &success]() {
+				[slots, &success, owner]() {
 					if (!IsAgentControlAllowedForCurrentInputRecording())
-					{
-						ClearOverridesAndNeutralizeOnCPUThread();
 						return;
-					}
 
 					std::vector<u8> released;
 					{
 						std::unique_lock lock(s_mutex);
-						released = s_overrides.Release(slots);
+						released = s_overrides.Release(slots, owner);
 						s_has_overrides.store(s_overrides.HasAny(), std::memory_order_release);
 					}
 					NeutralizeSlots(released);
@@ -641,9 +618,9 @@ namespace PINEServer
 			return success;
 		}
 
-		static void HandleCommandError()
+		static void HandleCommandError(u64 owner)
 		{
-			Host::RunOnCPUThread([]() { ClearOverridesAndNeutralizeOnCPUThread(); }, true);
+			Host::RunOnCPUThread([owner]() { ClearOverridesAndNeutralizeOnCPUThread(owner); }, true);
 		}
 
 		void ApplyOverridesAfterInputPoll()
@@ -730,13 +707,12 @@ namespace PINEServer
 			}
 		}
 
-		void OnClientDisconnected()
+		void OnClientDisconnected(u64 owner)
 		{
-			std::vector<u8> released = ClearOverridesAndAbortStep();
-			if (!released.empty())
-			{
-				Host::RunOnCPUThread([released = std::move(released)]() { NeutralizeSlots(released); });
-			}
+			// Release and neutralize together. A delayed cleanup must never overwrite
+			// an override acquired by a subsequent connection.
+			if (s_has_overrides.load(std::memory_order_acquire))
+				Host::RunOnCPUThread([owner]() { ClearOverridesAndNeutralizeOnCPUThread(owner); });
 		}
 
 		void OnVMReset()
@@ -768,8 +744,8 @@ namespace PINEServer
 					s_step.status = StepStatus::Aborted;
 					s_step.running_frames.reset();
 					s_step.previous_states.clear();
-					released = s_overrides.Release(std::span<const u8>());
-					s_has_overrides.store(false, std::memory_order_release);
+					released = s_overrides.Release({}, s_step.owner);
+					s_has_overrides.store(s_overrides.HasAny(), std::memory_order_release);
 					s_step_condition.notify_all();
 				}
 			}
@@ -869,6 +845,7 @@ namespace PINEServer
 		struct StepState
 		{
 			u64 sequence = 0;
+			u64 owner = 0;
 			StepStatus status = StepStatus::Idle;
 			u32 requested_vblanks = 0;
 			ReplayStepResult result = {};
@@ -974,21 +951,21 @@ namespace PINEServer
 			return success;
 		}
 
-		static void AbortStep()
+		static void AbortStep(u64 owner = 0)
 		{
 			std::unique_lock lock(s_mutex);
-			if (s_step.status == StepStatus::Pending)
+			if (s_step.status == StepStatus::Pending && (!owner || s_step.owner == owner))
 			{
 				s_step.status = StepStatus::Aborted;
 				s_step_condition.notify_all();
 			}
 		}
 
-		bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket)
+		bool StartStepFromServer(const ParsedStepRequest& request, StepTicket* ticket, u64 owner)
 		{
 			bool success = false;
 			Host::RunOnCPUThread(
-				[&request, ticket, &success]() {
+				[&request, ticket, &success, owner]() {
 					if (!VMManager::HasValidVM() || VMManager::GetState() != VMState::Paused ||
 						!IsCurrentInputRecordingReadOnlyReplay())
 					{
@@ -1006,6 +983,7 @@ namespace PINEServer
 							return;
 
 						s_step.sequence++;
+						s_step.owner = owner;
 						s_step.status = StepStatus::Pending;
 						s_step.requested_vblanks = request.vblank_count;
 						s_step.result = {replay_frame, replay_frame, g_FrameCount, g_FrameCount};
@@ -1128,9 +1106,9 @@ namespace PINEServer
 			s_step_condition.notify_all();
 		}
 
-		void OnClientDisconnected()
+		void OnClientDisconnected(u64 owner)
 		{
-			AbortStep();
+			AbortStep(owner);
 		}
 
 		void OnVMReset()
@@ -1159,11 +1137,13 @@ namespace PINEServer
 	static constexpr Socket NO_SOCKET = -1;
 #endif
 	static Socket s_sock = NO_SOCKET;
+	static thread_local Socket s_client_socket = NO_SOCKET;
 
 	// PCSX2-NA228 serves several clients at once, each on its own thread, so the NA2.28 app can follow a match while a
 	// test script plays it; the commands themselves run one at a time.
 	struct Client
 	{
+		u64 id;
 		Socket socket = NO_SOCKET;
 		std::thread thread;
 		std::atomic<bool> done{false};
@@ -1293,7 +1273,7 @@ namespace PINEServer
 	 * return value: IPCBuffer containing a buffer with the result
 	 *               of the command and its size.
 	 */
-	static IPCBuffer ParseCommand(std::span<u8> buf, std::vector<u8>& ret_buffer, u32 buf_size);
+	static IPCBuffer ParseCommand(std::span<u8> buf, std::vector<u8>& ret_buffer, u32 buf_size, u64 owner);
 
 	/**
 	 * Formats an IPC buffer
@@ -1497,9 +1477,29 @@ void PINEServer::MainLoop()
 			}
 		}
 		Client* client = s_clients.emplace_back(std::make_unique<Client>()).get();
+		static u64 next_client_id = 0;
+		client->id = ++next_client_id;
 		client->socket = socket;
 		client->thread = std::thread(&PINEServer::ClientLoop, client);
 	}
+}
+
+bool PINEServer::ClientConnected()
+{
+	if (s_end.load(std::memory_order_acquire))
+		return false;
+	// Only the client thread reads this socket. Peek without consuming a
+	// pipelined request while waiting for an emulation-thread stop.
+#ifdef _WIN32
+	WSAPOLLFD fd{s_client_socket, POLLRDNORM, 0};
+	const int ready = WSAPoll(&fd, 1, 0);
+#else
+	pollfd fd{s_client_socket, POLLIN, 0};
+	const int ready = poll(&fd, 1, 0);
+#endif
+	char byte;
+	return ready == 0 || (ready > 0 && !(fd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+		recv(s_client_socket, &byte, 1, MSG_PEEK) > 0);
 }
 
 void PINEServer::ClientLoop(Client* client)
@@ -1509,10 +1509,12 @@ void PINEServer::ClientLoop(Client* client)
 	std::vector<u8> ret_buffer(MAX_IPC_RETURN_SIZE);
 	std::vector<u8> ipc_buffer(MAX_IPC_SIZE);
 	const Socket socket = client->socket;
+	s_client_socket = socket;
 	const auto disconnect = [client]() {
 		// An agent's pad overrides and a replay's analysis end with the client that set them.
-		AgentControl::OnClientDisconnected();
-		ReplayAnalysis::OnClientDisconnected();
+		AgentControl::OnClientDisconnected(client->id);
+		ReplayAnalysis::OnClientDisconnected(client->id);
+		Debugger::OnClientDisconnected(client->id);
 		Console.WriteLn("PINE: Client disconnected.");
 		client->done.store(true, std::memory_order_release);
 	};
@@ -1529,7 +1531,7 @@ void PINEServer::ClientLoop(Client* client)
 		// socket datagram splittage, we continue to read
 		while (receive_length < end_length)
 		{
-			const auto tmp_length = read_portable(socket, &ipc_buffer_span[receive_length], MAX_IPC_SIZE - receive_length);
+			const auto tmp_length = read_portable(socket, &ipc_buffer_span[receive_length], end_length - receive_length);
 
 			// the client is gone when an error happens
 			if (tmp_length <= 0)
@@ -1543,29 +1545,25 @@ void PINEServer::ClientLoop(Client* client)
 				end_length = FromSpan<u32>(ipc_buffer_span, 0);
 				// we'd like to avoid a client trying to do OOB
 				if (end_length > MAX_IPC_SIZE || end_length < 4)
-				{
-					receive_length = 0;
-					break;
-				}
+					return disconnect();
 			}
 		}
 		PINEServer::IPCBuffer res;
 
-		// we remove 4 bytes to get the message size out of the IPC command
-		// size in ParseCommand.
-		// also, if we got a failed command, let's reset the state so we don't
-		// end up deadlocking by getting out of sync, eg when a client
-		// disconnects
-		if (receive_length != 0)
 		{
-			{
-				std::lock_guard lock(s_command_mutex);
-				res = ParseCommand(ipc_buffer_span.subspan(4), ret_buffer, (u32)end_length - 4);
-			}
-
-			// the client is gone if we cannot send back our answer
-			if (write_portable(socket, res.buffer.data(), res.size) < 0)
+			std::lock_guard lock(s_command_mutex);
+			if (s_end.load(std::memory_order_acquire))
 				return disconnect();
+			res = ParseCommand(ipc_buffer_span.subspan(4), ret_buffer, static_cast<u32>(end_length) - 4, client->id);
+		}
+
+		// A full debugger context or point list may span several writes.
+		for (int sent = 0; sent < res.size;)
+		{
+			const auto n = write_portable(socket, res.buffer.data() + sent, res.size - sent);
+			if (n <= 0)
+				return disconnect();
+			sent += static_cast<int>(n);
 		}
 	}
 	disconnect();
@@ -1686,7 +1684,7 @@ static bool RunVideoCaptureCommandFromServer(std::function<bool()> command)
 	return success;
 }
 
-PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8>& ret_buffer, u32 buf_size)
+PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8>& ret_buffer, u32 buf_size, u64 owner)
 {
 	u32 ret_cnt = 5;
 	u32 buf_cnt = 0;
@@ -1695,7 +1693,19 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 	{
 		if (!SafetyChecks(buf_cnt, 1, ret_cnt, 0, buf_size)) [[unlikely]]
 			return IPCBuffer{5, MakeFailIPC(ret_buffer)};
-		buf_cnt++;
+		const u8 opcode = buf[buf_cnt++];
+		if (opcode >= 0x22 && opcode <= 0x2a)
+		{
+			u32 consumed;
+			std::vector<u8> reply;
+			if (!Debugger::Command(owner, opcode, buf.subspan(buf_cnt, buf_size - buf_cnt), consumed, reply) ||
+				!SafetyChecks(buf_cnt, consumed, ret_cnt, static_cast<int>(reply.size()), buf_size))
+				return IPCBuffer{5, MakeFailIPC(ret_buffer)};
+			std::memcpy(&ret_buffer[ret_cnt], reply.data(), reply.size());
+			ret_cnt += static_cast<u32>(reply.size());
+			buf_cnt += consumed;
+			continue;
+		}
 		// example IPC messages: MsgRead/Write
 		// refer to the client doc for more info on the format
 		//         IPC Message event (1 byte)
@@ -1707,7 +1717,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 		//        |  return value (VLE)
 		//        |  |
 		// reply: XX ZZ ZZ ZZ ZZ
-		switch ((IPCCommand)buf[buf_cnt - 1])
+		switch (static_cast<IPCCommand>(opcode))
 		{
 			case MsgRead8:
 			{
@@ -2013,9 +2023,9 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				const std::optional<AgentControl::ParsedStateRequest> request =
 					AgentControl::ParseStateRequest(buf.subspan(buf_cnt, buf_size - buf_cnt));
 				if (!request.has_value() || !SafetyChecks(buf_cnt, static_cast<int>(request->bytes_consumed), ret_cnt, 1, buf_size) ||
-					!AgentControl::SetStatesFromServer(request->states)) [[unlikely]]
+					!AgentControl::SetStatesFromServer(request->states, owner)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
@@ -2031,14 +2041,14 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				if (!request.has_value() || !SafetyChecks(buf_cnt, static_cast<int>(request->bytes_consumed),
 												ret_cnt, 9, buf_size)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
 				AgentControl::StepTicket ticket;
-				if (!AgentControl::StartStepFromServer(request.value(), &ticket)) [[unlikely]]
+				if (!AgentControl::StartStepFromServer(request.value(), &ticket, owner)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
@@ -2046,7 +2056,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				u32 end_frame;
 				if (!AgentControl::WaitForStepFromServer(ticket, &start_frame, &end_frame)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
@@ -2069,14 +2079,14 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				if (!request.has_value() || !SafetyChecks(buf_cnt, static_cast<int>(request->bytes_consumed),
 												ret_cnt, reply_size, buf_size)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
 				std::vector<AgentControl::PadStateReadback> readback;
 				if (!AgentControl::ReadStatesFromServer(request->slots, &readback)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
@@ -2101,9 +2111,9 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				const std::optional<AgentControl::ParsedSlotRequest> request =
 					AgentControl::ParseSlotRequest(buf.subspan(buf_cnt, buf_size - buf_cnt), true);
 				if (!request.has_value() || !SafetyChecks(buf_cnt, static_cast<int>(request->bytes_consumed), ret_cnt, 1, buf_size) ||
-					!AgentControl::ReleaseFromServer(request->slots)) [[unlikely]]
+					!AgentControl::ReleaseFromServer(request->slots, owner)) [[unlikely]]
 				{
-					AgentControl::HandleCommandError();
+					AgentControl::HandleCommandError(owner);
 					goto error;
 				}
 
@@ -2140,7 +2150,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 					goto error;
 
 				ReplayAnalysis::StepTicket ticket;
-				if (!ReplayAnalysis::StartStepFromServer(request.value(), &ticket))
+				if (!ReplayAnalysis::StartStepFromServer(request.value(), &ticket, owner))
 					goto error;
 
 				ReplayAnalysis::ReplayStepResult result;

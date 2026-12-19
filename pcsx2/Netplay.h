@@ -240,8 +240,8 @@ namespace Netplay
 	/// The savestate the session's VM loads right after it starts, in place of running from power-on, or empty.
 	const std::string& GetStartState();
 
-	/// The game mode agreed before boot or read from the recording. Also used when reloading an ended replay.
-	bool UsesAppMode();
+	/// Writes the session modes and controls on state load (including replay restart) and at every emulated VSync.
+	void WriteMatchSettings(std::span<u8> ram);
 
 	/// Runs once the session's VM has started, and loaded the match's state if it starts from one, before it runs.
 	void OnVMStarted();
@@ -315,9 +315,6 @@ namespace Netplay
 
 	/// Whether this PC is the host (P1) in the configured netplay session.
 	bool IsHost();
-
-	/// Writes the agreed/replayed 24-byte control pair into 228.BIN's header if loaded.
-	void WriteMatchControls(std::span<u8> ram);
 
 	/// Whether the game may pause: outside a session, in a replay, or while a state is made. A live match never
 	/// pauses, since the other PC would wait, and end the match after 10 seconds; nor does a game that closes for the

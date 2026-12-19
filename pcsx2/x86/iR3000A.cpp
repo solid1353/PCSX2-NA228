@@ -30,6 +30,7 @@
 #include "common/Perf.h"
 #include "common/ScopedGuard.h"
 #include "DebugTools/Breakpoints.h"
+#include "PINEDebugger.h"
 
 //#define DUMP_BLOCKS 1
 //#define TRACE_BLOCKS 1
@@ -1428,6 +1429,14 @@ void rpsxBREAK()
 	//if (!psxbranch) psxbranch = 2;
 }
 
+static bool CheckPINEBreakpoint()
+{
+	if (!PINEServer::Debugger::Check(BREAKPOINT_IOP))
+		return false;
+	Cpu->ExitExecution();
+	return true;
+}
+
 static bool psxDynarecCheckBreakpoint()
 {
 	u32 pc = psxRegs.pc;
@@ -1623,7 +1632,15 @@ void psxRecompileNextInstruction(bool delayslot, bool swapped_delayslot)
 
 	if (!delayslot)
 	{
-		if(psxEncodeBreakpoint() || psxEncodeMemcheck())
+		if (PINEServer::Debugger::Active(BREAKPOINT_IOP) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_IOP, psxpc))
+		{
+			_psxFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+			xFastCall((void*)CheckPINEBreakpoint);
+			xTEST(al, al);
+			xJNZ(iopExitRecompiledCode);
+		}
+
+		if (psxEncodeBreakpoint() || psxEncodeMemcheck())
 			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_IOP);
 	}
 	else
@@ -1798,14 +1815,15 @@ static void iopRecRecompile(const u32 startpc)
 	s_nEndBlock = 0xffffffff;
 	s_branchTo = -1;
 
-	// Where a block ends depends on nothing but its own code: its length decides the cycle a hardware access inside
+	// Outside debugging a block ends based only on its own code. Its length decides the cycle a hardware access inside
 	// it sees and where the IOP can stop, so it must be the same whatever was compiled before it. A block that runs
 	// into the start of another compiled one goes on through that code, and the two overlap.
 	while (1)
 	{
-		if (i - startpc >= IOP_BLOCK_CUT)
+		if (i - startpc >= IOP_BLOCK_CUT ||
+			(i != startpc && PINEServer::Debugger::Active(BREAKPOINT_IOP) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_IOP, i)))
 		{
-			// End here and link to the next instruction.
+			// Commit preceding cycles before any debugger check in the next block.
 			link_next_block = 1;
 			s_nEndBlock = i;
 			break;
@@ -1859,7 +1877,7 @@ static void iopRecRecompile(const u32 startpc)
 
 StartRecomp:
 
-	// At a split, i is the branch we inspected. At the length limit it
+	// At a split, i is the branch we inspected. At a length or debugger cut it
 	// is the first word we did not inspect. Analysis reads up to s_nEndBlock.
 	const u32 inspected_end = link_next_block ? i : std::max(s_nEndBlock, i + 4);
 	s_nBlockFF = false;

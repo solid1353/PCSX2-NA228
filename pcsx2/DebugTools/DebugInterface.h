@@ -92,6 +92,7 @@ public:
 	static bool getPauseOnEntry() { return m_pause_on_entry; }
 
 	static DebugInterface& get(BreakPointCpu cpu);
+	static u32 GetInstructionFlags(BreakPointCpu cpu, u32 op);
 	static const char* cpuName(BreakPointCpu cpu);
 	static const char* longCpuName(BreakPointCpu cpu);
 

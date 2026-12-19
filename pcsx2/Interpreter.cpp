@@ -8,6 +8,7 @@
 #include "Cache.h"
 
 #include "DebugTools/Breakpoints.h"
+#include "PINEDebugger.h"
 #include "Recording/CaptureScript.h"
 
 #include "common/FastJmp.h"
@@ -153,6 +154,12 @@ void intCheckMemcheck()
 
 static void execI()
 {
+	if (PINEServer::Debugger::Active(BREAKPOINT_EE) && !cpuRegs.branch && PINEServer::Debugger::Check(BREAKPOINT_EE)) [[unlikely]]
+	{
+		Cpu->ExitExecution();
+		return;
+	}
+
 	// execI is called for every instruction so it must remains as light as possible.
 	// If you enable the next define, Interpreter will be much slower (around
 	// ~4fps on 3.9GHz Haswell vs ~8fps (even 10fps on dev build))
