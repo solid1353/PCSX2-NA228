@@ -29,6 +29,7 @@
 #include "Netplay.h"
 #include "WaitingRoom.h"
 #include "PINE.h"
+#include "PINEDebugger.h"
 #include "NA228Widescreen.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
@@ -397,9 +398,14 @@ void VMManager::SetState(VMState state)
 			AccumulateSessionPlaytime();
 			PINEServer::AgentControl::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
 			PINEServer::ReplayAnalysis::OnVMPaused(g_FrameCount, s_frame_advance_count == 0);
+			PINEServer::Debugger::OnVMPaused();
+			// A breakpoint may interrupt an otherwise longer PINE frame advance.
+			if (PINEServer::Debugger::g_active_cpus)
+				s_frame_advance_count = 0;
 		}
 		else
 		{
+			PINEServer::Debugger::OnVMResumed();
 			FullscreenUI::OnVMResumed();
 			Host::OnVMResumed();
 			ResetResumeTimestamp();
@@ -1972,6 +1978,7 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 	ResetFrameAdvanceHotkeyState();
 	PINEServer::AgentControl::OnVMShutdown();
 	PINEServer::ReplayAnalysis::OnVMShutdown();
+	PINEServer::Debugger::Reset();
 
 	SetTimerResolutionIncreased(false);
 
@@ -2133,6 +2140,7 @@ void VMManager::Reset()
 	ResetFrameAdvanceHotkeyState();
 	PINEServer::AgentControl::OnVMReset();
 	PINEServer::ReplayAnalysis::OnVMReset();
+	PINEServer::Debugger::Reset();
 
 	// A netplay match is never reset: the other PC's game would run on without this one. A replay restarting is.
 	if (Netplay::IsActive() && !s_restarting_replay)
@@ -3940,6 +3948,7 @@ void VMManager::Internal::PollInputOnCPUThread()
 
 	PINEServer::ReplayAnalysis::OnInputFrameProcessed();
 	PINEServer::AgentControl::OnInputFrameProcessed();
+	PINEServer::Debugger::OnInputFrameProcessed();
 	CaptureScript::Runtime::ApplyInput();
 
 	// The game may reload 228.BIN. Restore the launcher's mode before this VSync's netplay checksum.

@@ -27,6 +27,7 @@
 #include "common/Path.h"
 #include "common/Perf.h"
 #include "DebugTools/Breakpoints.h"
+#include "PINEDebugger.h"
 
 //#define DUMP_BLOCKS 1
 //#define TRACE_BLOCKS 1
@@ -1324,6 +1325,14 @@ void rpsxBREAK()
 	//if (!psxbranch) psxbranch = 2;
 }
 
+static bool CheckPINEBreakpoint()
+{
+	if (!PINEServer::Debugger::Check(BREAKPOINT_IOP))
+		return false;
+	Cpu->ExitExecution();
+	return true;
+}
+
 static bool psxDynarecCheckBreakpoint()
 {
 	u32 pc = psxRegs.pc;
@@ -1519,7 +1528,15 @@ void psxRecompileNextInstruction(bool delayslot, bool swapped_delayslot)
 
 	if (!delayslot)
 	{
-		if(psxEncodeBreakpoint() || psxEncodeMemcheck())
+		if (PINEServer::Debugger::Active(BREAKPOINT_IOP) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_IOP, psxpc))
+		{
+			_psxFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+			xFastCall((void*)CheckPINEBreakpoint);
+			xTEST(al, al);
+			xJNZ(iopExitRecompiledCode);
+		}
+
+		if (psxEncodeBreakpoint() || psxEncodeMemcheck())
 			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_IOP);
 	}
 	else
@@ -1695,9 +1712,11 @@ static void iopRecRecompile(const u32 startpc)
 	while (1)
 	{
 		BASEBLOCK* pblock = PSX_GETBLOCK(i);
-		if (i != startpc && pblock->GetFnptr() != (uptr)iopJITCompile)
+		if (i != startpc && (pblock->GetFnptr() != (uptr)iopJITCompile ||
+			(PINEServer::Debugger::Active(BREAKPOINT_IOP) && PINEServer::Debugger::NeedsCheck(BREAKPOINT_IOP, i))))
 		{
-			// The next instruction is already compiled, end here and link to it.
+			// Stop before a compiled target or a possible debugging stop so
+			// the preceding instructions commit their cycles before the check.
 			link_next_block = 1;
 			s_nEndBlock = i;
 			break;

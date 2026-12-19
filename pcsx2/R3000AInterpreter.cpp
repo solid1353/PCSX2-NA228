@@ -8,6 +8,7 @@
 
 #include "R5900OpcodeTables.h"
 #include "DebugTools/Breakpoints.h"
+#include "PINEDebugger.h"
 #include "IopBios.h"
 #include "IopHw.h"
 
@@ -203,6 +204,18 @@ void psxCheckMemcheck()
 
 static __fi void execI()
 {
+	if (PINEServer::Debugger::Active(BREAKPOINT_IOP) && !iopIsDelaySlot && PINEServer::Debugger::Check(BREAKPOINT_IOP)) [[unlikely]]
+	{
+		branch2 = true;
+		Cpu->ExitExecution();
+		if (psxRegs.iopCycleEE > 0)
+		{
+			psxRegs.iopBreak += psxRegs.iopCycleEE;
+			psxRegs.iopCycleEE = 0;
+		}
+		return;
+	}
+
 	// This function is called for every instruction.
 	// Enabling the define below will probably, no, will cause the interpretor to be slower.
 //#define EXTRA_DEBUG

@@ -87,6 +87,7 @@ set(pcsx2Sources
 	IopIrq.cpp
 	IopMem.cpp
 	PINE.cpp
+	PINEDebugger.cpp
 	NA228ResourceMonitor.cpp
 	NA228UJFrame.cpp
 	NA228Detection.cpp
@@ -174,6 +175,7 @@ set(pcsx2Headers
 	IopMem.h
 	LayeredSettingsInterface.h
 	PINE.h
+	PINEDebugger.h
 	NA228ResourceMonitor.h
 	NA228UJFrame.h
 	NA228Detection.h
