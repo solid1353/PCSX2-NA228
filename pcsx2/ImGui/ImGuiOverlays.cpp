@@ -1301,7 +1301,7 @@ __ri void ImGuiManager::DrawNetplayOverlay(float& position_y, float scale, float
 {
 	static constexpr float STUTTER_WAIT_MS = 2.0f;
 
-	if (!Netplay::IsOverlayShown() || FullscreenUI::HasActiveWindow())
+	if (!Netplay::IsOverlayShown() || Netplay::IsReplaySession() || FullscreenUI::HasActiveWindow())
 		return;
 	const std::optional<Netplay::ConnectionStats> stats = Netplay::GetConnectionStats();
 	if (!stats.has_value())
