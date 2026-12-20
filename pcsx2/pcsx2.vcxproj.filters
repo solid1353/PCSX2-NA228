@@ -1391,6 +1391,9 @@
     <ClCompile Include="Netplay.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
+    <ClCompile Include="NetplayTiming.cpp">
+      <Filter>Misc</Filter>
+    </ClCompile>
     <ClCompile Include="WaitingRoom.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
@@ -2389,6 +2392,9 @@
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="Netplay.h">
+      <Filter>Misc</Filter>
+    </ClInclude>
+    <ClInclude Include="NetplayTiming.h">
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="WaitingRoom.h">

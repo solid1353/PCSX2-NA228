@@ -6,6 +6,7 @@
 #include "Input/InputManager.h"
 #include "Input/InputSource.h"
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "USB/USB.h"
@@ -1378,6 +1379,7 @@ void InputManager::EnqueueHostEvent(InputBindingKey key, float value)
 
 void InputManager::DrainHostEvents(bool defer_hotkeys)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::Poll);
 	std::vector<std::pair<InputBindingKey, float>> events;
 	{
 		std::lock_guard lock(s_host_event_mutex);
@@ -2175,6 +2177,7 @@ void InputManager::CloseSources()
 
 void InputManager::PollSources()
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::Poll);
 	for (u32 i = FIRST_EXTERNAL_INPUT_SOURCE; i < LAST_EXTERNAL_INPUT_SOURCE; i++)
 	{
 		if (s_input_sources[i]->IsInitialized())

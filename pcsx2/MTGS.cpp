@@ -6,6 +6,7 @@
 #include "MTGS.h"
 #include "MTVU.h"
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
 #include "ImGui/ImGuiManager.h"
@@ -240,6 +241,7 @@ struct RingCmdPacket_Vsync
 
 void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::GSQueue);
 	// Optimization note: Typically regset1 isn't needed.  The regs in that area are typically
 	// changed infrequently, usually during video mode changes.  However, on modern systems the
 	// 256-byte copy is only a few dozen cycles -- executed 60 times a second -- so probably
@@ -260,6 +262,8 @@ void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 	const bool refresh_staged = silent && Netplay::ShouldRefreshStagedFrame();
 	flags_qword[0] = static_cast<u32>(registers_written) | (silent ? 2u : 0u) |
 	                 (defer_present ? 4u : 0u) | (refresh_staged ? 8u : 0u);
+	// The last three words of the flags qword and last two of the command tag are unused.
+	NetplayTiming::QueueVSync(flags_qword + 1, reinterpret_cast<u32*>(&RingBuffer[s_packet_startpos]) + 2);
 	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
 
 	SendDataPacket();
@@ -285,6 +289,7 @@ void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 	s_VsyncSignalListener.store(true, std::memory_order_release);
 	//Console.WriteLn( Color_Blue, "(EEcore Sleep) Vsync\t\tringpos=0x%06x, writepos=0x%06x", m_ReadPos.load(), m_WritePos.load() );
 
+	const NetplayTiming::Scope queue_wait(NetplayTiming::CPU::GSWait);
 	s_sem_Vsync.Wait();
 }
 
@@ -368,6 +373,7 @@ void MTGS::MainLoop()
 			const u64 remaining = s_gs_staged_target - now_ticks;
 			if (remaining > staged_spin_margin_ticks)
 			{
+				const NetplayTiming::Scope idle(NetplayTiming::GS::Idle);
 				const u32 wait_ms = std::max<u32>(
 					1u, static_cast<u32>((remaining - staged_spin_margin_ticks) * 1000ull / GetTickFrequency()));
 				mtvu_lock.unlock();
@@ -379,15 +385,18 @@ void MTGS::MainLoop()
 			}
 			else if (!s_sem_event.CheckForWork())
 			{
-				mtvu_lock.unlock();
-				while (GetCPUTicks() < s_gs_staged_target &&
-					s_ReadPos.load(std::memory_order_relaxed) == s_WritePos.load(std::memory_order_acquire))
 				{
-					if (s_sem_event.CheckForWork())
-						break;
-					Threading::SpinWait();
+					const NetplayTiming::Scope idle(NetplayTiming::GS::Idle);
+					mtvu_lock.unlock();
+					while (GetCPUTicks() < s_gs_staged_target &&
+						s_ReadPos.load(std::memory_order_relaxed) == s_WritePos.load(std::memory_order_acquire))
+					{
+						if (s_sem_event.CheckForWork())
+							break;
+						Threading::SpinWait();
+					}
+					mtvu_lock.lock();
 				}
-				mtvu_lock.lock();
 				if (GetCPUTicks() >= s_gs_staged_target)
 				{
 					s_gs_staged_target = 0;
@@ -397,6 +406,7 @@ void MTGS::MainLoop()
 		}
 		else
 		{
+			const NetplayTiming::Scope idle(NetplayTiming::GS::Idle);
 			mtvu_lock.unlock();
 			s_sem_event.WaitForWork();
 			mtvu_lock.lock();
@@ -530,6 +540,7 @@ void MTGS::MainLoop()
 					{
 						mtvu_lock.unlock();
 						// Wait for MTVU to complete vu1 program
+						const NetplayTiming::Scope idle(NetplayTiming::GS::Idle);
 						vu1Thread.semaXGkick.Wait();
 						mtvu_lock.lock();
 					}
@@ -551,8 +562,6 @@ void MTGS::MainLoop()
 							const int qsize = tag.data[0];
 							ringposinc += qsize;
 
-							MTGS_LOG("(MTGS Packet Read) ringtype=Vsync, field=%u, skip=%s", !!(((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, tag.data[1] ? "true" : "false");
-
 							// Mail in the important GS registers.
 							// This seemingly obtuse system is needed in order to handle cases where the vsync data wraps
 							// around the edge of the ringbuffer.  If not for that I'd just use a struct. >_<
@@ -564,12 +573,16 @@ void MTGS::MainLoop()
 							((u32&)RingBuffer.Regs[0x1000]) = remainder[0];
 							((u32&)RingBuffer.Regs[0x1010]) = remainder[1];
 							((GSRegSIGBLID&)RingBuffer.Regs[0x1080]) = (GSRegSIGBLID&)remainder[2];
-							const u32 flags = ((const u32*)&RingBuffer[(datapos + 1) & RingBufferMask])[0];
+							const u32* flags_qword = (const u32*)&RingBuffer[(datapos + 1) & RingBufferMask];
+							const u32 flags = flags_qword[0];
+							MTGS_LOG("(MTGS Packet Read) ringtype=Vsync, field=%u, silent=%s", !!(((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (flags & 2) ? "true" : "false");
+							NetplayTiming::BeginVSync(flags_qword, &tag.data[1]);
 
 							// CSR & 0x2000; is the pageflip id.
 							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, (flags & 1) != 0, (flags & 2) != 0,
 								(flags & 4) != 0, (flags & 8) != 0);
 
+							NetplayTiming::EndVSync();
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))
 								s_sem_Vsync.Post();
@@ -706,6 +719,7 @@ void MTGS::MainLoop()
 // If isMTVU, then this implies this function is being called from the MTVU thread...
 void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::GSWait);
 	pxAssertMsg(IsOpen(), "MTGS Warning!  WaitGS issued on a closed thread.");
 	if (!IsOpen()) [[unlikely]]
 		return;
@@ -822,6 +836,7 @@ void MTGS::GenericStall(uint size)
 
 	if (freeroom <= size)
 	{
+		const NetplayTiming::Scope queue_wait(NetplayTiming::CPU::GSWait);
 		// writepos will overlap readpos if we commit the data, so we need to wait until
 		// readpos is out past the end of the future write pos, or until it wraps around
 		// (in which case writepos will be >= readpos).

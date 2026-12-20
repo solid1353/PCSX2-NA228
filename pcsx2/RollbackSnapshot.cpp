@@ -9,6 +9,7 @@
 #include "MTGS.h"
 #include "MTVU.h"
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "R5900.h"
 #include "RollbackRAM.h"
 #include "RollbackState.h"
@@ -162,6 +163,7 @@ void RollbackSnapshots::CaptureVU1Thunk(void* arg, u32 frame)
 
 std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 keep_from)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::Capture);
 	Slot* selected = Find(frame);
 	if (!selected)
 	{

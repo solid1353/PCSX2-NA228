@@ -436,7 +436,10 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	{
+		const NetplayTiming::Scope timing(NetplayTiming::GS::Pipeline);
+		hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	}
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
@@ -470,7 +473,10 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	{
+		const NetplayTiming::Scope timing(NetplayTiming::GS::Pipeline);
+		hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	}
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
@@ -541,7 +547,7 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPipeline(
 	ID3D12Device* device, const CacheIndexKey& key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& gpdesc)
 {
-	const GSShaderCompileIndicator::CompileTimer compile_timer;
+	const GSShaderCompileIndicator::CompileTimer compile_timer(NetplayTiming::GS::Pipeline);
 
 	ComPtr<ID3D12PipelineState> pso;
 	HRESULT hr = device->CreateGraphicsPipelineState(&gpdesc, IID_PPV_ARGS(pso.put()));
@@ -558,7 +564,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPip
 D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPipeline(
 	ID3D12Device* device, const CacheIndexKey& key, const D3D12_COMPUTE_PIPELINE_STATE_DESC& gpdesc)
 {
-	const GSShaderCompileIndicator::CompileTimer compile_timer;
+	const GSShaderCompileIndicator::CompileTimer compile_timer(NetplayTiming::GS::Pipeline);
 
 	ComPtr<ID3D12PipelineState> pso;
 	HRESULT hr = device->CreateComputePipelineState(&gpdesc, IID_PPV_ARGS(pso.put()));

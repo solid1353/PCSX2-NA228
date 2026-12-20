@@ -27,6 +27,7 @@
 #include "MTVU.h"
 #include "NA228Detection.h"
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "RollbackState.h"
 #include "WaitingRoom.h"
 #include "PINE.h"
@@ -3156,6 +3157,8 @@ void VMManager::Internal::Throttle()
 	const u64 uExpectedEnd =
 		s_limiter_frame_start +
 		s_limiter_ticks_per_frame; // Compute when we would expect this frame to end, assuming everything goes perfectly perfect.
+	NetplayTiming::Deadline(uExpectedEnd);
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::Limiter);
 	const u64 iEnd = GetCPUTicks(); // The current tick we actually stopped on.
 	const s64 sDeltaTime = iEnd - uExpectedEnd; // The diff between when we stopped and when we expected to.
 

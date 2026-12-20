@@ -41,6 +41,7 @@
 #include "pcsx2/SPU2/spu2.h"
 #include "pcsx2/NA228Detection.h"
 #include "pcsx2/Netplay.h"
+#include "pcsx2/NetplayTiming.h"
 #include "pcsx2/RollbackCore.h"
 #include "pcsx2/VMManager.h"
 
@@ -631,7 +632,10 @@ void EmuThread::run()
 				continue;
 
 			case VMState::Running:
-				m_event_loop->processEvents(QEventLoop::AllEvents);
+				{
+					const NetplayTiming::Scope timing(NetplayTiming::CPU::Host);
+					m_event_loop->processEvents(QEventLoop::AllEvents);
+				}
 				VMManager::Execute();
 				continue;
 
@@ -1574,6 +1578,7 @@ void Host::OpenHostFileSelectorAsync(std::string_view title, bool select_directo
 
 void Host::PumpMessagesOnCPUThread()
 {
+	const NetplayTiming::Scope timing(NetplayTiming::CPU::Host);
 	g_emu_thread->getEventLoop()->processEvents(QEventLoop::AllEvents);
 }
 

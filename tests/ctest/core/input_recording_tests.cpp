@@ -7,6 +7,7 @@
 #include "Recording/Utilities/InputRecordingLogger.h"
 #include "DebugTools/Debug.h"
 #include "Host.h"
+#include "NetplayTiming.h"
 #include "VMManager.h"
 #include "CDVD/CDVD.h"
 #include "Input/InputManager.h"
@@ -17,11 +18,14 @@
 #include "common/Console.h"
 
 #include <gtest/gtest.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -520,6 +524,93 @@ TEST_F(InputRecordingResolutionTest, DesktopCaptureKeepsCustomAndExplicitResolut
 	const GSVector2i explicit_size = m_renderer.GetCaptureResolution(GSVector2i(1280, 720), false);
 	EXPECT_EQ(explicit_size.x, 1280);
 	EXPECT_EQ(explicit_size.y, 720);
+}
+
+TEST_F(InputRecordingFileTest, TimingSidecarAccountsForNestedWorkAcrossSends)
+{
+	namespace timing = NetplayTiming;
+	timing::Start(m_path, true, 2, 5);
+	timing::Sample();
+	timing::Send(0, 2, 0, true);
+	timing::WaitBegin();
+	{
+		const timing::Scope wait(timing::CPU::Remote);
+	}
+	timing::WaitEnd();
+	timing::ExecuteBegin(0);
+	u32 flags[4] = {5};
+	u32 clock[2] = {};
+	timing::QueueVSync(flags + 1, clock);
+	timing::ExecuteEnd();
+	std::thread graphics([&] {
+		timing::BeginVSync(flags, clock);
+		timing::BeginPresent();
+		{
+			const timing::Scope shader(timing::GS::Shader);
+		}
+		timing::EndPresent(false);
+		timing::EndVSync();
+	});
+	graphics.join();
+	{
+		const timing::Scope rollback(timing::CPU::Rollback);
+		timing::CorrectionBegin();
+		timing::Sample();
+		timing::Send(1, 3, 0, true);
+		timing::CorrectionEnd(1);
+	}
+	timing::Stop();
+	ASSERT_EQ(timing::cpu_phase, timing::CPU::Disabled);
+
+	const auto file = FileSystem::ReadBinaryFile((m_path + ".timing").c_str());
+	ASSERT_TRUE(file && file->size() > 96);
+	auto read = [](const u8* ptr, auto value) {
+		std::memcpy(&value, ptr, sizeof(value));
+		return value;
+	};
+	const u8* header = file->data();
+	EXPECT_EQ(std::memcmp(header, "NA228TIM", 8), 0);
+	EXPECT_EQ(read(header + 28, u32{}), 0x80000005u);
+	EXPECT_GT(read(header + 32, u64{}), 0u);
+	EXPECT_GE(read(header + 48, u64{}), read(header + 40, u64{}));
+	EXPECT_EQ(read(header + 56, u64{}), 2u);
+	EXPECT_EQ(read(header + 64, u64{}), 1u);
+	for (int offset : {72, 80, 88})
+		EXPECT_EQ(read(header + offset, u64{}), 0u);
+
+	std::array<u8, 2 * 208 + 112> raw{};
+	ASSERT_EQ(ZSTD_decompress(raw.data(), raw.size(), header + 96, file->size() - 96), raw.size());
+	u32 ticks = 0, graphics_rows = 0;
+	for (size_t pos = 0; pos < raw.size();)
+	{
+		const u8* row = raw.data() + pos;
+		if (read(row, u32{}) == 1)
+		{
+			ASSERT_LE(pos + 208, raw.size());
+			EXPECT_EQ(read(row + 4, u32{}), ticks);
+			EXPECT_EQ(read(row + 8, u32{}), ticks ? 7u : 10u);
+			EXPECT_EQ(read(row + 20, u32{}), ticks);
+			EXPECT_EQ(read(row + 24, u32{}), ticks);
+			u64 sum = 0;
+			for (int offset = 104; offset < 208; offset += 8)
+				sum += read(row + offset, u64{});
+			EXPECT_EQ(sum, read(row + 40, u64{}) - read(row + 32, u64{}));
+			ticks++;
+			pos += 208;
+		}
+		else
+		{
+			ASSERT_LE(pos + 112, raw.size());
+			ASSERT_EQ(read(row, u32{}), 2u);
+			EXPECT_EQ(read(row + 4, u32{}), 1u);
+			EXPECT_EQ(read(row + 16, u32{}), 5u | 16u | 64u);
+			EXPECT_EQ(read(row + 24, u32{}), 1u);
+			graphics_rows++;
+			pos += 112;
+		}
+	}
+	EXPECT_EQ(ticks, 2u);
+	EXPECT_EQ(graphics_rows, 1u);
 }
 
 TEST_F(InputRecordingFileTest, AllowsConcurrentReadOnlyPlayback)

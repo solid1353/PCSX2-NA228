@@ -5,6 +5,7 @@
 #include "GS/Renderers/DX12/D3D12ShaderCache.h"
 #include "GS/Renderers/DX12/GSDevice12.h"
 #include "common/Console.h"
+#include "NetplayTiming.h"
 
 #include <cstdarg>
 #include <limits>
@@ -26,6 +27,7 @@ void D3D12::GraphicsPipelineBuilder::Clear()
 wil::com_ptr_nothrow<ID3D12PipelineState> D3D12::GraphicsPipelineBuilder::Create(
 	ID3D12Device* device, bool clear /*= true*/)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::GS::Pipeline);
 	wil::com_ptr_nothrow<ID3D12PipelineState> ps;
 	HRESULT hr = device->CreateGraphicsPipelineState(&m_desc, IID_PPV_ARGS(ps.put()));
 	if (FAILED(hr))
@@ -228,6 +230,7 @@ void D3D12::ComputePipelineBuilder::Clear()
 wil::com_ptr_nothrow<ID3D12PipelineState> D3D12::ComputePipelineBuilder::Create(
 	ID3D12Device* device, bool clear /*= true*/)
 {
+	const NetplayTiming::Scope timing(NetplayTiming::GS::Pipeline);
 	wil::com_ptr_nothrow<ID3D12PipelineState> ps;
 	HRESULT hr = device->CreateComputePipelineState(&m_desc, IID_PPV_ARGS(ps.put()));
 	if (FAILED(hr))

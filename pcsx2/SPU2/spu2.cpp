@@ -10,6 +10,7 @@
 #include "GS/GSCapture.h"
 #include "MTGS.h"
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "Recording/InputRecording.h"
 #include "Recording/CaptureScript.h"
 #include "R3000A.h"
@@ -506,6 +507,7 @@ __forceinline void spu2Output(StereoOut32 out)
 	{
 		s_current_chunk_pos = 0;
 
+		const NetplayTiming::Scope timing(NetplayTiming::CPU::Audio);
 		s_output_stream->WriteChunk(s_current_chunk.data());
 
 		if (SPU2::IsAudioCaptureActive()) [[unlikely]]

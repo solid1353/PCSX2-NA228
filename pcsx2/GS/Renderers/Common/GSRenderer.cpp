@@ -11,6 +11,7 @@
 #include "GS/GSUtil.h"
 #include "GSDumpReplayer.h"
 #include "Host.h"
+#include "NetplayTiming.h"
 #include "PerformanceMetrics.h"
 #include "pcsx2/Config.h"
 #include "VMManager.h"
@@ -563,9 +564,12 @@ void GSJoinSnapshotThreads()
 
 bool GSRenderer::BeginPresentFrame(bool frame_skip)
 {
+	NetplayTiming::BeginPresent();
 	Host::BeginPresentFrame();
 
 	const GSDevice::PresentResult res = g_gs_device->BeginPresent(frame_skip);
+	if (res != GSDevice::PresentResult::OK)
+		NetplayTiming::EndPresent(false);
 	if (res == GSDevice::PresentResult::FrameSkipped)
 	{
 		// If we're skipping a frame, we need to reset imgui's state, since
@@ -613,6 +617,7 @@ void GSRenderer::EndPresentFrame()
 	FullscreenUI::Render();
 	ImGuiManager::RenderOSD();
 	g_gs_device->EndPresent();
+	NetplayTiming::EndPresent(true);
 	ImGuiManager::NewFrame();
 }
 

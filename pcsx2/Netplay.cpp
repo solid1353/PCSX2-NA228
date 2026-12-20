@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Netplay.h"
+#include "NetplayTiming.h"
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
 #include "CDVD/CDVDcommon.h"
@@ -1235,6 +1236,7 @@ namespace Netplay
 
 	static void SendInputs()
 	{
+		const NetplayTiming::Scope timing(NetplayTiming::CPU::Network);
 		const u32 until = s_local_until;
 		const u32 first = std::max(s_peer_until, until > MAX_INPUTS_PER_PACKET ? until - MAX_INPUTS_PER_PACKET : 0);
 		const u32 count = first < until ? until - first : 0;
@@ -1482,6 +1484,7 @@ namespace Netplay
 	// holds arrives once its time comes.
 	static void Receive(double timeout_ms)
 	{
+		const NetplayTiming::Scope timing(NetplayTiming::CPU::Network);
 		std::deque<Received> packets;
 		{
 			std::unique_lock lock(s_inbox_mutex);
@@ -1506,6 +1509,7 @@ namespace Netplay
 				if (!packets.empty() || now >= deadline)
 					break;
 				{
+					const NetplayTiming::Scope wait(NetplayTiming::CPU::Remote);
 					ScopedRealtimeSleep rt_sleep(IsLiveMatch());
 					s_inbox_changed.wait_for(lock, std::chrono::duration<double, std::milli>(
 						Common::Timer::ConvertValueToMilliseconds(next - now)));
@@ -1835,6 +1839,7 @@ namespace Netplay
 		LiveMatch& live = *s_live;
 		if (!live.waiting_since)
 			return 0.0;
+		NetplayTiming::WaitEnd();
 		const double elapsed = MillisecondsSince(live.waiting_since);
 		live.waiting_since = 0;
 		live.cap_waits++;
@@ -2073,6 +2078,7 @@ namespace Netplay
 
 	static void StopRecording()
 	{
+		const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
 		if (s_recording)
 		{
 			s_recording->setTotalFrames(s_live ? s_live->confirmed : 0);
@@ -2443,11 +2449,13 @@ namespace Netplay
 		// length here and on close, without queuing a GS notification per frame.
 		if (s_recording)
 		{
+			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
 			s_recording->setTotalFrames(live.confirmed);
 			s_recording->flush();
 		}
 		if (s_recorded_checks)
 		{
+			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
 			std::fprintf(s_recorded_checks, "%u %016llx\n", frame, static_cast<unsigned long long>(ready.checksum));
 			std::fflush(s_recorded_checks);
 		}
@@ -2519,6 +2527,7 @@ namespace Netplay
 		// Sample the local controller once, for this frame at zero delay. The PINE
 		// schedule is keyed by the frame on which that input will be played.
 		const u32 target = s_frame + s_config.timing.delay;
+		NetplayTiming::Sample();
 		Input input = ToInput(PadData(0, 0));
 		{
 			std::lock_guard lock(s_agent_mutex);
@@ -2527,6 +2536,7 @@ namespace Netplay
 		}
 		s_local[target % RING_SIZE] = {target + 1, input};
 		s_local_until = target + 1;
+		NetplayTiming::Send(s_frame, s_remote_until, s_live->confirmed, false);
 		SendInputs();
 
 		// Until the other PC's first input arrives, it may still be booting.
@@ -2535,7 +2545,10 @@ namespace Netplay
 		Common::Timer::Value waiting_since = last_send;
 		const auto at_cap = [] { return s_frame >= s_remote_until && s_frame - s_remote_until >= s_config.timing.cap; };
 		if (at_cap())
+		{
 			s_live->waiting_since = last_send;
+			NetplayTiming::WaitBegin();
+		}
 		while (at_cap())
 		{
 			Receive(1.0);
@@ -2631,11 +2644,20 @@ namespace Netplay
 		const u32 restored = core.Restored();
 		const u64 repeated = core.Repeated();
 		const u32 host_frame = g_FrameCount;
-		const bool ok = core.Confirm(until) && core.Advance(std::nullopt, between_jobs);
+		bool ok;
+		{
+			const NetplayTiming::Scope timing(earliest ? NetplayTiming::CPU::Rollback : NetplayTiming::cpu_phase);
+			if (earliest)
+				NetplayTiming::CorrectionBegin();
+			ok = core.Confirm(until) && core.Advance(std::nullopt, between_jobs);
+		}
 		g_FrameCount = host_frame;
 		const u32 depth = earliest ? frame - *earliest : 0;
-		if (!ok || core.Frame() != frame || core.Confirmed() != until ||
-			core.Restored() - restored != (depth != 0) || core.Repeated() - repeated != depth)
+		const bool completed = ok && core.Frame() == frame && core.Confirmed() == until &&
+			core.Restored() - restored == (depth != 0) && core.Repeated() - repeated == depth;
+		if (earliest)
+			NetplayTiming::CorrectionEnd(completed ? depth : 0);
+		if (!completed)
 			return false;
 		if (earliest)
 		{
@@ -2649,6 +2671,7 @@ namespace Netplay
 		// even if the player leaves immediately or the next correction fails.
 		if (s_recording && live.confirmed < until)
 		{
+			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
 			for (u32 f = live.confirmed; f < until; f++)
 			{
 				if (!RecordInputs(f, PlayerInputs(f, s_remote[f % RING_SIZE].input)))
@@ -2700,6 +2723,7 @@ namespace Netplay
 		SetBothPads(inputs[0], inputs[1]);
 		s_applied_inputs = inputs;
 		live.exec_ticks = 0;
+		NetplayTiming::ExecuteBegin(frame);
 		live.exec_start = Common::Timer::GetCurrentValue();
 		return true;
 	}
@@ -2779,6 +2803,7 @@ namespace Netplay
 
 		u64 target_t = 0;
 		const bool has_deadline = VMManager::Internal::GetNextFrameDeadline(&target_t);
+		NetplayTiming::Deadline(target_t);
 		if (has_deadline && s_staged_present_pending)
 			MTGS::ScheduleStagedPresent(target_t);
 		bool deadline_handled = false;
@@ -2806,6 +2831,7 @@ namespace Netplay
 			VMManager::Internal::PollInputForNetplay(!inside_rerun);
 
 			const u32 target_frame = frame + s_config.timing.delay;
+			NetplayTiming::Sample();
 			Input polled = ToInput(PadData(0, 0));
 			s_own_input = polled;
 			Input input = polled;
@@ -2816,6 +2842,7 @@ namespace Netplay
 			}
 			s_local[target_frame % RING_SIZE] = {target_frame + 1, input};
 			s_local_until = target_frame + 1;
+			NetplayTiming::Send(frame, s_remote_until, live.confirmed, true);
 			SendInputs();
 			SetBothPads(saved_pad0, saved_pad1);
 
@@ -2849,6 +2876,7 @@ namespace Netplay
 		const u64 spin_margin_ticks = static_cast<u64>(1.5 * static_cast<double>(GetTickFrequency()) / 1000.0);
 		while (!deadline_handled && has_deadline && GetCPUTicks() < target_t)
 		{
+			const NetplayTiming::Scope timing(NetplayTiming::CPU::Limiter);
 			Receive(0.0);
 			if (!IsActive())
 				return false;
@@ -2927,6 +2955,7 @@ namespace Netplay
 		if (at_cap())
 		{
 			live.waiting_since = last_send;
+			NetplayTiming::WaitBegin();
 			const Input saved_pad0 = ToInput(PadData(0, 0));
 			PadData(0, 0, s_own_input).OverrideActualController();
 			while (at_cap())
@@ -2982,6 +3011,7 @@ namespace Netplay
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
 		live.exec_ticks = 0;
+		NetplayTiming::ExecuteBegin(frame);
 		live.exec_start = Common::Timer::GetCurrentValue();
 		return true;
 	}
@@ -2993,6 +3023,7 @@ namespace Netplay
 		const auto end = Common::Timer::GetCurrentValue();
 		const auto start = std::exchange(s_live->exec_start, 0);
 		s_live->exec_ticks = end > start ? end - start : 0;
+		NetplayTiming::ExecuteEnd();
 	}
 
 	bool IsRoomCode(std::string_view code)
@@ -3305,6 +3336,7 @@ namespace Netplay
 				vu1Thread.WaitVU();
 			if (MTGS::IsOpen())
 				MTGS::WaitGS(false);
+			NetplayTiming::Stop();
 			ReportLive(true);
 			if (!s_live->core.GraphicsCaptured())
 				Console.Error("Netplay: a live rollback graphics snapshot did not fit.");
@@ -3468,6 +3500,7 @@ namespace Netplay
 		}
 		SilentFrame current{frame, mode, check};
 		s_internal = &current;
+		NetplayTiming::SilentFrame(frame);
 		const bool reached = VMManager::Internal::ExecuteRollbackFrame();
 		s_internal = nullptr;
 		if (!reached || current.vsyncs != 1)
@@ -3507,7 +3540,11 @@ namespace Netplay
 	{
 		s_offline_frame.store(0, std::memory_order_release);
 		if (IsLiveMatch() && s_phase == Phase::Playing && !s_live)
+		{
 			s_live = std::make_unique<LiveMatch>(s_config.timing.cap);
+			if (s_recording)
+				NetplayTiming::Start(s_config.record_path, s_config.host, s_config.timing.delay, s_config.timing.cap);
+		}
 		if (IsActive() && s_config.test_restore && s_digest_file)
 			s_snapshots = std::make_unique<RollbackSnapshots>();
 		if (IsActive() && s_config.rollback_cap && s_digest_file)

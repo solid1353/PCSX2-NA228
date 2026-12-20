@@ -5,6 +5,7 @@
 
 #include "common/Pcsx2Types.h"
 #include "common/Timer.h"
+#include "NetplayTiming.h"
 
 #include <atomic>
 
@@ -86,7 +87,9 @@ namespace GSShaderCompileIndicator
 	{
 		Common::Timer timer;
 
-		CompileTimer() = default;
+		NetplayTiming::Scope<NetplayTiming::GS> timing;
+
+		explicit CompileTimer(NetplayTiming::GS phase = NetplayTiming::GS::Shader) : timing(phase) {}
 
 		~CompileTimer()
 		{
