@@ -1194,11 +1194,10 @@ void MainWindow::setupStatusBarWidgets()
 	});
 
 	QMenu* resolution_menu = CreateStatusBarMenu(m_status_resolution_widget, m_ui.statusBar->font());
-	connect(resolution_menu, &QMenu::aboutToShow, this, [resolution_menu, na228_app]() {
+	connect(resolution_menu, &QMenu::aboutToShow, this, [resolution_menu]() {
 		resolution_menu->clear();
 		const float current = Host::GetFloatSettingValue("EmuCore/GS", "upscale_multiplier", 1.0f);
-		const int max_scale = na228_app ? 8 : 12;
-		for (int scale = 1; scale <= max_scale; scale++)
+		for (int scale = 1; scale <= 12; scale++)
 		{
 			QAction* action = resolution_menu->addAction((scale == 1) ? tr("%1× (Native)").arg(scale) : tr("%1×").arg(scale));
 			action->setCheckable(true);
