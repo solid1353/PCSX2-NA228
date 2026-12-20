@@ -1916,9 +1916,9 @@ namespace Netplay
 		return IsReplaySession() && s_config.video.has_value();
 	}
 
-	bool WantsHardwareVideo()
+	const ReplayVideo* GetHardwareVideo()
 	{
-		return IsVideoSession() && s_config.video->TryHardware();
+		return IsVideoSession() && s_config.video->TryHardware() ? &*s_config.video : nullptr;
 	}
 
 	void CollectVideoAudioSample(const float* sample)

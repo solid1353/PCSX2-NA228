@@ -46,13 +46,25 @@ namespace Netplay
 		int fps = 0;
 		int kbps = 0;
 		std::string encoder;
+		std::string codec = "h264";
+
+		static constexpr std::array<std::string_view, 3> CODECS = {"h264", "hevc", "av1"};
+		static constexpr bool IsCodec(std::string_view name)
+		{
+			for (const auto candidate : CODECS)
+			{
+				if (candidate == name)
+					return true;
+			}
+			return false;
+		}
 
 		bool Valid() const
 		{
 			return ((width == 1280 && height == 720) || (width == 1920 && height == 1080) ||
 					(width == 2560 && height == 1440) || (width == 3840 && height == 2160)) &&
 				   (fps == 30 || fps == 60) && kbps > 0 && kbps <= std::numeric_limits<s32>::max() / 1000 &&
-				   (encoder == "auto" || encoder == "gpu" || encoder == "cpu");
+				   (encoder == "auto" || encoder == "gpu" || encoder == "cpu") && IsCodec(codec);
 		}
 
 		bool TryHardware() const { return encoder == "auto" || encoder == "gpu"; }
@@ -204,7 +216,7 @@ namespace Netplay
 
 	// Surfaceless replay export. SPU2 supplies stereo samples before host volume and playback processing.
 	bool IsVideoSession();
-	bool WantsHardwareVideo();
+	const ReplayVideo* GetHardwareVideo();
 	void CollectVideoAudioSample(const float* sample);
 
 	/// Whether a configured session has not ended. The PS2 clock is fixed while one is, and savestates are refused.

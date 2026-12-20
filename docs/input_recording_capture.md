@@ -181,7 +181,7 @@ validation, and resolution selection, not encoder or emulator output.
 
 Use a fresh output filename with the game's usual replay arguments:
 
-`-surfaceless -netplay-replay <recording> -netplay-video <output.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu>`
+`-surfaceless -netplay-replay <recording> -netplay-video <output.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu> [h264|hevc|av1]`
 
 This exports the recorded match without host overlays. Each input supplies one
 NTSC interval, starting after the boot VSync. At 60 the video gets every picture
@@ -190,14 +190,24 @@ Both modes keep the complete stereo game audio, before host volume and mute.
 Export runs uncapped and does not add play time or change capture preferences.
 
 Choose 1280×720, 1920×1080, 2560×1440 or 3840×2160. The video bitrate is in
-kilobits per second. MP4 contains H.264 and 192 kb/s AAC. On Windows, GPU
+kilobits per second. MP4 uses the selected codec (H.264 if omitted) with
+192 kb/s stereo AAC. PCSX2 never changes the selected codec. On Windows, GPU
 and Automatic try NVENC on compatible NVIDIA adapters. Only the export
 uses D3D12 for this path. Shared D3D11 textures feed the encoder without
-a CPU readback. The log identifies it as `h264_nvenc direct D3D12 to D3D11`.
+a CPU readback. The log identifies it by the encoder name and `direct D3D12 to D3D11`.
 If unavailable at startup, Windows uses Media Foundation. CPU selects
 Media Foundation software encoding directly. Windows uses FFmpeg AAC.
 macOS uses VideoToolbox and AudioToolbox. Only Automatic retries on CPU
 if hardware initialization fails. Errors during encoding fail the export.
+
+To list supported encoders without booting a game, use
+`-surfaceless -netplay-video-probe <width> <height> <30|60> <h264_kbps> <hevc_kbps> <av1_kbps>`.
+Each candidate must encode a picture at its requested rate and finalize
+an in-memory MP4 with audio. This catches drivers that accept initialization
+and reject frame submission. Read the stdout line
+`Netplay video capabilities: gpu=av1,hevc,h264 cpu=h264`. Each list contains
+only successful codecs, in preference order, or `-` for none. An empty list
+is a valid result. A failed probe exits nonzero.
 
 PINE 0x80 reports the input count in `frame` against the recording's total.
 Reaching the total still leaves the last frame and encoder flush to finish.

@@ -801,6 +801,21 @@ TEST(NetplayReplayVideo, ValidatesGeometryRateBitrateAndEncoder)
 	EXPECT_FALSE(video.Valid());
 }
 
+TEST(NetplayReplayVideo, DefaultAndExplicitMP4Codecs)
+{
+	Netplay::ReplayVideo video{"match.mp4", 1920, 1080, 30, 6000, "auto"};
+	EXPECT_EQ(video.codec, "h264");
+	for (const char* codec : {"h264", "hevc", "av1"})
+	{
+		video.codec = codec;
+		EXPECT_TRUE(video.Valid());
+	}
+	video.codec = "vp9";
+	EXPECT_FALSE(video.Valid());
+	video.codec.clear();
+	EXPECT_FALSE(video.Valid());
+}
+
 TEST(NetplayReplayVideo, OnlyAutomaticAllowsBothHardwareAndSoftware)
 {
 	Netplay::ReplayVideo video{"match.mp4", 1280, 720, 30, 6000, "auto"};

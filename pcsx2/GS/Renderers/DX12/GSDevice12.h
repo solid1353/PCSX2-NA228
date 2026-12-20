@@ -35,6 +35,16 @@ public:
 	template <typename T>
 	using ComPtr = wil::com_ptr_nothrow<T>;
 
+	// Also used by the headless encoder probe, which has a D3D12 device but no renderer.
+	struct CaptureResources
+	{
+		std::vector<ComPtr<ID3D12Resource>> images;
+		ComPtr<ID3D12Fence> ready;
+		ComPtr<ID3D12Fence> available;
+		bool Create(ID3D12Device* device, u32 count, u32 width, u32 height, std::vector<HANDLE>* textures,
+			HANDLE* ready_fence, HANDLE* free_fence);
+	};
+
 	enum : u32
 	{
 		/// Number of command lists. One is being built while the other(s) are executed.
@@ -231,9 +241,7 @@ private:
 	ComPtr<ID3D12Fence> m_fence;
 
 	// Video capture shared textures and fences (CreateCaptureSharedTextures).
-	std::vector<ComPtr<ID3D12Resource>> m_capture_textures;
-	ComPtr<ID3D12Fence> m_capture_ready_fence;
-	ComPtr<ID3D12Fence> m_capture_free_fence;
+	CaptureResources m_capture;
 	u64 m_capture_ready_value = 0;
 	HANDLE m_fence_event = {};
 	u32 m_current_fence_value = 0;

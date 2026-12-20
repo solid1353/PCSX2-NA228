@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #pragma once
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@ namespace GSCapture
 #ifdef _WIN32
 	std::string GetDirectReplayAdapter();
 #endif
+	std::string ProbeReplayVideo(const Netplay::ReplayVideo& video, const std::array<int, 3>& bitrates);
 	bool BeginReplayVideo(const Netplay::ReplayVideo& video);
 	bool ShouldCaptureFrame();
 	bool DeliverReplayAudio(const std::vector<float>& samples);
