@@ -26,6 +26,9 @@ namespace GSCapture
 {
 	bool BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename, bool force_audio_video,
 		bool recording_replay = false);
+#ifdef _WIN32
+	std::string GetDirectReplayAdapter();
+#endif
 	bool BeginReplayVideo(const Netplay::ReplayVideo& video);
 	bool ShouldCaptureFrame();
 	bool DeliverReplayAudio(const std::vector<float>& samples);

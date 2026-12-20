@@ -231,6 +231,7 @@ namespace GSCapture
 	static bool BeginCaptureInternal(float fps, GSVector2i size, float aspect, std::string filename,
 		bool force_audio_video, bool recording_replay, const Netplay::ReplayVideo* video);
 	static int OpenReplayEncoder(const AVCodec* codec, const Netplay::ReplayVideo& video, bool hardware);
+	static void ReleaseVideoContext();
 	static bool InternalEndCapture(std::unique_lock<std::mutex>& lock);
 	static CodecList GetCodecListForContainer(const char* container, AVMediaType type);
 
@@ -448,6 +449,10 @@ bool GSCapture::IsUsingHardwareVideoEncoding()
 	return (s_video_hw_context != nullptr);
 }
 
+#ifdef _WIN32
+static GSDevice12* GetD3D12Renderer();
+#endif
+
 bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename,
 	bool force_audio_video, bool recording_replay)
 {
@@ -530,11 +535,55 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 	{
 		const float sample_aspect_ratio = aspect / (static_cast<float>(s_size.x) / static_cast<float>(s_size.y));
 
+		const auto create_video_context = [&](const AVCodec* codec) {
+			s_video_codec_context = wrap_avcodec_alloc_context3(codec);
+			if (!s_video_codec_context)
+				return false;
+
+			s_video_codec_context->codec_type = AVMEDIA_TYPE_VIDEO;
+			s_video_codec_context->bit_rate = (video ? video->kbps : GSConfig.VideoCaptureBitrate) * 1000LL;
+			s_video_codec_context->width = s_size.x;
+			s_video_codec_context->height = s_size.y;
+			s_video_codec_context->sample_aspect_ratio = wrap_av_d2q(sample_aspect_ratio, 100000);
+			if (video)
+			{
+				s_video_codec_context->time_base = {1001, video->fps * 1000};
+				s_video_codec_context->framerate = {video->fps * 1000, 1001};
+			}
+			else
+			{
+				wrap_av_reduce(&s_video_codec_context->time_base.num, &s_video_codec_context->time_base.den, 10000,
+					static_cast<s64>(static_cast<double>(fps) * 10000.0), std::numeric_limits<s32>::max());
+			}
+			if (output_format->flags & AVFMT_GLOBALHEADER)
+				s_video_codec_context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+			return true;
+		};
+
 		const AVCodec* vcodec = nullptr;
+		bool direct = false;
 		if (video)
 		{
 #ifdef _WIN32
-			vcodec = wrap_avcodec_find_encoder_by_name("h264_mf");
+			// Only try NVENC with shared textures. Retry through Media Foundation before opening the file.
+			if (video->TryHardware() && GetD3D12Renderer())
+			{
+				vcodec = wrap_avcodec_find_encoder_by_name("h264_nvenc");
+				if (vcodec && create_video_context(vcodec))
+				{
+					if (BeginGpuFrames(vcodec))
+					{
+						res = wrap_avcodec_open2(s_video_codec_context, vcodec, nullptr);
+						direct = res >= 0;
+						if (!direct)
+							LogAVError(res, "GSCapture: NVENC unavailable, trying Media Foundation: ");
+					}
+					if (!direct)
+						ReleaseVideoContext();
+				}
+			}
+			if (!direct)
+				vcodec = wrap_avcodec_find_encoder_by_name("h264_mf");
 #elif defined(__APPLE__)
 			vcodec = wrap_avcodec_find_encoder_by_name("h264_videotoolbox");
 #endif
@@ -563,28 +612,11 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 			return false;
 		}
 
-		s_video_codec_context = wrap_avcodec_alloc_context3(vcodec);
-		if (!s_video_codec_context)
+		if (!direct && !create_video_context(vcodec))
 		{
 			Host::AddIconOSDMessage("GSCaptureError", ICON_FA_CAMERA, "Failed to allocate video codec context.", Host::OSD_ERROR_DURATION);
 			InternalEndCapture(lock);
 			return false;
-		}
-
-		s_video_codec_context->codec_type = AVMEDIA_TYPE_VIDEO;
-		s_video_codec_context->bit_rate = (video ? video->kbps : GSConfig.VideoCaptureBitrate) * 1000LL;
-		s_video_codec_context->width = s_size.x;
-		s_video_codec_context->height = s_size.y;
-		s_video_codec_context->sample_aspect_ratio = wrap_av_d2q(sample_aspect_ratio, 100000);
-		if (video)
-		{
-			s_video_codec_context->time_base = {1001, video->fps * 1000};
-			s_video_codec_context->framerate = {video->fps * 1000, 1001};
-		}
-		else
-		{
-			wrap_av_reduce(&s_video_codec_context->time_base.num, &s_video_codec_context->time_base.den, 10000,
-				static_cast<s64>(static_cast<double>(fps) * 10000.0), std::numeric_limits<s32>::max());
 		}
 
 		// Default to NV12 if not overridden by the user
@@ -607,7 +639,8 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 		if (sw_pix_fmt == AV_PIX_FMT_VAAPI)
 			sw_pix_fmt = AV_PIX_FMT_NV12;
 
-		s_video_codec_context->pix_fmt = sw_pix_fmt;
+		if (!direct)
+			s_video_codec_context->pix_fmt = sw_pix_fmt;
 
 		if (preferred_sw_pix_fmt != sw_pix_fmt)
 			Console.Warning("GSCapture: preferred pixel format (%d) was unsupported by the codec. Using (%d) instead.", preferred_sw_pix_fmt, sw_pix_fmt);
@@ -641,7 +674,7 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 
 #ifdef _WIN32
 		// NVENC under the D3D12 renderer takes its frames on the GPU instead of through a readback.
-		if (BeginGpuFrames(vcodec))
+		if (!video && BeginGpuFrames(vcodec))
 			hwconfig = nullptr;
 #endif
 
@@ -698,56 +731,36 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 			}
 		}
 
-		if (output_format->flags & AVFMT_GLOBALHEADER)
-			s_video_codec_context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-
 		bool has_pixel_format_override = wrap_av_dict_get(s_video_codec_arguments, "pixel_format", nullptr, 0);
-
-		res = video ? OpenReplayEncoder(vcodec, *video, video->encoder != "cpu") :
-		              wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
-		bool retry = video && video->encoder == "auto";
+		if (!direct)
+		{
+			res = video ? OpenReplayEncoder(vcodec, *video, video->TryHardware()) :
+			              wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+		}
+		bool retry = video && video->TryHardware() && video->AllowSoftware();
 #ifdef _WIN32
 		retry |= s_gpu_frames != nullptr;
 #endif
 		if (res < 0 && retry)
 		{
 			LogAVError(res, video ? "GSCapture: hardware encoder unavailable, trying CPU: " :
-									"GSCapture: GPU frames unavailable, trying readback: ");
-			AVCodecContext* const failed = s_video_codec_context;
-			s_video_codec_context = wrap_avcodec_alloc_context3(vcodec);
-			if (s_video_codec_context)
+			                        "GSCapture: GPU frames unavailable, trying readback: ");
+			ReleaseVideoContext();
+			if (!video)
 			{
-				s_video_codec_context->codec_type = AVMEDIA_TYPE_VIDEO;
-				s_video_codec_context->bit_rate = failed->bit_rate;
-				s_video_codec_context->width = failed->width;
-				s_video_codec_context->height = failed->height;
-				s_video_codec_context->sample_aspect_ratio = failed->sample_aspect_ratio;
-				s_video_codec_context->time_base = failed->time_base;
-				s_video_codec_context->framerate = failed->framerate;
-				s_video_codec_context->flags = failed->flags;
-				s_video_codec_context->pix_fmt = sw_pix_fmt;
-			}
-			AVCodecContext* failed_context = failed;
-			wrap_avcodec_free_context(&failed_context);
-			wrap_av_buffer_unref(&s_video_hw_frames);
-			wrap_av_buffer_unref(&s_video_hw_context);
-#ifdef _WIN32
-			if (s_gpu_frames)
-			{
-				ReleaseGpuFrameTextures();
-				s_gpu_frames.reset();
 				if (s_video_codec_arguments)
 					wrap_av_dict_free(&s_video_codec_arguments);
 				if (GSConfig.EnableVideoCaptureParameters)
 					wrap_av_dict_parse_string(&s_video_codec_arguments, GSConfig.VideoCaptureParameters.c_str(), "=", ":", 0);
 			}
-#endif
-			if (!s_video_codec_context)
+			if (!create_video_context(vcodec))
 				res = AVERROR(ENOMEM);
-			else if (video)
-				res = OpenReplayEncoder(vcodec, *video, false);
 			else
-				res = wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+			{
+				s_video_codec_context->pix_fmt = sw_pix_fmt;
+				res = video ? OpenReplayEncoder(vcodec, *video, false) :
+				              wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+			}
 		}
 		if (res < 0)
 		{
@@ -760,24 +773,27 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 		if (has_pixel_format_override)
 			sw_pix_fmt = s_video_codec_context->pix_fmt;
 
-		s_converted_video_frame = wrap_av_frame_alloc();
+		s_converted_video_frame = direct ? nullptr : wrap_av_frame_alloc();
 		s_hw_video_frame = IsUsingHardwareVideoEncoding() ? wrap_av_frame_alloc() : nullptr;
-		if (!s_converted_video_frame || (IsUsingHardwareVideoEncoding() && !s_hw_video_frame))
+		if ((!direct && !s_converted_video_frame) || (IsUsingHardwareVideoEncoding() && !s_hw_video_frame))
 		{
 			LogAVError(AVERROR(ENOMEM), "Failed to allocate frame: ");
 			InternalEndCapture(lock);
 			return false;
 		}
 
-		s_converted_video_frame->format = sw_pix_fmt;
-		s_converted_video_frame->width = s_video_codec_context->width;
-		s_converted_video_frame->height = s_video_codec_context->height;
-		res = wrap_av_frame_get_buffer(s_converted_video_frame, 0);
-		if (res < 0)
+		if (!direct)
 		{
-			LogAVError(res, "av_frame_get_buffer() for converted frame failed: ");
-			InternalEndCapture(lock);
-			return false;
+			s_converted_video_frame->format = sw_pix_fmt;
+			s_converted_video_frame->width = s_video_codec_context->width;
+			s_converted_video_frame->height = s_video_codec_context->height;
+			res = wrap_av_frame_get_buffer(s_converted_video_frame, 0);
+			if (res < 0)
+			{
+				LogAVError(res, "av_frame_get_buffer() for converted frame failed: ");
+				InternalEndCapture(lock);
+				return false;
+			}
 		}
 
 		if (IsUsingHardwareVideoEncoding())
@@ -823,6 +839,9 @@ bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution
 			return false;
 		}
 
+		if (direct)
+			Console.WriteLnFmt("Netplay video: h264_nvenc direct D3D12 to D3D11 {}x{} at {}/1001, {} kbps.",
+				video->width, video->height, video->fps * 1000, video->kbps);
 		s_next_video_pts = 0;
 	}
 
@@ -1108,11 +1127,17 @@ bool GSCapture::DeliverVideoFrame(GSTexture* stex)
 			return false;
 		}
 		pf.ready_value = s_gpu_frames->renderer->CopyToCaptureSharedTexture(stex, slot, s_gpu_frames->slot_free_values[slot]);
+		if (!pf.ready_value)
+		{
+			Console.Error("GSCapture: failed to synchronize the D3D12 copy.");
+			s_encoding_error = true;
+			return false;
+		}
 		pf.pts = s_next_video_pts++;
-		pf.state = PendingFrame::State::NeedsEncoding;
-		s_pending_frames_pos = (s_pending_frames_pos + 1) % MAX_PENDING_FRAMES;
-		s_frames_pending_encode++;
-		s_frame_ready_cv.notify_one();
+		// An export publishes the slot only after QueueReplayAudio attaches this interval's samples.
+		QueueForMap(pf);
+		if (!s_export_video)
+			ProcessFramePendingMap(lock);
 		return true;
 	}
 #endif
@@ -1146,8 +1171,8 @@ void GSCapture::ProcessFramePendingMap(std::unique_lock<std::mutex>& lock)
 	PendingFrame& pf = s_pending_frames[s_frames_map_consume_pos];
 	pxAssert(pf.state == PendingFrame::State::NeedsMap);
 
-	// Audio-only intervals still pass through the same FIFO, behind earlier GPU readbacks.
-	if (pf.pts >= 0)
+	// Direct GPU frames and audio-only intervals share the FIFO but have no download to map.
+	if (pf.pts >= 0 && pf.tex)
 	{
 		// Flushing is potentially expensive, so we leave it unlocked in case the encode thread
 		// needs to pick up another thread while we're waiting.
@@ -1191,14 +1216,15 @@ void GSCapture::EncoderThreadEntryPoint()
 
 		bool okay = !s_encoding_error;
 
-		// If the frame failed to map, this will be false, and we'll just skip it.
-#ifdef _WIN32
-		if (okay && s_video_stream && s_gpu_frames)
-			okay = SendGpuFrame(pf, s_frames_encode_consume_pos);
-		else
-#endif
 		if (okay && s_video_stream && pf.pts >= 0)
-			okay = pf.tex->IsMapped() ? SendFrame(pf) : !s_recording_replay;
+		{
+#ifdef _WIN32
+			if (s_gpu_frames)
+				okay = SendGpuFrame(pf, s_frames_encode_consume_pos);
+			else
+#endif
+				okay = pf.tex->IsMapped() ? SendFrame(pf) : !s_recording_replay;
+		}
 
 		if (okay && s_export_video)
 			okay = EncodeReplayAudio(pf.replay_audio);
@@ -1252,19 +1278,53 @@ static GSDevice12* GetD3D12Renderer()
 	                                                                          nullptr;
 }
 
+static bool TakesD3D11Frames(const AVCodec* codec)
+{
+	for (int i = 0; const AVCodecHWConfig* config = wrap_avcodec_get_hw_config(codec, i); i++)
+	{
+		if (config->pix_fmt == AV_PIX_FMT_D3D11 && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX))
+			return true;
+	}
+	return false;
+}
+
+std::string GSCapture::GetDirectReplayAdapter()
+{
+	if (!Netplay::WantsHardwareVideo() || !LoadFFmpeg(false))
+		return {};
+
+	const AVCodec* codec = wrap_avcodec_find_encoder_by_name("h264_nvenc");
+	if (!codec || !TakesD3D11Frames(codec))
+		return {};
+
+	const auto factory = D3D::CreateFactory(false);
+	if (!factory)
+		return {};
+
+	wil::com_ptr_nothrow<IDXGIAdapter1> adapter;
+	for (UINT index = 0; SUCCEEDED(factory->EnumAdapters1(index, adapter.put())); index++)
+	{
+		if (D3D::GetVendorID(adapter.get()) == D3D::VendorID::Nvidia &&
+			SUCCEEDED(D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+		{
+			// Confirm the driver has the encoder API. Opening the codec checks actual hardware support.
+			HMODULE driver = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+			if (!driver)
+				break;
+			FreeLibrary(driver);
+			return D3D::GetAdapterName(adapter.get());
+		}
+	}
+	return {};
+}
+
 bool GSCapture::BeginGpuFrames(const AVCodec* vcodec)
 {
 	// Only NVENC is known to take BGRA frames in D3D11 textures; other encoders keep the readback path.
 	GSDevice12* const renderer = GetD3D12Renderer();
 	if (!renderer || !std::string_view(vcodec->name).ends_with("_nvenc"))
 		return false;
-	bool takes_d3d11_frames = false;
-	for (int i = 0; const AVCodecHWConfig* config = wrap_avcodec_get_hw_config(vcodec, i); i++)
-	{
-		takes_d3d11_frames |= (config->pix_fmt == AV_PIX_FMT_D3D11 &&
-							   (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX));
-	}
-	if (!takes_d3d11_frames)
+	if (!TakesD3D11Frames(vcodec))
 		return false;
 
 	const auto fail = [](const char* what, HRESULT hr) {
@@ -1372,9 +1432,15 @@ float4 ps_main(float4 position : SV_Position) : SV_Target
 		return abandon();
 	}
 
+	s_video_codec_context->hw_frames_ctx = wrap_av_buffer_ref(frames_ref);
+	if (!s_video_codec_context->hw_frames_ctx)
+	{
+		wrap_av_buffer_unref(&frames_ref);
+		wrap_av_buffer_unref(&device_ref);
+		return abandon();
+	}
 	s_video_hw_context = device_ref;
 	s_video_hw_frames = frames_ref;
-	s_video_codec_context->hw_frames_ctx = wrap_av_buffer_ref(s_video_hw_frames);
 	s_video_codec_context->pix_fmt = AV_PIX_FMT_D3D11;
 	Console.WriteLnFmt(Color_StrongGreen, "GSCapture: {} takes its frames on the GPU.", vcodec->name);
 	return true;
@@ -1510,7 +1576,12 @@ bool GSCapture::SendGpuFrame(const PendingFrame& pf, u32 slot)
 		reinterpret_cast<AVHWDeviceContext*>(s_video_hw_context->data)->hwctx);
 	device_hw->lock(device_hw->lock_ctx);
 	ID3D11DeviceContext4* const context = gpu.context.get();
-	context->Wait(gpu.ready_fence.get(), pf.ready_value);
+	if (FAILED(context->Wait(gpu.ready_fence.get(), pf.ready_value)))
+	{
+		device_hw->unlock(device_hw->lock_ctx);
+		Console.Error("GSCapture: failed to wait for the shared frame.");
+		return false;
+	}
 	const D3D11_VIEWPORT viewport = {0.0f, 0.0f, static_cast<float>(s_size.x), static_cast<float>(s_size.y), 0.0f, 1.0f};
 	context->OMSetRenderTargets(1, &target, nullptr);
 	context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
@@ -1527,8 +1598,13 @@ bool GSCapture::SendGpuFrame(const PendingFrame& pf, u32 slot)
 	ID3D11ShaderResourceView* const no_source = nullptr;
 	context->PSSetShaderResources(0, 1, &no_source);
 	context->OMSetRenderTargets(0, nullptr, nullptr);
-	context->Signal(gpu.free_fence.get(), ++gpu.free_value);
-	gpu.slot_free_values[slot] = gpu.free_value;
+	if (FAILED(context->Signal(gpu.free_fence.get(), gpu.free_value + 1)))
+	{
+		device_hw->unlock(device_hw->lock_ctx);
+		Console.Error("GSCapture: failed to signal completion of the shared frame.");
+		return false;
+	}
+	gpu.slot_free_values[slot] = ++gpu.free_value;
 	context->Flush();
 	device_hw->unlock(device_hw->lock_ctx);
 
@@ -1739,6 +1815,10 @@ void GSCapture::QueueReplayAudio(u32 completed_inputs, std::vector<float> sample
 		pf.replay_audio = std::move(samples);
 		QueueForMap(pf);
 	}
+#ifdef _WIN32
+	if (s_gpu_frames)
+		ProcessFramePendingMap(lock);
+#endif
 	video.audio_inputs++;
 }
 
@@ -1941,6 +2021,23 @@ bool GSCapture::ProcessAudioPackets(std::optional<s64> video_pts)
 	return true;
 }
 
+void GSCapture::ReleaseVideoContext()
+{
+	if (s_video_hw_frames)
+		wrap_av_buffer_unref(&s_video_hw_frames);
+	if (s_video_hw_context)
+		wrap_av_buffer_unref(&s_video_hw_context);
+	if (s_video_codec_context)
+		wrap_avcodec_free_context(&s_video_codec_context);
+#ifdef _WIN32
+	if (s_gpu_frames)
+	{
+		ReleaseGpuFrameTextures();
+		s_gpu_frames.reset();
+	}
+#endif
+}
+
 bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 {
 	int res;
@@ -2045,20 +2142,8 @@ bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 		wrap_av_frame_free(&s_converted_video_frame);
 	if (s_hw_video_frame)
 		wrap_av_frame_free(&s_hw_video_frame);
-	if (s_video_hw_frames)
-		wrap_av_buffer_unref(&s_video_hw_frames);
-	if (s_video_hw_context)
-		wrap_av_buffer_unref(&s_video_hw_context);
-	if (s_video_codec_context)
-		wrap_avcodec_free_context(&s_video_codec_context);
+	ReleaseVideoContext();
 	s_video_stream = nullptr;
-#ifdef _WIN32
-	if (s_gpu_frames)
-	{
-		ReleaseGpuFrameTextures();
-		s_gpu_frames.reset();
-	}
-#endif
 
 	if (s_swr_context)
 		wrap_swr_free(&s_swr_context);

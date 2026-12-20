@@ -63,6 +63,9 @@
 Pcsx2Config::GSOptions GSConfig;
 
 static GSRendererType GSCurrentRenderer;
+#ifdef _WIN32
+static bool s_direct_replay_device = false;
+#endif
 
 GSRendererType GSGetCurrentRenderer()
 {
@@ -361,10 +364,30 @@ bool GSopen(const Pcsx2Config::GSOptions& config, GSRendererType renderer, u8* b
 {
 	GSConfig = config;
 
-	if (renderer == GSRendererType::Auto)
-		renderer = GSUtil::GetPreferredRenderer();
-
-	bool res = OpenGSDevice(renderer, true, false, vsync_mode, allow_present_throttle);
+	bool res = false;
+#ifdef _WIN32
+	// Limit the export device to this GS session. Leave the VM and saved renderer settings alone.
+	if (std::string adapter = GSCapture::GetDirectReplayAdapter(); !adapter.empty())
+	{
+		GSConfig.Adapter = std::move(adapter);
+		GSConfig.Renderer = GSRendererType::DX12;
+		res = OpenGSDevice(GSConfig.Renderer, true, false, vsync_mode, allow_present_throttle);
+		if (res)
+			renderer = GSConfig.Renderer;
+		else
+		{
+			Console.Warning("Netplay video: could not open D3D12 for NVENC, trying the configured renderer.");
+			GSConfig = config;
+		}
+	}
+	s_direct_replay_device = res;
+#endif
+	if (!res)
+	{
+		if (renderer == GSRendererType::Auto)
+			renderer = GSUtil::GetPreferredRenderer();
+		res = OpenGSDevice(renderer, true, false, vsync_mode, allow_present_throttle);
+	}
 	if (res)
 	{
 		res = OpenGSRenderer(renderer, basemem);
@@ -850,6 +873,15 @@ void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config)
 	GSConfig = new_config;
 	if (!g_gs_renderer)
 		return;
+
+#ifdef _WIN32
+	// Game settings can be reapplied during boot, after opening the export device.
+	if (s_direct_replay_device)
+	{
+		GSConfig.Renderer = old_config.Renderer;
+		GSConfig.Adapter = old_config.Adapter;
+	}
+#endif
 
 	// Handle OSD scale changes by pushing a window resize through.
 	if (new_config.OsdScale != old_config.OsdScale)

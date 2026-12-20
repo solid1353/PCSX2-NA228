@@ -801,6 +801,19 @@ TEST(NetplayReplayVideo, ValidatesGeometryRateBitrateAndEncoder)
 	EXPECT_FALSE(video.Valid());
 }
 
+TEST(NetplayReplayVideo, OnlyAutomaticAllowsBothHardwareAndSoftware)
+{
+	Netplay::ReplayVideo video{"match.mp4", 1280, 720, 30, 6000, "auto"};
+	EXPECT_TRUE(video.TryHardware());
+	EXPECT_TRUE(video.AllowSoftware());
+	video.encoder = "gpu";
+	EXPECT_TRUE(video.TryHardware());
+	EXPECT_FALSE(video.AllowSoftware());
+	video.encoder = "cpu";
+	EXPECT_FALSE(video.TryHardware());
+	EXPECT_TRUE(video.AllowSoftware());
+}
+
 TEST(NetplayReplayVideo, HalfRateStartsWithTheFirstInputAndKeepsTheOddTail)
 {
 	Netplay::ReplayVideo video{"match.mp4", 1280, 720, 30, 6000, "auto"};

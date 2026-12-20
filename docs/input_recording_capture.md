@@ -190,10 +190,14 @@ Both modes keep the complete stereo game audio, before host volume and mute.
 Export runs uncapped and does not add play time or change capture preferences.
 
 Choose 1280×720, 1920×1080, 2560×1440 or 3840×2160. The video bitrate is in
-kilobits per second. MP4 contains H.264 and 192 kb/s AAC. Windows uses Media
-Foundation and FFmpeg AAC. macOS uses VideoToolbox and AudioToolbox. Explicit
-GPU or CPU selection requires that system encoder at the requested size and
-rate. Automatic retries on CPU if hardware encoder initialization fails.
+kilobits per second. MP4 contains H.264 and 192 kb/s AAC. On Windows, GPU
+and Automatic try NVENC on compatible NVIDIA adapters. Only the export
+uses D3D12 for this path. Shared D3D11 textures feed the encoder without
+a CPU readback. The log identifies it as `h264_nvenc direct D3D12 to D3D11`.
+If unavailable at startup, Windows uses Media Foundation. CPU selects
+Media Foundation software encoding directly. Windows uses FFmpeg AAC.
+macOS uses VideoToolbox and AudioToolbox. Only Automatic retries on CPU
+if hardware initialization fails. Errors during encoding fail the export.
 
 PINE 0x80 reports the input count in `frame` against the recording's total.
 Reaching the total still leaves the last frame and encoder flush to finish.

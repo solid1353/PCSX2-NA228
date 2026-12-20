@@ -1916,6 +1916,11 @@ namespace Netplay
 		return IsReplaySession() && s_config.video.has_value();
 	}
 
+	bool WantsHardwareVideo()
+	{
+		return IsVideoSession() && s_config.video->TryHardware();
+	}
+
 	void CollectVideoAudioSample(const float* sample)
 	{
 		if (s_video_started) [[unlikely]]

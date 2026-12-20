@@ -3580,6 +3580,10 @@ void GSDevice12::DestroyCaptureSharedTextures()
 
 u64 GSDevice12::CopyToCaptureSharedTexture(GSTexture* src, u32 index, u64 free_value)
 {
+	// The encoder must have finished reading this texture's previous frame before the copy runs.
+	if (free_value != 0 && FAILED(m_command_queue->Wait(m_capture_free_fence.get(), free_value)))
+		return 0;
+
 	GSTexture12* const src12 = static_cast<GSTexture12*>(src);
 	ID3D12Resource* const dst = m_capture_textures[index].get();
 	const D3D12_RESOURCE_DESC dst_desc = dst->GetDesc();
@@ -3611,11 +3615,9 @@ u64 GSDevice12::CopyToCaptureSharedTexture(GSTexture* src, u32 index, u64 free_v
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	cmdlist.list4->ResourceBarrier(1, &barrier);
 
-	// The encoder must have finished reading this texture's previous frame before the copy runs.
-	if (free_value != 0)
-		m_command_queue->Wait(m_capture_free_fence.get(), free_value);
 	ExecuteCommandList(false);
-	m_command_queue->Signal(m_capture_ready_fence.get(), ++m_capture_ready_value);
+	if (FAILED(m_command_queue->Signal(m_capture_ready_fence.get(), ++m_capture_ready_value)))
+		return 0;
 	return m_capture_ready_value;
 }
 

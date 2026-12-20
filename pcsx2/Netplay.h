@@ -55,6 +55,8 @@ namespace Netplay
 				   (encoder == "auto" || encoder == "gpu" || encoder == "cpu");
 		}
 
+		bool TryHardware() const { return encoder == "auto" || encoder == "gpu"; }
+		bool AllowSoftware() const { return encoder == "auto" || encoder == "cpu"; }
 		bool TakePicture(u32 input) const { return fps == 60 || input % 2 == 0; }
 		s64 Pictures(u32 inputs) const { return fps == 30 ? (static_cast<s64>(inputs) + 1) / 2 : inputs; }
 	};
@@ -202,6 +204,7 @@ namespace Netplay
 
 	// Surfaceless replay export. SPU2 supplies stereo samples before host volume and playback processing.
 	bool IsVideoSession();
+	bool WantsHardwareVideo();
 	void CollectVideoAudioSample(const float* sample);
 
 	/// Whether a configured session has not ended. The PS2 clock is fixed while one is, and savestates are refused.
