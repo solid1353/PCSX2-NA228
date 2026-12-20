@@ -172,7 +172,8 @@ namespace GSCapture
 		};
 
 		std::unique_ptr<GSDownloadTexture> tex;
-		s64 pts;
+		s64 pts; // -1 for an audio-only interval in an MP4 export
+		std::vector<float> replay_audio;
 		State state;
 		// GPU frames: the ready fence value after which the frame's shared texture holds it.
 		u64 ready_value;
@@ -223,7 +224,10 @@ namespace GSCapture
 	static bool SendFrame(const PendingFrame& pf);
 	static bool ReceivePackets(AVCodecContext* codec_context, AVStream* stream, AVPacket* packet);
 	static bool ProcessAudioPackets(std::optional<s64> video_pts);
+	static bool EncodeReplayAudio(const std::vector<float>& samples);
 	static bool SendPartialReplayAudioFrame();
+	static PendingFrame& AcquireFrame(std::unique_lock<std::mutex>& lock);
+	static void QueueForMap(PendingFrame& pf);
 	static bool BeginCaptureInternal(float fps, GSVector2i size, float aspect, std::string filename,
 		bool force_audio_video, bool recording_replay, const Netplay::ReplayVideo* video);
 	static int OpenReplayEncoder(const AVCodec* codec, const Netplay::ReplayVideo& video, bool hardware);
@@ -243,6 +247,7 @@ namespace GSCapture
 	{
 		Netplay::ReplayVideo options;
 		u32 input = 0;
+		u32 audio_inputs = 0;
 		s64 packets = 0;
 		bool wrote_audio = false;
 	};
@@ -1053,17 +1058,8 @@ bool GSCapture::ShouldCaptureFrame()
 	return IsCapturingVideo() && (!s_export_video || s_export_video->options.TakePicture(s_export_video->input++));
 }
 
-bool GSCapture::DeliverVideoFrame(GSTexture* stex)
+GSCapture::PendingFrame& GSCapture::AcquireFrame(std::unique_lock<std::mutex>& lock)
 {
-	std::unique_lock<std::mutex> lock(s_lock);
-
-	// If the encoder thread reported an error, stop the capture.
-	if (s_encoding_error)
-	{
-		InternalEndCapture(lock);
-		return false;
-	}
-
 	if (s_frames_pending_map >= NUM_FRAMES_IN_FLIGHT)
 		ProcessFramePendingMap(lock);
 
@@ -1075,6 +1071,30 @@ bool GSCapture::DeliverVideoFrame(GSTexture* stex)
 	{
 		s_frame_encoded_cv.wait(lock, [&pf]() { return pf.state == PendingFrame::State::Unused; });
 	}
+
+	return pf;
+}
+
+void GSCapture::QueueForMap(PendingFrame& pf)
+{
+	pf.state = PendingFrame::State::NeedsMap;
+
+	s_pending_frames_pos = (s_pending_frames_pos + 1) % MAX_PENDING_FRAMES;
+	s_frames_pending_map++;
+}
+
+bool GSCapture::DeliverVideoFrame(GSTexture* stex)
+{
+	std::unique_lock<std::mutex> lock(s_lock);
+
+	// If the encoder thread reported an error, stop the capture.
+	if (s_encoding_error)
+	{
+		InternalEndCapture(lock);
+		return false;
+	}
+
+	PendingFrame& pf = AcquireFrame(lock);
 
 #ifdef _WIN32
 	if (s_gpu_frames)
@@ -1115,10 +1135,7 @@ bool GSCapture::DeliverVideoFrame(GSTexture* stex)
 	const GSVector4i rc(0, 0, stex->GetWidth(), stex->GetHeight());
 	pf.tex->CopyFromTexture(rc, stex, rc, 0);
 	pf.pts = s_next_video_pts++;
-	pf.state = PendingFrame::State::NeedsMap;
-
-	s_pending_frames_pos = (s_pending_frames_pos + 1) % MAX_PENDING_FRAMES;
-	s_frames_pending_map++;
+	QueueForMap(pf);
 	return true;
 }
 
@@ -1129,19 +1146,23 @@ void GSCapture::ProcessFramePendingMap(std::unique_lock<std::mutex>& lock)
 	PendingFrame& pf = s_pending_frames[s_frames_map_consume_pos];
 	pxAssert(pf.state == PendingFrame::State::NeedsMap);
 
-	// Flushing is potentially expensive, so we leave it unlocked in case the encode thread
-	// needs to pick up another thread while we're waiting.
-	lock.unlock();
+	// Audio-only intervals still pass through the same FIFO, behind earlier GPU readbacks.
+	if (pf.pts >= 0)
+	{
+		// Flushing is potentially expensive, so we leave it unlocked in case the encode thread
+		// needs to pick up another thread while we're waiting.
+		lock.unlock();
 
-	if (pf.tex->NeedsFlush())
-		pf.tex->Flush();
+		if (pf.tex->NeedsFlush())
+			pf.tex->Flush();
 
-	// Even if the map failed, we need to kick it to the encode thread anyway, because
-	// otherwise our queue indices will get desynchronized.
-	if (!pf.tex->Map(GSVector4i(0, 0, s_size.x, s_size.y)))
-		Console.Warning("GSCapture: Failed to map previously flushed frame.");
+		// Even if the map failed, we need to kick it to the encode thread anyway, because
+		// otherwise our queue indices will get desynchronized.
+		if (!pf.tex->Map(GSVector4i(0, 0, s_size.x, s_size.y)))
+			Console.Warning("GSCapture: Failed to map previously flushed frame.");
 
-	lock.lock();
+		lock.lock();
+	}
 
 	// Kick to encoder thread!
 	pf.state = PendingFrame::State::NeedsEncoding;
@@ -1176,12 +1197,14 @@ void GSCapture::EncoderThreadEntryPoint()
 			okay = SendGpuFrame(pf, s_frames_encode_consume_pos);
 		else
 #endif
-		if (okay && s_video_stream)
+		if (okay && s_video_stream && pf.pts >= 0)
 			okay = pf.tex->IsMapped() ? SendFrame(pf) : !s_recording_replay;
 
-		// Encode as many audio frames while the video is ahead.
-		if (okay && s_audio_stream && !s_recording_replay)
+		if (okay && s_export_video)
+			okay = EncodeReplayAudio(pf.replay_audio);
+		else if (okay && s_audio_stream && !s_recording_replay)
 			okay = ProcessAudioPackets(pf.pts);
+		pf.replay_audio.clear();
 
 		lock.lock();
 
@@ -1685,6 +1708,40 @@ void GSCapture::DeliverAudioPacket(const float* frames)
 	}
 }
 
+// Ordered on the GS thread immediately after the matching VSync, before another picture can
+// promote this readback to the encoder. A skipped picture still owns an interval of game audio.
+void GSCapture::QueueReplayAudio(u32 completed_inputs, std::vector<float> samples)
+{
+	std::unique_lock lock(s_lock);
+	if (!s_export_video || s_encoding_error)
+		return;
+
+	VideoExport& video = *s_export_video;
+	if (completed_inputs != video.audio_inputs + 1 || video.input != completed_inputs ||
+		s_next_video_pts != video.options.Pictures(completed_inputs))
+	{
+		Console.Error("GSCapture: missing MP4 frame at input %u.", completed_inputs);
+		s_encoding_error = true;
+		return;
+	}
+
+	if (video.options.TakePicture(video.audio_inputs) && s_frames_pending_map)
+	{
+		PendingFrame& pf = s_pending_frames[(s_pending_frames_pos + MAX_PENDING_FRAMES - 1) % MAX_PENDING_FRAMES];
+		pxAssert(pf.state == PendingFrame::State::NeedsMap && pf.pts == s_next_video_pts - 1);
+		pf.replay_audio = std::move(samples);
+	}
+	else
+	{
+		// This also covers a device reopen which drained the picture before the audio arrived.
+		PendingFrame& pf = AcquireFrame(lock);
+		pf.pts = -1;
+		pf.replay_audio = std::move(samples);
+		QueueForMap(pf);
+	}
+	video.audio_inputs++;
+}
+
 bool GSCapture::DeliverReplayAudio(const std::vector<float>& samples)
 {
 	std::unique_lock lock(s_lock);
@@ -1697,6 +1754,11 @@ bool GSCapture::DeliverReplayAudio(const std::vector<float>& samples)
 	if (s_encoding_error || !s_audio_stream)
 		return !s_encoding_error;
 
+	return EncodeReplayAudio(samples);
+}
+
+bool GSCapture::EncodeReplayAudio(const std::vector<float>& samples)
+{
 	// Stage the samples like SPU2 capture does, then encode every complete codec frame now; a partial frame
 	// waits for the next emulated frame, and the last one is sent when the capture ends.
 	const u32 count = static_cast<u32>(samples.size() / AUDIO_CHANNELS);
@@ -1943,7 +2005,8 @@ bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 		finalized = flush_encoder(s_video_codec_context, s_video_stream, s_video_packet) && finalized;
 		finalized = flush_encoder(s_audio_codec_context, s_audio_stream, s_audio_packet) && finalized;
 
-		if (s_export_video && (!s_export_video->wrote_audio || s_export_video->packets != s_next_video_pts ||
+		if (s_export_video && (s_export_video->audio_inputs != s_export_video->input || !s_export_video->wrote_audio ||
+							   s_export_video->packets != s_next_video_pts ||
 							   s_export_video->options.Pictures(s_export_video->input) != s_next_video_pts))
 		{
 			Console.Error("GSCapture: missing MP4 video or audio packets.");

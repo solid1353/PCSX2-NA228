@@ -29,6 +29,7 @@ namespace GSCapture
 	bool BeginReplayVideo(const Netplay::ReplayVideo& video);
 	bool ShouldCaptureFrame();
 	bool DeliverReplayAudio(const std::vector<float>& samples);
+	void QueueReplayAudio(u32 completed_inputs, std::vector<float> samples);
 	s64 GetVideoFrameCount();
 	bool DeliverVideoFrame(GSTexture* stex);
 	void DeliverAudioPacket(const float* frames); // AudioStream::CHUNK_SIZE

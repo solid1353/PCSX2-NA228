@@ -1926,19 +1926,21 @@ namespace Netplay
 	// Each later call pairs the picture just queued with all SPU2 samples since applying the previous input.
 	static bool CaptureReplayBoundary(const ReplayVideo& video)
 	{
-		bool okay = false;
-		MTGS::RunOnGSThread([&video, &okay, frame = s_frame]() {
-			if (frame == 0)
-				okay = GSCapture::BeginReplayVideo(video);
-			else
-				okay = GSCapture::IsRecordingReplay() && GSCapture::GetVideoFrameCount() == video.Pictures(frame) &&
-					   GSCapture::DeliverReplayAudio(s_video_audio);
-		});
-		MTGS::WaitGS(false);
-		s_video_audio.clear();
 		if (s_frame == 0)
-			s_video_started = okay;
-		return okay;
+		{
+			MTGS::RunOnGSThread([&video]() { s_video_started = GSCapture::BeginReplayVideo(video); });
+			MTGS::WaitGS(false);
+			return s_video_started;
+		}
+
+		// MTGS bounds queued VSyncs. Only startup and finalization need an explicit drain.
+		if (!GSCapture::IsCapturing())
+			return false;
+		MTGS::RunOnGSThread([frame = s_frame, samples = std::move(s_video_audio)]() mutable {
+			GSCapture::QueueReplayAudio(frame, std::move(samples));
+		});
+		s_video_audio.clear();
+		return true;
 	}
 
 	static bool StopReplayVideo()
@@ -1946,8 +1948,9 @@ namespace Netplay
 		s_video_started = false;
 		s_video_audio.clear();
 		bool complete = false;
-		MTGS::RunOnGSThread([&complete]() {
-			complete = GSCapture::IsRecordingReplay() && GSCapture::EndCapture();
+		MTGS::RunOnGSThread([&complete, expected = s_config.video->Pictures(s_frame)]() {
+			const bool all_pictures = GSCapture::GetVideoFrameCount() == expected;
+			complete = GSCapture::IsRecordingReplay() && GSCapture::EndCapture() && all_pictures;
 		});
 		MTGS::WaitGS(false);
 		return complete;
