@@ -3294,6 +3294,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					std::fprintf(stderr, "Invalid netplay video settings or MP4 destination already exists.\n");
 					return false;
 				}
+				continue;
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-replay")))
 			{
