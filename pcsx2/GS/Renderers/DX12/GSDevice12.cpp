@@ -3501,7 +3501,12 @@ bool GSDevice12::CreateCaptureSharedTextures(u32 count, u32 width, u32 height, s
 	HANDLE* ready_fence, HANDLE* free_fence)
 {
 	DestroyCaptureSharedTextures();
+	return m_capture.Create(m_device.get(), count, width, height, textures, ready_fence, free_fence);
+}
 
+bool GSDevice12::CaptureResources::Create(ID3D12Device* device, u32 count, u32 width, u32 height,
+	std::vector<HANDLE>* textures, HANDLE* ready_fence, HANDLE* free_fence)
+{
 	const auto fail = [this, textures, ready_fence, free_fence](const char* what, HRESULT hr) {
 		Console.Error("D3D12: Capture shared resources: %s failed: %08X", what, static_cast<unsigned>(hr));
 		for (HANDLE handle : *textures)
@@ -3513,7 +3518,7 @@ bool GSDevice12::CreateCaptureSharedTextures(u32 count, u32 width, u32 height, s
 			CloseHandle(*free_fence);
 		*ready_fence = nullptr;
 		*free_fence = nullptr;
-		DestroyCaptureSharedTextures();
+		*this = {};
 		return false;
 	};
 
@@ -3537,51 +3542,52 @@ bool GSDevice12::CreateCaptureSharedTextures(u32 count, u32 width, u32 height, s
 	for (u32 i = 0; i < count; i++)
 	{
 		ComPtr<ID3D12Resource> texture;
-		HRESULT hr = m_device->CreateCommittedResource(
+		HRESULT hr = device->CreateCommittedResource(
 			&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.put()));
 		if (FAILED(hr))
 			return fail("CreateCommittedResource", hr);
 		HANDLE handle = nullptr;
-		hr = m_device->CreateSharedHandle(texture.get(), nullptr, GENERIC_ALL, nullptr, &handle);
+		hr = device->CreateSharedHandle(texture.get(), nullptr, GENERIC_ALL, nullptr, &handle);
 		if (FAILED(hr))
 			return fail("CreateSharedHandle (texture)", hr);
 		textures->push_back(handle);
-		m_capture_textures.push_back(std::move(texture));
+		images.push_back(std::move(texture));
 	}
 
-	HRESULT hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(m_capture_ready_fence.put()));
+	HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(ready.put()));
 	if (SUCCEEDED(hr))
-		hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(m_capture_free_fence.put()));
+		hr = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(available.put()));
 	if (FAILED(hr))
 		return fail("CreateFence", hr);
-	hr = m_device->CreateSharedHandle(m_capture_ready_fence.get(), nullptr, GENERIC_ALL, nullptr, ready_fence);
+	hr = device->CreateSharedHandle(ready.get(), nullptr, GENERIC_ALL, nullptr, ready_fence);
 	if (SUCCEEDED(hr))
-		hr = m_device->CreateSharedHandle(m_capture_free_fence.get(), nullptr, GENERIC_ALL, nullptr, free_fence);
+		hr = device->CreateSharedHandle(available.get(), nullptr, GENERIC_ALL, nullptr, free_fence);
 	if (FAILED(hr))
 		return fail("CreateSharedHandle (fence)", hr);
 
-	m_capture_ready_value = 0;
 	return true;
 }
 
 void GSDevice12::DestroyCaptureSharedTextures()
 {
-	if (m_capture_textures.empty() && !m_capture_ready_fence && !m_capture_free_fence)
+	if (m_capture.images.empty() && !m_capture.ready && !m_capture.available)
 		return;
 
 	// Copies into the shared textures may still be in flight.
 	if (GetCommandList().list4)
 		WaitForGPUIdle();
-	m_capture_textures.clear();
-	m_capture_ready_fence.reset();
-	m_capture_free_fence.reset();
+	m_capture = {};
 	m_capture_ready_value = 0;
 }
 
 u64 GSDevice12::CopyToCaptureSharedTexture(GSTexture* src, u32 index, u64 free_value)
 {
+	// The encoder must have finished reading this texture's previous frame before the copy runs.
+	if (free_value != 0 && FAILED(m_command_queue->Wait(m_capture.available.get(), free_value)))
+		return 0;
+
 	GSTexture12* const src12 = static_cast<GSTexture12*>(src);
-	ID3D12Resource* const dst = m_capture_textures[index].get();
+	ID3D12Resource* const dst = m_capture.images[index].get();
 	const D3D12_RESOURCE_DESC dst_desc = dst->GetDesc();
 
 	EndRenderPass();
@@ -3611,11 +3617,9 @@ u64 GSDevice12::CopyToCaptureSharedTexture(GSTexture* src, u32 index, u64 free_v
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	cmdlist.list4->ResourceBarrier(1, &barrier);
 
-	// The encoder must have finished reading this texture's previous frame before the copy runs.
-	if (free_value != 0)
-		m_command_queue->Wait(m_capture_free_fence.get(), free_value);
 	ExecuteCommandList(false);
-	m_command_queue->Signal(m_capture_ready_fence.get(), ++m_capture_ready_value);
+	if (FAILED(m_command_queue->Signal(m_capture.ready.get(), ++m_capture_ready_value)))
+		return 0;
 	return m_capture_ready_value;
 }
 

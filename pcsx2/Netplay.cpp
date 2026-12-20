@@ -10,6 +10,7 @@
 #include "Config.h"
 #include "Counters.h"
 #include "Host.h"
+#include "GS/GSCapture.h"
 #include "Input/InputManager.h"
 #include "MemoryTypes.h"
 #include "MTGS.h"
@@ -355,6 +356,8 @@ namespace Netplay
 	// The recorded match being played back, its frame count and its sync checks by frame.
 	static std::unique_ptr<InputRecordingFile> s_replay;
 	static u32 s_replay_frames = 0;
+	static bool s_video_started = false;
+	static std::vector<float> s_video_audio;
 	// Making a state: whether the session does, and the frame its script saves at.
 	static bool s_making_state = false;
 	static u32 s_make_state_frame = 0;
@@ -2126,6 +2129,11 @@ namespace Netplay
 		s_match_controls = StripRecordedControls(author);
 		s_player_names = RecordedPlayerNames(author);
 		s_replay_frames = replay->getTotalFrames();
+		if (s_config.video && !s_replay_frames)
+		{
+			SetSessionError("replay_empty", "the replay has no frames");
+			return;
+		}
 		s_replay_checks.clear();
 		s_replay_check_differed = false;
 		s_replay_checks_matched = 0;
@@ -2170,6 +2178,56 @@ namespace Netplay
 		s_room.stage = Stage::Starting;
 		s_room.status = "Starting the replay...";
 		s_room.ready = true;
+	}
+
+	bool IsVideoSession()
+	{
+		return IsReplaySession() && s_config.video.has_value();
+	}
+
+	const ReplayVideo* GetHardwareVideo()
+	{
+		return IsVideoSession() && s_config.video->TryHardware() ? &*s_config.video : nullptr;
+	}
+
+	void CollectVideoAudioSample(const float* sample)
+	{
+		if (s_video_started) [[unlikely]]
+			s_video_audio.insert(s_video_audio.end(), sample, sample + 2);
+	}
+
+	// PollInput follows the GS VSync command. Opening here excludes the boot VSync preceding input zero.
+	// Each later call pairs the picture just queued with all SPU2 samples since applying the previous input.
+	static bool CaptureReplayBoundary(const ReplayVideo& video)
+	{
+		if (s_frame == 0)
+		{
+			MTGS::RunOnGSThread([&video]() { s_video_started = GSCapture::BeginReplayVideo(video); });
+			MTGS::WaitGS(false);
+			return s_video_started;
+		}
+
+		// MTGS bounds queued VSyncs. Only startup and finalization need an explicit drain.
+		if (!GSCapture::IsCapturing())
+			return false;
+		MTGS::RunOnGSThread([frame = s_frame, samples = std::move(s_video_audio)]() mutable {
+			GSCapture::QueueReplayAudio(frame, std::move(samples));
+		});
+		s_video_audio.clear();
+		return true;
+	}
+
+	static bool StopReplayVideo()
+	{
+		s_video_started = false;
+		s_video_audio.clear();
+		bool complete = false;
+		MTGS::RunOnGSThread([&complete, expected = s_config.video->Pictures(s_frame)]() {
+			const bool all_pictures = GSCapture::GetVideoFrameCount() == expected;
+			complete = GSCapture::IsRecordingReplay() && GSCapture::EndCapture() && all_pictures;
+		});
+		MTGS::WaitGS(false);
+		return complete;
 	}
 
 	static void CheckReplayVSync(u32 frame, u64 checksum)
@@ -2239,9 +2297,15 @@ namespace Netplay
 				s_replay_frames, replay.trials, replay.wrong, replay.corrected, replay.core.Restored(), replay.core.Repeated(),
 				replay.full, static_cast<int>(replay.rejected), replay.changed);
 		}
+		if (s_config.video && !StopReplayVideo())
+		{
+			End("video_failed", "could not finalize the MP4");
+			return;
+		}
 		ReportMTVUGuards();
 		End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
-		VMManager::SetPaused(true);
+		if (!s_config.video)
+			VMManager::SetPaused(true);
 	}
 
 	static bool ReadReplayInputs(u32 frame, Inputs& inputs)
@@ -2249,7 +2313,7 @@ namespace Netplay
 		for (u32 port = 0; port < 2; port++)
 		{
 			const std::optional<PadData> pad = s_replay->readPadData(frame, port, 0);
-			if (!pad && s_digest_file)
+			if (!pad && (s_digest_file || s_config.video))
 				return false;
 			inputs[port] = pad ? pad->ToArray() : PadData(port, 0).ToArray();
 		}
@@ -2288,6 +2352,11 @@ namespace Netplay
 			if (!IsActive())
 				return;
 		}
+		if (s_config.video && !CaptureReplayBoundary(*s_config.video))
+		{
+			End("video_failed", s_frame == 0 ? "could not start video capture" : "could not encode the replay");
+			return;
+		}
 		if (s_frame >= s_replay_frames)
 		{
 			// A straight digest needs the real post-event boundary for the last input.
@@ -2300,7 +2369,8 @@ namespace Netplay
 		}
 		if (!ReadReplayInputs(s_frame, s_pending_inputs))
 		{
-			EndAtVSync("replay_incomplete", TRANSLATE_NOOP("Netplay", "the replay is missing input at VSync {}"), s_frame);
+			EndAtVSync(s_config.video ? "replay_unreadable" : "replay_incomplete",
+				TRANSLATE_NOOP("Netplay", "the replay is missing input at VSync {}"), s_frame);
 			return;
 		}
 		s_frame++;
@@ -3328,6 +3398,15 @@ namespace Netplay
 			return;
 
 		s_ended.store(true, std::memory_order_release);
+		if (s_config.video)
+		{
+			if (s_video_started)
+				StopReplayVideo();
+			if (code == "replay_over")
+				Console.WriteLn("Netplay video: complete");
+			else
+				Console.Error(fmt::format("Netplay video: failed: {}", reason));
+		}
 		StopRecording();
 		if (s_live)
 		{
@@ -3523,7 +3602,11 @@ namespace Netplay
 			// Both peers must refresh the session settings and names at the same VSync when 228.BIN reloads.
 			WriteHeaderFields();
 			if (s_replay)
+			{
 				ReplayFrame();
+				if (s_config.video && !IsActive())
+					Host::RequestVMShutdown(false, false, false);
+			}
 			else if (s_making_state)
 				MakeStateFrame();
 			else

@@ -22,6 +22,7 @@
 #include "pcsx2/DebugTools/Debug.h"
 #include "pcsx2/GS.h"
 #include "pcsx2/GS/GS.h"
+#include "pcsx2/GS/GSCapture.h"
 #include "pcsx2/GSDumpReplayer.h"
 #include "pcsx2/GameList.h"
 #include "pcsx2/Host.h"
@@ -74,6 +75,7 @@
 #include <cmath>
 #include <csignal>
 #include <ctime>
+#include <thread>
 #include <limits>
 
 #ifdef _WIN32
@@ -153,6 +155,9 @@ static u64 s_netplay_rollback_seed = 0;
 static std::optional<u64> s_netplay_test_caches;
 static u32 s_netplay_test_caches_odds = 60;
 static std::string s_netplay_test_caches_parts = "eiv";
+static std::optional<Netplay::ReplayVideo> s_netplay_video;
+static std::optional<Netplay::ReplayVideo> s_video_probe;
+static std::array<int, 3> s_probe_bitrates;
 // A plain game starts from this state in place of booting, as NA228's fast start does.
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
@@ -403,7 +408,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 							 input_recording_video_frames](VMBootResult result, const Error& error) {
 		if (result != VMBootResult::StartupSuccess)
 		{
-			if (!input_recording_video.empty() || s_capture_script_requested)
+			if (!input_recording_video.empty() || s_capture_script_requested || s_netplay_video)
 			{
 				Console.Error("Recording capture failed to boot: %s", error.GetDescription().c_str());
 				g_emu_thread->getEventLoop()->quit();
@@ -450,7 +455,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 			}
 		}
 
-		if (s_capture_script_requested || !input_recording_video.empty() || (!s_agent_replay_mode && !Host::GetBoolSettingValue("UI", "StartPaused", false)))
+		if (s_netplay_video || s_capture_script_requested || !input_recording_video.empty() || (!s_agent_replay_mode && !Host::GetBoolSettingValue("UI", "StartPaused", false)))
 		{
 			// This will come back and call OnVMResumed().
 			VMManager::SetState(VMState::Running);
@@ -2700,6 +2705,10 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    A capital E, I or V has that recompiler empty its cache as when its code buffer is full, inside\n"
 						 "    a frame: the EE and the IOP at one compile in <odds>, microVU at one program's end in <odds>.\n"
 						 "    An unknown mode is an error.\n");
+	std::fprintf(stderr, "  -netplay-video-probe <width> <height> <30|60> <h264_kbps> <hevc_kbps> <av1_kbps>:\n"
+						 "    Reports MP4 encoders for this size and rate. Requires -surfaceless without a game.\n");
+	std::fprintf(stderr, "  -netplay-video <file.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu> [h264|hevc|av1]:\n"
+						 "    Exports -netplay-replay with -surfaceless at 720p, 1080p, 1440p or 2160p.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
@@ -3307,6 +3316,48 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_netplay = Netplay::SessionConfig{.make_state_script = script, .make_state_path = (++it)->toStdString()};
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-netplay-video-probe")))
+			{
+				if (s_video_probe || std::distance(it, args.end()) < 7)
+					return false;
+				auto& video = s_video_probe.emplace();
+				video.width = (++it)->toInt();
+				video.height = (++it)->toInt();
+				video.fps = (++it)->toInt();
+				video.encoder = "auto";
+				for (int& bitrate : s_probe_bitrates)
+				{
+					bitrate = (++it)->toInt();
+					video.kbps = bitrate;
+					if (!video.Valid())
+						return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-netplay-video")))
+			{
+				if (s_netplay_video || std::distance(it, args.end()) < 7)
+				{
+					std::fprintf(stderr, "Expected one -netplay-video <file.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu> [h264|hevc|av1].\n");
+					return false;
+				}
+				auto& video = s_netplay_video.emplace();
+				video.path = (++it)->toStdString();
+				video.width = (++it)->toInt();
+				video.height = (++it)->toInt();
+				video.fps = (++it)->toInt();
+				video.kbps = (++it)->toInt();
+				video.encoder = (++it)->toStdString();
+				if (std::next(it) != args.end() && Netplay::ReplayVideo::IsCodec(std::next(it)->toStdString()))
+					video.codec = (++it)->toStdString();
+				if (!video.Valid() || !StringUtil::compareNoCase(Path::GetExtension(video.path), "mp4") ||
+					FileSystem::FileExists(video.path.c_str()))
+				{
+					std::fprintf(stderr, "Invalid netplay video settings or MP4 destination already exists.\n");
+					return false;
+				}
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-replay")))
 			{
 				s_netplay = Netplay::SessionConfig{.replay_path = (++it)->toStdString()};
@@ -3621,6 +3672,39 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		autoboot.reset();
 	}
 
+	// A diagnostic replay may continue past a mismatch or run silent trials. An export must do neither.
+	if ((s_netplay_video || s_video_probe) && (!s_netplay_digest.empty() || s_netplay_digest_detail ||
+		s_netplay_test_restore || s_netplay_rollback_cap || s_netplay_test_caches))
+	{
+		std::fprintf(stderr, "Video export and probing cannot be combined with replay diagnostics.\n");
+		return false;
+	}
+
+	if (s_video_probe)
+	{
+		if (!s_surfaceless_mode || autoboot || s_netplay || s_netplay_video || s_controller_settings ||
+			s_start_big_picture_mode || s_test_config_and_exit || !s_audio_devices_file.empty() || s_capture_script_requested)
+		{
+			std::fprintf(stderr, "-netplay-video-probe requires -surfaceless without a game or other session.\n");
+			return false;
+		}
+		return true;
+	}
+
+	if (s_netplay_video)
+	{
+		if (!s_surfaceless_mode || !s_netplay || s_netplay->replay_path.empty() || !autoboot ||
+			s_capture_script_requested || !s_netplay_record.empty() || !autoboot->input_recording.empty() ||
+			autoboot->state_index || !autoboot->save_state.empty())
+		{
+			std::fprintf(stderr, "-netplay-video requires -surfaceless and -netplay-replay without another recording or state.\n");
+			return false;
+		}
+		s_netplay->video = s_netplay_video;
+		autoboot->start_unlimited = true;
+		autoboot->start_unlimited_frame_count = 0;
+		autoboot->disable_achievements_hardcore_mode = true;
+	}
 	if (s_netplay)
 	{
 		if (!autoboot || autoboot->filename.empty())
@@ -3923,6 +4007,27 @@ int main(int argc, char* argv[])
 	}
 #endif
 
+	// Probing needs neither a VM nor an initialized settings directory.
+	if (s_video_probe)
+	{
+		// Match the exporter's worker-thread environment, outside the UI thread's COM apartment.
+		std::string capabilities;
+		std::thread probe([&capabilities]() { capabilities = GSCapture::ProbeReplayVideo(*s_video_probe, s_probe_bitrates); });
+		probe.join();
+		if (capabilities.empty())
+			return EXIT_FAILURE;
+		const std::string line = fmt::format("Netplay video capabilities: {}\n", capabilities);
+#ifdef _WIN32
+		// The GUI executable has no console. Write directly to the pipe inherited from the launcher.
+		DWORD written = 0;
+		return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
+			written == line.size() ? EXIT_SUCCESS : EXIT_FAILURE;
+#else
+		return std::fwrite(line.data(), 1, line.size(), stdout) == line.size() && std::fflush(stdout) == 0 ?
+			EXIT_SUCCESS : EXIT_FAILURE;
+#endif
+	}
+
 	// Bail out if we can't find any config.
 	if (!QtHost::InitializeConfig())
 		return EXIT_FAILURE;
@@ -4042,6 +4147,8 @@ shutdown_and_exit:
 	if (s_base_settings_interface->IsDirty())
 		s_base_settings_interface->Save();
 
+	if (s_netplay_video && Netplay::GetRoomState().end_code != "replay_over")
+		return EXIT_FAILURE;
 	if (s_input_recording_video_requested && !g_InputRecording.didVideoCaptureComplete())
 	{
 		Console.Error("Input recording video capture did not complete successfully.");

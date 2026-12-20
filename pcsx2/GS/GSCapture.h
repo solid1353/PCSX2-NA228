@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #pragma once
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/SmallString.h"
 #include "GSVector.h"
+
+namespace Netplay
+{
+	struct ReplayVideo;
+}
 
 namespace Threading
 {
@@ -21,7 +27,14 @@ namespace GSCapture
 {
 	bool BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename, bool force_audio_video,
 		bool recording_replay = false);
+#ifdef _WIN32
+	std::string GetDirectReplayAdapter();
+#endif
+	std::string ProbeReplayVideo(const Netplay::ReplayVideo& video, const std::array<int, 3>& bitrates);
+	bool BeginReplayVideo(const Netplay::ReplayVideo& video);
+	bool ShouldCaptureFrame();
 	bool DeliverReplayAudio(const std::vector<float>& samples);
+	void QueueReplayAudio(u32 completed_inputs, std::vector<float> samples);
 	s64 GetVideoFrameCount();
 	bool DeliverVideoFrame(GSTexture* stex);
 	void DeliverAudioPacket(const float* frames); // AudioStream::CHUNK_SIZE

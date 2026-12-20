@@ -931,7 +931,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, bool 
 	}
 
 	// capture
-	if (GSCapture::IsCapturingVideo())
+	if (GSCapture::ShouldCaptureFrame())
 	{
 		const GSVector2i size = GSCapture::GetSize();
 		if (GSTexture* current = g_gs_device->GetCurrent())

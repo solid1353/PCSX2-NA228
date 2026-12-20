@@ -500,6 +500,7 @@ __forceinline void spu2Output(StereoOut32 out)
 	DCFilter(conv);
 	g_InputRecording.collectVideoAudioSample(conv);
 	CaptureScript::Runtime::CollectAudioSample(conv);
+	Netplay::CollectVideoAudioSample(conv);
 
 	s_current_chunk[s_current_chunk_pos++] = conv[0];
 	s_current_chunk[s_current_chunk_pos++] = conv[1];
