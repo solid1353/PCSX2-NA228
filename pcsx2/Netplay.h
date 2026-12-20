@@ -7,6 +7,7 @@
 #include "pcsx2/NA228Detection.h"
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -36,6 +37,27 @@ namespace Netplay
 
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
 	bool IsRoomCode(std::string_view code);
+
+	struct ReplayVideo
+	{
+		std::string path;
+		int width = 0;
+		int height = 0;
+		int fps = 0;
+		int kbps = 0;
+		std::string encoder;
+
+		bool Valid() const
+		{
+			return ((width == 1280 && height == 720) || (width == 1920 && height == 1080) ||
+					(width == 2560 && height == 1440) || (width == 3840 && height == 2160)) &&
+				   (fps == 30 || fps == 60) && kbps > 0 && kbps <= std::numeric_limits<s32>::max() / 1000 &&
+				   (encoder == "auto" || encoder == "gpu" || encoder == "cpu");
+		}
+
+		bool TakePicture(u32 input) const { return fps == 60 || input % 2 == 0; }
+		s64 Pictures(u32 inputs) const { return fps == 30 ? (static_cast<s64>(inputs) + 1) / 2 : inputs; }
+	};
 
 	struct SessionConfig
 	{
@@ -68,6 +90,7 @@ namespace Netplay
 		// it did, or the replay ends there. A match that started from a state carries it beside the recording, as
 		// `<replay_path>_SaveState.p2s`, and the replay starts from it too.
 		std::string replay_path;
+		std::optional<ReplayVideo> video;
 		// The savestate the match starts from, when given, in place of booting from power-on: both PCs load the same
 		// file, which they compare before connecting, right after the VM starts and before the match's first frame.
 		std::string state_path;
@@ -176,6 +199,10 @@ namespace Netplay
 	/// Whether the latest session played back a recorded match, whether or not the replay is over: its window and pause
 	/// menu keep to what a viewer uses. Safe from any thread.
 	bool IsReplaySession();
+
+	// Surfaceless replay export. SPU2 supplies stereo samples before host volume and playback processing.
+	bool IsVideoSession();
+	void CollectVideoAudioSample(const float* sample);
 
 	/// Whether a configured session has not ended. The PS2 clock is fixed while one is, and savestates are refused.
 	bool IsActive();

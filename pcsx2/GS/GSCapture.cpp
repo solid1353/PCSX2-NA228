@@ -9,6 +9,7 @@
 #include "GS/Renderers/Common/GSTexture.h"
 #include "SPU2/spu2.h"
 #include "Host.h"
+#include "Netplay.h"
 #include "Host/AudioStream.h"
 #include "IconsFontAwesome.h"
 #include "common/Assertions.h"
@@ -223,6 +224,9 @@ namespace GSCapture
 	static bool ReceivePackets(AVCodecContext* codec_context, AVStream* stream, AVPacket* packet);
 	static bool ProcessAudioPackets(std::optional<s64> video_pts);
 	static bool SendPartialReplayAudioFrame();
+	static bool BeginCaptureInternal(float fps, GSVector2i size, float aspect, std::string filename,
+		bool force_audio_video, bool recording_replay, const Netplay::ReplayVideo* video);
+	static int OpenReplayEncoder(const AVCodec* codec, const Netplay::ReplayVideo& video, bool hardware);
 	static bool InternalEndCapture(std::unique_lock<std::mutex>& lock);
 	static CodecList GetCodecListForContainer(const char* container, AVMediaType type);
 
@@ -234,6 +238,15 @@ namespace GSCapture
 	static bool s_force_audio_video = false;
 	static bool s_recording_replay = false;
 	static bool s_wrote_media = false;
+
+	struct VideoExport
+	{
+		Netplay::ReplayVideo options;
+		u32 input = 0;
+		s64 packets = 0;
+		bool wrote_audio = false;
+	};
+	static std::optional<VideoExport> s_export_video;
 
 	static AVFormatContext* s_format_context = nullptr;
 
@@ -433,6 +446,42 @@ bool GSCapture::IsUsingHardwareVideoEncoding()
 bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename,
 	bool force_audio_video, bool recording_replay)
 {
+	return BeginCaptureInternal(fps, recommendedResolution, aspect, std::move(filename), force_audio_video, recording_replay, nullptr);
+}
+
+bool GSCapture::BeginReplayVideo(const Netplay::ReplayVideo& video)
+{
+	return BeginCaptureInternal(video.fps / 1.001f, GSVector2i(video.width, video.height), 16.0f / 9.0f,
+		video.path, true, true, &video);
+}
+
+// These encoders take NV12 in system memory. The codec option selects its execution device independently
+// of the renderer. An unsupported or unconsumed option must not silently change the requested device.
+int GSCapture::OpenReplayEncoder(const AVCodec* codec, const Netplay::ReplayVideo& video, bool hardware)
+{
+#ifdef __APPLE__
+	const char* options = hardware ? "allow_sw=0" : "require_sw=1";
+#else
+	const char* options = hardware ? "hw_encoding=1" : "hw_encoding=0";
+#endif
+	AVDictionary* args = nullptr;
+	int result = wrap_av_dict_parse_string(&args, options, "=", ":", 0);
+	if (result >= 0)
+	{
+		result = wrap_avcodec_open2(s_video_codec_context, codec, &args);
+		if (result >= 0 && args)
+			result = AVERROR(EINVAL);
+	}
+	wrap_av_dict_free(&args);
+	if (result >= 0)
+		Console.WriteLnFmt("Netplay video: {} {} {}x{} at {}/1001, {} kbps.", codec->name,
+			hardware ? "gpu" : "cpu", video.width, video.height, video.fps * 1000, video.kbps);
+	return result;
+}
+
+bool GSCapture::BeginCaptureInternal(float fps, GSVector2i recommendedResolution, float aspect, std::string filename,
+	bool force_audio_video, bool recording_replay, const Netplay::ReplayVideo* video)
+{
 	const bool capture_video = force_audio_video || GSConfig.EnableVideoCapture;
 	const bool capture_audio = force_audio_video || GSConfig.EnableAudioCapture;
 
@@ -447,9 +496,11 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 	std::unique_lock<std::mutex> lock(s_lock);
 
 	InternalEndCapture(lock);
-	s_recording_replay = recording_replay;
 	if (!LoadFFmpeg(!force_audio_video))
 		return false;
+	s_recording_replay = recording_replay;
+	if (video)
+		s_export_video = VideoExport{*video};
 
 	s_size = GSVector2i(Common::AlignUpPow2(recommendedResolution.x, 8), Common::AlignUpPow2(recommendedResolution.y, 8));
 	s_filename = std::move(filename);
@@ -475,7 +526,15 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		const float sample_aspect_ratio = aspect / (static_cast<float>(s_size.x) / static_cast<float>(s_size.y));
 
 		const AVCodec* vcodec = nullptr;
-		if (!GSConfig.VideoCaptureCodec.empty())
+		if (video)
+		{
+#ifdef _WIN32
+			vcodec = wrap_avcodec_find_encoder_by_name("h264_mf");
+#elif defined(__APPLE__)
+			vcodec = wrap_avcodec_find_encoder_by_name("h264_videotoolbox");
+#endif
+		}
+		else if (!GSConfig.VideoCaptureCodec.empty())
 		{
 			vcodec = wrap_avcodec_find_encoder_by_name(GSConfig.VideoCaptureCodec.c_str());
 			if (!vcodec)
@@ -487,9 +546,9 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 
 		// FFmpeg decides whether mp4, mkv, etc should use h264 or mpeg4 as their default codec by whether x264 was enabled
 		// But there's a lot of other h264 encoders (e.g. hardware encoders) we may want to use instead
-		if (!vcodec && wrap_avformat_query_codec(output_format, AV_CODEC_ID_H264, FF_COMPLIANCE_NORMAL))
+		if (!video && !vcodec && wrap_avformat_query_codec(output_format, AV_CODEC_ID_H264, FF_COMPLIANCE_NORMAL))
 			vcodec = wrap_avcodec_find_encoder(AV_CODEC_ID_H264);
-		if (!vcodec)
+		if (!video && !vcodec)
 			vcodec = wrap_avcodec_find_encoder(output_format->video_codec);
 
 		if (!vcodec)
@@ -508,15 +567,24 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		}
 
 		s_video_codec_context->codec_type = AVMEDIA_TYPE_VIDEO;
-		s_video_codec_context->bit_rate = GSConfig.VideoCaptureBitrate * 1000;
+		s_video_codec_context->bit_rate = (video ? video->kbps : GSConfig.VideoCaptureBitrate) * 1000LL;
 		s_video_codec_context->width = s_size.x;
 		s_video_codec_context->height = s_size.y;
 		s_video_codec_context->sample_aspect_ratio = wrap_av_d2q(sample_aspect_ratio, 100000);
-		wrap_av_reduce(&s_video_codec_context->time_base.num, &s_video_codec_context->time_base.den, 10000,
-			static_cast<s64>(static_cast<double>(fps) * 10000.0), std::numeric_limits<s32>::max());
+		if (video)
+		{
+			s_video_codec_context->time_base = {1001, video->fps * 1000};
+			s_video_codec_context->framerate = {video->fps * 1000, 1001};
+		}
+		else
+		{
+			wrap_av_reduce(&s_video_codec_context->time_base.num, &s_video_codec_context->time_base.den, 10000,
+				static_cast<s64>(static_cast<double>(fps) * 10000.0), std::numeric_limits<s32>::max());
+		}
 
 		// Default to NV12 if not overridden by the user
-		const AVPixelFormat preferred_sw_pix_fmt = GSConfig.VideoCaptureFormat.empty() ? AV_PIX_FMT_NV12 : static_cast<AVPixelFormat>(std::stoi(GSConfig.VideoCaptureFormat));
+		const AVPixelFormat preferred_sw_pix_fmt = (video || GSConfig.VideoCaptureFormat.empty()) ?
+			AV_PIX_FMT_NV12 : static_cast<AVPixelFormat>(std::stoi(GSConfig.VideoCaptureFormat));
 		AVPixelFormat sw_pix_fmt = preferred_sw_pix_fmt;
 		if (vcodec->pix_fmts)
 		{
@@ -540,7 +608,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			Console.Warning("GSCapture: preferred pixel format (%d) was unsupported by the codec. Using (%d) instead.", preferred_sw_pix_fmt, sw_pix_fmt);
 
 		// Can we use hardware encoding?
-		const AVCodecHWConfig* hwconfig = wrap_avcodec_get_hw_config(vcodec, 0);
+		const AVCodecHWConfig* hwconfig = video ? nullptr : wrap_avcodec_get_hw_config(vcodec, 0);
 		if (hwconfig && hwconfig->pix_fmt != AV_PIX_FMT_NONE && hwconfig->pix_fmt != sw_pix_fmt)
 		{
 			// First index isn't our preferred pixel format, try the others, but fall back if one doesn't exist.
@@ -555,7 +623,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			}
 		}
 
-		if (GSConfig.EnableVideoCaptureParameters)
+		if (!video && GSConfig.EnableVideoCaptureParameters)
 		{
 			res = wrap_av_dict_parse_string(&s_video_codec_arguments, GSConfig.VideoCaptureParameters.c_str(), "=", ":", 0);
 			if (res < 0)
@@ -630,12 +698,16 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 
 		bool has_pixel_format_override = wrap_av_dict_get(s_video_codec_arguments, "pixel_format", nullptr, 0);
 
-		res = wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+		res = video ? OpenReplayEncoder(vcodec, *video, video->encoder != "cpu") :
+		              wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+		bool retry = video && video->encoder == "auto";
 #ifdef _WIN32
-		if (res < 0 && s_gpu_frames)
+		retry |= s_gpu_frames != nullptr;
+#endif
+		if (res < 0 && retry)
 		{
-			// The encoder refused GPU frames: reopen it on a fresh context for the readback path.
-			LogAVError(res, "GSCapture: GPU frames unavailable, using readback; avcodec_open2() with GPU frames failed: ");
+			LogAVError(res, video ? "GSCapture: hardware encoder unavailable, trying CPU: " :
+									"GSCapture: GPU frames unavailable, trying readback: ");
 			AVCodecContext* const failed = s_video_codec_context;
 			s_video_codec_context = wrap_avcodec_alloc_context3(vcodec);
 			if (s_video_codec_context)
@@ -646,6 +718,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 				s_video_codec_context->height = failed->height;
 				s_video_codec_context->sample_aspect_ratio = failed->sample_aspect_ratio;
 				s_video_codec_context->time_base = failed->time_base;
+				s_video_codec_context->framerate = failed->framerate;
 				s_video_codec_context->flags = failed->flags;
 				s_video_codec_context->pix_fmt = sw_pix_fmt;
 			}
@@ -653,16 +726,24 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			wrap_avcodec_free_context(&failed_context);
 			wrap_av_buffer_unref(&s_video_hw_frames);
 			wrap_av_buffer_unref(&s_video_hw_context);
-			ReleaseGpuFrameTextures();
-			s_gpu_frames.reset();
-			if (s_video_codec_arguments)
-				wrap_av_dict_free(&s_video_codec_arguments);
-			if (GSConfig.EnableVideoCaptureParameters)
-				wrap_av_dict_parse_string(&s_video_codec_arguments, GSConfig.VideoCaptureParameters.c_str(), "=", ":", 0);
-			res = s_video_codec_context ? wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments) :
-			                              AVERROR(ENOMEM);
-		}
+#ifdef _WIN32
+			if (s_gpu_frames)
+			{
+				ReleaseGpuFrameTextures();
+				s_gpu_frames.reset();
+				if (s_video_codec_arguments)
+					wrap_av_dict_free(&s_video_codec_arguments);
+				if (GSConfig.EnableVideoCaptureParameters)
+					wrap_av_dict_parse_string(&s_video_codec_arguments, GSConfig.VideoCaptureParameters.c_str(), "=", ":", 0);
+			}
 #endif
+			if (!s_video_codec_context)
+				res = AVERROR(ENOMEM);
+			else if (video)
+				res = OpenReplayEncoder(vcodec, *video, false);
+			else
+				res = wrap_avcodec_open2(s_video_codec_context, vcodec, &s_video_codec_arguments);
+		}
 		if (res < 0)
 		{
 			LogAVError(res, "avcodec_open2() for video failed: ");
@@ -725,6 +806,8 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		}
 
 		s_video_stream->time_base = s_video_codec_context->time_base;
+		if (video)
+			s_video_stream->avg_frame_rate = s_video_codec_context->framerate;
 		s_video_stream->sample_aspect_ratio = s_video_codec_context->sample_aspect_ratio;
 
 		s_video_packet = wrap_av_packet_alloc();
@@ -748,7 +831,15 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 			s_audio_buffer = std::make_unique<float[]>(AUDIO_BUFFER_SIZE * AUDIO_CHANNELS);
 
 		const AVCodec* acodec = nullptr;
-		if (!GSConfig.AudioCaptureCodec.empty())
+		if (video)
+		{
+#ifdef __APPLE__
+			acodec = wrap_avcodec_find_encoder_by_name("aac_at");
+#else
+			acodec = wrap_avcodec_find_encoder_by_name("aac");
+#endif
+		}
+		else if (!GSConfig.AudioCaptureCodec.empty())
 		{
 			acodec = wrap_avcodec_find_encoder_by_name(GSConfig.AudioCaptureCodec.c_str());
 			if (!acodec)
@@ -757,7 +848,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 					fmt::format("Audio codec {} not found, using default.", GSConfig.VideoCaptureCodec), Host::OSD_ERROR_DURATION);
 			}
 		}
-		if (!acodec)
+		if (!video && !acodec)
 			acodec = wrap_avcodec_find_encoder(output_format->audio_codec);
 		if (!acodec)
 		{
@@ -776,7 +867,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 
 		const s32 sample_rate = SPU2::GetConsoleSampleRate();
 		s_audio_codec_context->codec_type = AVMEDIA_TYPE_AUDIO;
-		s_audio_codec_context->bit_rate = GSConfig.AudioCaptureBitrate * 1000;
+		s_audio_codec_context->bit_rate = video ? 192000 : GSConfig.AudioCaptureBitrate * 1000;
 		s_audio_codec_context->sample_fmt = AV_SAMPLE_FMT_FLT;
 		s_audio_codec_context->sample_rate = sample_rate;
 		s_audio_codec_context->time_base = {1, sample_rate};
@@ -832,7 +923,7 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 
 		// TODO: Check channel layout support
 
-		if (GSConfig.EnableAudioCaptureParameters)
+		if (!video && GSConfig.EnableAudioCaptureParameters)
 		{
 			res = wrap_av_dict_parse_string(&s_audio_codec_arguments, GSConfig.AudioCaptureParameters.c_str(), "=", ":", 0);
 			if (res < 0)
@@ -878,6 +969,8 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 		}
 
 		s_converted_audio_frame->format = s_audio_codec_context->sample_fmt;
+		if (video)
+			s_converted_audio_frame->sample_rate = sample_rate;
 		s_converted_audio_frame->nb_samples = s_audio_frame_size;
 #if LIBAVUTIL_VERSION_MAJOR < 57
 		s_converted_audio_frame->channels = AUDIO_CHANNELS;
@@ -953,6 +1046,11 @@ bool GSCapture::BeginCapture(float fps, GSVector2i recommendedResolution, float 
 	Host::OnCaptureStarted(s_filename);
 
 	return true;
+}
+
+bool GSCapture::ShouldCaptureFrame()
+{
+	return IsCapturingVideo() && (!s_export_video || s_export_video->options.TakePicture(s_export_video->input++));
 }
 
 bool GSCapture::DeliverVideoFrame(GSTexture* stex)
@@ -1509,6 +1607,9 @@ bool GSCapture::ReceivePackets(AVCodecContext* codec_context, AVStream* stream, 
 
 		packet->stream_index = stream->index;
 
+		if (s_export_video && stream == s_video_stream && packet->duration <= 0)
+			packet->duration = 1;
+
 		// in case the frame rate changed...
 		wrap_av_packet_rescale_ts(packet, codec_context->time_base, stream->time_base);
 
@@ -1519,6 +1620,18 @@ bool GSCapture::ReceivePackets(AVCodecContext* codec_context, AVStream* stream, 
 			return false;
 		}
 
+		if (s_export_video)
+		{
+			if (s_format_context->pb->error < 0)
+			{
+				LogAVError(s_format_context->pb->error, "Writing the MP4 failed: ");
+				return false;
+			}
+			if (stream == s_video_stream)
+				s_export_video->packets++;
+			else
+				s_export_video->wrote_audio = true;
+		}
 		if (!s_video_stream || stream == s_video_stream)
 			s_wrote_media = true;
 
@@ -1618,14 +1731,24 @@ s64 GSCapture::GetVideoFrameCount()
 bool GSCapture::SendPartialReplayAudioFrame()
 {
 	// Replay audio ends with its last emulated frame; send the incomplete codec frame when the codec accepts one.
-	if (!s_audio_stream || s_audio_frame_pos == 0 ||
-		!(s_audio_codec_context->codec->capabilities & (AV_CODEC_CAP_VARIABLE_FRAME_SIZE | AV_CODEC_CAP_SMALL_LAST_FRAME)))
-	{
+	if (!s_audio_stream || s_audio_frame_pos == 0)
 		return true;
+
+	if (!(s_audio_codec_context->codec->capabilities & (AV_CODEC_CAP_VARIABLE_FRAME_SIZE | AV_CODEC_CAP_SMALL_LAST_FRAME)))
+	{
+		if (!s_export_video)
+			return true;
+
+		// AudioToolbox needs a complete last packet. Pad only its unused samples with silence.
+		const u32 stride = s_audio_frame_bps * (s_audio_frame_planar ? 1 : AUDIO_CHANNELS);
+		for (u32 plane = 0; plane < (s_audio_frame_planar ? AUDIO_CHANNELS : 1); plane++)
+			std::memset(s_converted_audio_frame->data[plane] + s_audio_frame_pos * stride, 0,
+				(s_audio_frame_size - s_audio_frame_pos) * stride);
+		s_audio_frame_pos = s_audio_frame_size;
 	}
 
 	s_converted_audio_frame->nb_samples = s_audio_frame_pos;
-	s_converted_audio_frame->pts = s_swr_context ? wrap_swr_next_pts(s_swr_context, s_next_audio_pts) : s_next_audio_pts;
+	s_converted_audio_frame->pts = s_swr_context && !s_export_video ? wrap_swr_next_pts(s_swr_context, s_next_audio_pts) : s_next_audio_pts;
 	s_next_audio_pts += s_audio_frame_pos;
 	s_audio_frame_pos = 0;
 	const int res = wrap_avcodec_send_frame(s_audio_codec_context, s_converted_audio_frame);
@@ -1650,7 +1773,14 @@ bool GSCapture::ProcessAudioPackets(std::optional<s64> video_pts)
 
 		// In case the encoder is still using it.
 		if (s_audio_frame_pos == 0)
-			wrap_av_frame_make_writable(s_converted_audio_frame);
+		{
+			const int result = wrap_av_frame_make_writable(s_converted_audio_frame);
+			if (result < 0)
+			{
+				LogAVError(result, "av_frame_make_writable() for audio failed: ");
+				return false;
+			}
+		}
 
 		// Grab as many source frames as we can.
 		const u32 contig_frames = std::min(pending_frames, AUDIO_BUFFER_SIZE - s_audio_buffer_read_pos);
@@ -1700,6 +1830,8 @@ bool GSCapture::ProcessAudioPackets(std::optional<s64> video_pts)
 			}
 
 			const int res = wrap_swr_convert(s_swr_context, output, this_batch, &input, this_batch);
+			if (s_export_video && res >= 0 && static_cast<u32>(res) != this_batch)
+				return false;
 			if (res < 0)
 			{
 				LogAVError(res, "swr_convert() failed: ");
@@ -1717,9 +1849,9 @@ bool GSCapture::ProcessAudioPackets(std::optional<s64> video_pts)
 		{
 			s_audio_frame_pos = 0;
 
-			if (!s_swr_context)
+			if (!s_swr_context || s_export_video)
 			{
-				// PTS is simply frames.
+				// Export converts format only, so timestamps count original stereo samples.
 				s_converted_audio_frame->pts = s_next_audio_pts;
 			}
 			else
@@ -1811,8 +1943,17 @@ bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 		finalized = flush_encoder(s_video_codec_context, s_video_stream, s_video_packet) && finalized;
 		finalized = flush_encoder(s_audio_codec_context, s_audio_stream, s_audio_packet) && finalized;
 
+		if (s_export_video && (!s_export_video->wrote_audio || s_export_video->packets != s_next_video_pts ||
+							   s_export_video->options.Pictures(s_export_video->input) != s_next_video_pts))
+		{
+			Console.Error("GSCapture: missing MP4 video or audio packets.");
+			finalized = false;
+		}
+
 		// end of file!
 		res = wrap_av_write_trailer(s_format_context);
+		if (s_export_video && res >= 0 && s_format_context->pb->error < 0)
+			res = s_format_context->pb->error;
 		if (res < 0)
 		{
 			LogAVError(res, "av_write_trailer() failed: ");
@@ -1883,6 +2024,7 @@ bool GSCapture::InternalEndCapture(std::unique_lock<std::mutex>& lock)
 	s_filename.clear();
 	s_force_audio_video = false;
 	s_recording_replay = false;
+	s_export_video.reset();
 	s_wrote_media = false;
 	return finalized;
 }

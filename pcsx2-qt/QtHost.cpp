@@ -139,6 +139,7 @@ static std::string s_netplay_record;
 static std::string s_netplay_state;
 // The command line plays back a recorded match.
 static bool s_netplay_replay = false;
+static std::optional<Netplay::ReplayVideo> s_netplay_video;
 // A plain game starts from this state in place of booting, as NA228's fast start does.
 static std::string s_fast_start;
 // The two players' names, which a match draws by their sides of the game's HUD.
@@ -389,7 +390,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 							 input_recording_video_frames](VMBootResult result, const Error& error) {
 		if (result != VMBootResult::StartupSuccess)
 		{
-			if (!input_recording_video.empty() || s_capture_script_requested)
+			if (!input_recording_video.empty() || s_capture_script_requested || s_netplay_video)
 			{
 				Console.Error("Recording capture failed to boot: %s", error.GetDescription().c_str());
 				g_emu_thread->getEventLoop()->quit();
@@ -436,7 +437,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 			}
 		}
 
-		if (s_capture_script_requested || !input_recording_video.empty() || (!s_agent_replay_mode && !Host::GetBoolSettingValue("UI", "StartPaused", false)))
+		if (s_netplay_video || s_capture_script_requested || !input_recording_video.empty() || (!s_agent_replay_mode && !Host::GetBoolSettingValue("UI", "StartPaused", false)))
 		{
 			// This will come back and call OnVMResumed().
 			VMManager::SetState(VMState::Running);
@@ -2664,6 +2665,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    <file>.sync.\n");
 	std::fprintf(stderr, "  -netplay-replay <file>: Plays back a recorded match on the game given, as it went, and ends it\n"
 						 "    where a sync check differs.\n");
+	std::fprintf(stderr, "  -netplay-video <file.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu>:\n"
+						 "    Exports -netplay-replay with -surfaceless at 720p, 1080p, 1440p or 2160p.\n");
 	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
 						 "    which both PCs load, instead of from power-on.\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
@@ -3271,6 +3274,27 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_netplay = Netplay::SessionConfig{.make_state_script = script, .make_state_path = (++it)->toStdString()};
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-netplay-video")))
+			{
+				if (s_netplay_video || std::distance(it, args.end()) < 7)
+				{
+					std::fprintf(stderr, "Expected one -netplay-video <file.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu>.\n");
+					return false;
+				}
+				auto& video = s_netplay_video.emplace();
+				video.path = (++it)->toStdString();
+				video.width = (++it)->toInt();
+				video.height = (++it)->toInt();
+				video.fps = (++it)->toInt();
+				video.kbps = (++it)->toInt();
+				video.encoder = (++it)->toStdString();
+				if (!video.Valid() || !StringUtil::compareNoCase(Path::GetExtension(video.path), "mp4") ||
+					FileSystem::FileExists(video.path.c_str()))
+				{
+					std::fprintf(stderr, "Invalid netplay video settings or MP4 destination already exists.\n");
+					return false;
+				}
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-replay")))
 			{
 				s_netplay = Netplay::SessionConfig{.replay_path = (++it)->toStdString()};
@@ -3493,6 +3517,20 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		autoboot.reset();
 	}
 
+	if (s_netplay_video)
+	{
+		if (!s_surfaceless_mode || !s_netplay || s_netplay->replay_path.empty() || !autoboot ||
+			s_capture_script_requested || !s_netplay_record.empty() || !autoboot->input_recording.empty() ||
+			autoboot->state_index || !autoboot->save_state.empty())
+		{
+			std::fprintf(stderr, "-netplay-video requires -surfaceless and -netplay-replay without another recording or state.\n");
+			return false;
+		}
+		s_netplay->video = s_netplay_video;
+		autoboot->start_unlimited = true;
+		autoboot->start_unlimited_frame_count = 0;
+		autoboot->disable_achievements_hardcore_mode = true;
+	}
 	if (s_netplay)
 	{
 		if (!autoboot || autoboot->filename.empty())
@@ -3877,6 +3915,8 @@ shutdown_and_exit:
 	if (s_base_settings_interface->IsDirty())
 		s_base_settings_interface->Save();
 
+	if (s_netplay_video && Netplay::GetRoomState().end_code != "replay_over")
+		return EXIT_FAILURE;
 	if (s_input_recording_video_requested && !g_InputRecording.didVideoCaptureComplete())
 	{
 		Console.Error("Input recording video capture did not complete successfully.");

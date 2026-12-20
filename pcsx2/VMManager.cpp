@@ -2006,7 +2006,7 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 		}
 	}
 
-	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state && !Netplay::IsActive())
+	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state && !Netplay::IsActive() && !Netplay::IsVideoSession())
 	{
 		std::string resume_file_name(GetCurrentSaveStateFileName(-1));
 		if (!resume_file_name.empty())
@@ -4494,8 +4494,8 @@ void VMManager::UpdateInhibitScreensaver(bool inhibit)
 
 void VMManager::SaveSessionTime(const std::string& prev_serial, const u32 prev_crc)
 {
-	// Don't save time when running dumps, just messes up your list.
-	if (GSDumpReplayer::IsReplayingDump())
+	// Rendering dumps and exporting replays are not play time.
+	if (GSDumpReplayer::IsReplayingDump() || Netplay::IsVideoSession())
 		return;
 
 	if (!prev_serial.empty())

@@ -7,6 +7,7 @@
 #include "Recording/Utilities/InputRecordingLogger.h"
 #include "DebugTools/Debug.h"
 #include "Host.h"
+#include "Netplay.h"
 #include "VMManager.h"
 #include "CDVD/CDVD.h"
 #include "Input/InputManager.h"
@@ -773,6 +774,50 @@ TEST(InputRecordingCapture, RejectsInvalidMarkerSelection)
 {
 	for (const std::string_view value : {"", "0", "1,", ",1", "1,,2", "1--2", "5-3", "a", "4294967296"})
 		EXPECT_FALSE(ParseInputRecordingCaptureMarkers(value).has_value()) << value;
+}
+
+TEST(NetplayReplayVideo, ValidatesGeometryRateBitrateAndEncoder)
+{
+	Netplay::ReplayVideo video{"match.mp4", 1280, 720, 30, 6000, "auto"};
+	EXPECT_TRUE(video.Valid());
+	video = {"match.mp4", 1920, 1080, 60, 12000, "gpu"};
+	EXPECT_TRUE(video.Valid());
+	video = {"match.mp4", 2560, 1440, 30, 18000, "cpu"};
+	EXPECT_TRUE(video.Valid());
+	video = {"match.mp4", 3840, 2160, 60, 30000, "auto"};
+	EXPECT_TRUE(video.Valid());
+	video.height = 1080;
+	EXPECT_FALSE(video.Valid());
+	video.height = 2160;
+	video.fps = 24;
+	EXPECT_FALSE(video.Valid());
+	video.fps = 30;
+	video.kbps = 0;
+	EXPECT_FALSE(video.Valid());
+	video.kbps = std::numeric_limits<s32>::max();
+	EXPECT_FALSE(video.Valid());
+	video.kbps = 6000;
+	video.encoder = "other";
+	EXPECT_FALSE(video.Valid());
+}
+
+TEST(NetplayReplayVideo, HalfRateStartsWithTheFirstInputAndKeepsTheOddTail)
+{
+	Netplay::ReplayVideo video{"match.mp4", 1280, 720, 30, 6000, "auto"};
+	for (const int fps : {30, 60})
+	{
+		video.fps = fps;
+		s64 pictures = 0;
+		EXPECT_EQ(video.Pictures(0), 0);
+		for (u32 input = 0; input < 7; input++)
+		{
+			const bool take = video.TakePicture(input);
+			EXPECT_EQ(take, fps == 60 || input == 0 || input == 2 || input == 4 || input == 6);
+			pictures += take;
+			EXPECT_EQ(video.Pictures(input + 1), pictures);
+		}
+		EXPECT_EQ(pictures, fps == 30 ? 4 : 7);
+	}
 }
 
 TEST(InputRecordingCapture, SelectsRequestedMarkerOrdinals)

@@ -177,6 +177,32 @@ Capture timing, resolution changes, and renderer switches still need proper
 runtime testing; unit tests cover parsing,
 validation, and resolution selection, not encoder or emulator output.
 
+## Netplay replay export
+
+Use a fresh output filename with the game's usual replay arguments:
+
+`-surfaceless -netplay-replay <recording> -netplay-video <output.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu>`
+
+This exports the recorded match without host overlays. Each input supplies one
+NTSC interval, starting after the boot VSync. At 60 the video gets every picture
+(60000/1001 fps). At 30 it gets pictures 0, 2, 4 and so on (30000/1001 fps).
+Both modes keep the complete stereo game audio, before host volume and mute.
+Export runs uncapped and does not add play time or change capture preferences.
+
+Choose 1280×720, 1920×1080, 2560×1440 or 3840×2160. The video bitrate is in
+kilobits per second. MP4 contains H.264 and 192 kb/s AAC. Windows uses Media
+Foundation and FFmpeg AAC. macOS uses VideoToolbox and AudioToolbox. Explicit
+GPU or CPU selection requires that system encoder at the requested size and
+rate. Automatic retries on CPU if hardware encoder initialization fails.
+
+PINE 0x80 reports the input count in `frame` against the recording's total.
+Reaching the total still leaves the last frame and encoder flush to finish.
+Cancel with PINE 0x84 version 1. Use a staging path and discard it after
+cancellation or failure. PCSX2 exits automatically. Only exit 0 means the
+movie was finalized. A successful export logs `Netplay video: complete`.
+Session failures log `Netplay video: failed: <reason>`. Invalid arguments
+and startup errors can exit before the session starts.
+
 ## Marker capture
 
 Capture is enabled by any of these options, which require

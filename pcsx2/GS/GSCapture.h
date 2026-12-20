@@ -9,6 +9,11 @@
 #include "common/SmallString.h"
 #include "GSVector.h"
 
+namespace Netplay
+{
+	struct ReplayVideo;
+}
+
 namespace Threading
 {
 class ThreadHandle;
@@ -21,6 +26,8 @@ namespace GSCapture
 {
 	bool BeginCapture(float fps, GSVector2i recommendedResolution, float aspect, std::string filename, bool force_audio_video,
 		bool recording_replay = false);
+	bool BeginReplayVideo(const Netplay::ReplayVideo& video);
+	bool ShouldCaptureFrame();
 	bool DeliverReplayAudio(const std::vector<float>& samples);
 	s64 GetVideoFrameCount();
 	bool DeliverVideoFrame(GSTexture* stex);
