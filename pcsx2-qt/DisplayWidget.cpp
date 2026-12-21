@@ -9,6 +9,7 @@
 #include "pcsx2/ImGui/FullscreenUI.h"
 #include "pcsx2/ImGui/ImGuiManager.h"
 #include "pcsx2/Netplay.h"
+#include "pcsx2/NetplayChat.h"
 
 #include "common/Assertions.h"
 #include "common/Console.h"
@@ -17,6 +18,7 @@
 #include <QtCore/QTimer>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QInputMethodEvent>
 #include <QtGui/QResizeEvent>
 #include <QtGui/QScreen>
 #include <QtGui/QWindow>
@@ -239,6 +241,94 @@ void DisplaySurface::updateCenterPos()
 #endif
 }
 
+// Queue text together with the physical event, even before the first overlay draw. The
+// CPU resolves hotkeys, composition and game input in the exact order Qt received them.
+static void QueueChatKey(const QKeyEvent* event)
+{
+	using Edit = NetplayChat::Edit;
+	const Qt::KeyboardModifiers mods = event->modifiers();
+	NetplayChat::Key data;
+	data.repeat = event->isAutoRepeat();
+	data.shift = mods.testFlag(Qt::ShiftModifier);
+	data.control = mods.testFlag(Qt::ControlModifier);
+	data.alt = mods.testFlag(Qt::AltModifier);
+	const bool pressed = event->type() == QEvent::KeyPress;
+	if (pressed)
+	{
+		if (data.control && !data.alt)
+		{
+			switch (event->key())
+			{
+				case Qt::Key_A: data.edit = Edit::SelectAll; break;
+				case Qt::Key_C: data.edit = Edit::Copy; break;
+				case Qt::Key_V: data.edit = Edit::Paste; break;
+				case Qt::Key_X: data.edit = Edit::Cut; break;
+			}
+		}
+		else
+		{
+			switch (event->key())
+			{
+				case Qt::Key_Enter:
+				case Qt::Key_Return: data.edit = Edit::Send; break;
+				case Qt::Key_Backspace: data.edit = Edit::Backspace; break;
+				case Qt::Key_Delete: data.edit = Edit::Delete; break;
+				case Qt::Key_Left: data.edit = Edit::Left; break;
+				case Qt::Key_Right: data.edit = Edit::Right; break;
+				case Qt::Key_Home: data.edit = Edit::Home; break;
+				case Qt::Key_End: data.edit = Edit::End; break;
+				case Qt::Key_PageUp: data.edit = Edit::Older; break;
+				case Qt::Key_PageDown: data.edit = Edit::Newer; break;
+				default: data.text = event->text().left(320).toStdString(); break;
+			}
+		}
+	}
+	InputManager::EnqueueKeyboardEvent(InputManager::MakeHostKeyboardKey(QtUtils::KeyEventToCode(event)), pressed, std::move(data));
+}
+
+static bool ChatInputEvent(QEvent* event)
+{
+	if (!NetplayChat::Enabled())
+		return false;
+	if (event->type() == QEvent::FocusOut)
+		InputManager::EnqueueKeyboardFocusLoss();
+	if (!NetplayChat::Open())
+		return false;
+	switch (event->type())
+	{
+		case QEvent::ShortcutOverride:
+			event->accept();
+			return true;
+		case QEvent::InputMethodQuery:
+		{
+			auto* query = static_cast<QInputMethodQueryEvent*>(event);
+			query->setValue(Qt::ImEnabled, true);
+			event->accept();
+			return true;
+		}
+		case QEvent::InputMethod:
+		{
+			const QString text = static_cast<QInputMethodEvent*>(event)->commitString();
+			if (!text.isEmpty())
+				InputManager::EnqueueKeyboardEvent(InputManager::MakeHostKeyboardKey(0), true, {text.left(320).toStdString()});
+			return true;
+		}
+		case QEvent::Wheel:
+		{
+			const int delta = static_cast<QWheelEvent*>(event)->angleDelta().y();
+			if (delta)
+			{
+				NetplayChat::Key data;
+				data.edit = delta > 0 ? NetplayChat::Edit::Older : NetplayChat::Edit::Newer;
+				InputManager::EnqueueKeyboardEvent(InputManager::MakeHostKeyboardKey(0), true, std::move(data));
+			}
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
 // Keyboard focus and child windows are inconsistant across platforms;
 // Windows: Can programmatically focus the child window, NVidia overlay can defocus it.
 // X11: Can programmatically focus the child window.
@@ -254,6 +344,12 @@ void DisplaySurface::handleKeyInputEvent(QEvent* event)
 		case QEvent::KeyRelease:
 		{
 			const QKeyEvent* key_event = static_cast<QKeyEvent*>(event);
+
+			if (NetplayChat::Enabled())
+			{
+				QueueChatKey(key_event);
+				return;
+			}
 
 			// Forward text input to imgui.
 			if (ImGuiManager::WantsTextInput() && key_event->type() == QEvent::KeyPress)
@@ -315,6 +411,8 @@ void DisplaySurface::onResizeDebounceTimer()
 
 bool DisplaySurface::event(QEvent* event)
 {
+	if (ChatInputEvent(event))
+		return true;
 	switch (event->type())
 	{
 		case QEvent::KeyPress:
@@ -478,6 +576,8 @@ bool DisplaySurface::event(QEvent* event)
 
 bool DisplaySurface::eventFilter(QObject* object, QEvent* event)
 {
+	if (ChatInputEvent(event))
+		return true;
 	switch (event->type())
 	{
 		case QEvent::KeyPress:

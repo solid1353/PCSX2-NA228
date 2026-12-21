@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Config.h"
+#include "Host.h"
 #include "Input/InputManager.h"
+#include "NetplayChat.h"
 #include "LayeredSettingsInterface.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadBase.h"
@@ -421,4 +423,143 @@ TEST_F(HostEventQueueTest, ReloadBindingsClearsDeferredHotkeys)
 	InputManager::ReloadBindings(m_layered_settings, m_settings, m_settings, false, false);
 	InputManager::DrainHostEvents(false);
 	EXPECT_TRUE(g_stub_hotkey_events.empty());
+}
+
+namespace
+{
+	class MatchChatTest : public HostEventQueueTest
+	{
+	protected:
+		void SetUp() override
+		{
+			HostEventQueueTest::SetUp();
+			auto lock = Host::GetSettingsLock();
+			auto* settings = static_cast<LayeredSettingsInterface*>(Host::GetSettingsInterface());
+			m_previous = settings->GetLayer(LayeredSettingsInterface::LAYER_BASE);
+			settings->SetLayer(LayeredSettingsInterface::LAYER_BASE, &m_settings);
+		}
+
+		void TearDown() override
+		{
+			NetplayChat::Stop();
+			{
+				auto lock = Host::GetSettingsLock();
+				static_cast<LayeredSettingsInterface*>(Host::GetSettingsInterface())->SetLayer(LayeredSettingsInterface::LAYER_BASE, m_previous);
+			}
+			HostEventQueueTest::TearDown();
+		}
+
+		void ConfigureBindings() override
+		{
+			HostEventQueueTest::ConfigureBindings();
+			m_settings.SetStringList("Pad1", "Up", {"Keyboard/W", "Pointer-0/Button0"});
+			m_settings.SetStringList("Hotkeys/Netplay", "NetplayOpenChat", {"Keyboard/E"});
+			m_settings.SetStringList("Hotkeys/Netplay", "NetplayToggleChat", {"Keyboard/Alt & Keyboard/E"});
+			m_settings.SetStringList("Hotkeys/Netplay", "NetplayCloseChat", {"Keyboard/Backspace"});
+		}
+
+		static void Tap(u32 code, NetplayChat::Key data = {})
+		{
+			InputManager::EnqueueKeyboardEvent(InputManager::MakeHostKeyboardKey(code), true, std::move(data));
+			InputManager::EnqueueKeyboardEvent(InputManager::MakeHostKeyboardKey(code), false, {});
+		}
+
+		SettingsInterface* m_previous = nullptr;
+	};
+} // namespace
+
+TEST_F(MatchChatTest, KeyboardAndGamepadReleaseIndependentlyThroughDeferredPoll)
+{
+	NetplayChat::Start(true, {});
+	Press("Pointer-0/Button0", 1);
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 1);
+	Tap(69, {"e"});
+	Tap(69, {"e"});
+	InputManager::DrainHostEvents(true);
+	EXPECT_FLOAT_EQ(PadUp(0), 255);
+	Press("Pointer-0/Button0", 0);
+	EXPECT_FLOAT_EQ(PadUp(0), 0);
+	Tap(13, {.edit = NetplayChat::Edit::Send});
+	InputManager::DrainHostEvents(false);
+	EXPECT_FALSE(NetplayChat::Open());
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+	NetplayChat::Service([](u32 id, std::string_view text) {
+		EXPECT_EQ(id, 1u);
+		EXPECT_EQ(text, "e");
+	});
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(87), 0);
+	InputManager::DrainHostEvents(false);
+	EXPECT_FLOAT_EQ(PadUp(0), 0);
+	Press("Keyboard/W", 1);
+	EXPECT_FLOAT_EQ(PadUp(0), 255);
+}
+
+TEST_F(MatchChatTest, ToggleCloseAndFocusLossKeepDraftWithoutTypingTheShortcut)
+{
+	NetplayChat::Start(false, {});
+	Tap(69, {"e"});
+	Tap(87, {"ação"});
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(18), 1);
+	Tap(69, {.text = "e", .alt = true});
+	InputManager::EnqueueHostEvent(InputManager::MakeHostKeyboardKey(18), 0);
+	InputManager::DrainHostEvents(true);
+	EXPECT_FALSE(NetplayChat::Open());
+	Tap(69);
+	Tap(8);
+	InputManager::DrainHostEvents(false);
+	EXPECT_FALSE(NetplayChat::Open());
+	Tap(69);
+	InputManager::EnqueueKeyboardFocusLoss();
+	InputManager::DrainHostEvents(false);
+	EXPECT_FALSE(NetplayChat::Open());
+	Tap(69);
+	InputManager::DrainHostEvents(false);
+	const auto view = NetplayChat::GetView();
+	ASSERT_TRUE(view);
+	EXPECT_EQ(view->draft, "ação");
+	EXPECT_EQ(view->characters, 4u);
+	EXPECT_TRUE(g_stub_hotkey_events.empty());
+}
+
+TEST_F(MatchChatTest, RepeatedMessagesHaveOneCopyAndUntrustedTextStaysOut)
+{
+	NetplayChat::Start(false, NA228Detection::MakePlayerNames("José", "Alice"));
+	NetplayChat::Enqueue(1, "\xc0\xaf");
+	NetplayChat::Enqueue(1, "line\nbreak");
+	NetplayChat::Enqueue(1, std::string(161, 'a'));
+	NetplayChat::Enqueue(1, "\xed\xa0\x80");
+	for (int i = 0; i < 2; ++i)
+		NetplayChat::Service([](u32, std::string_view) { ADD_FAILURE(); });
+	EXPECT_FALSE(NetplayChat::GetView());
+	NetplayChat::Enqueue(2, "Olá!");
+	NetplayChat::Enqueue(2, "Olá!");
+	NetplayChat::Service([](u32 id, std::string_view text) {
+		EXPECT_EQ(id, 2u);
+		EXPECT_TRUE(text.empty());
+	});
+	NetplayChat::Activate(NetplayChat::Action::Open);
+	auto view = NetplayChat::GetView();
+	ASSERT_TRUE(view);
+	ASSERT_EQ(view->lines.size(), 1u);
+	EXPECT_EQ(view->lines[0].text, "Olá!");
+	EXPECT_EQ(view->names[1], "1P José");
+	NetplayChat::Stop();
+	EXPECT_FALSE(NetplayChat::GetView());
+}
+
+TEST_F(MatchChatTest, DisabledAndDisconnectedChatLeaveNormalBindingsAlone)
+{
+	Tap(69);
+	InputManager::DrainHostEvents(false);
+	EXPECT_EQ(g_stub_hotkey_events.size(), 2u);
+	m_settings.SetBoolValue("Netplay", "EnableChat", false);
+	NetplayChat::Start(true, {});
+	Tap(69);
+	InputManager::DrainHostEvents(false);
+	EXPECT_EQ(g_stub_hotkey_events.size(), 4u);
+	NetplayChat::Enqueue(1, "hidden");
+	NetplayChat::Service([](u32, std::string_view text) { EXPECT_TRUE(text.empty()); });
+	EXPECT_FALSE(NetplayChat::Enabled());
+	EXPECT_FALSE(NetplayChat::Open());
+	EXPECT_FALSE(NetplayChat::GetView());
 }

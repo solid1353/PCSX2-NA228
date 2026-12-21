@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Netplay.h"
+#include "NetplayChat.h"
 #include "NetplayTiming.h"
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
@@ -129,6 +130,9 @@ namespace Netplay
 		// The guest echoes its own timing in StartAck.
 		Start = 3,
 		StartAck = 4,
+		// A connection-local ID followed by UTF-8 (Chat) or just the ID (ChatAck).
+		Chat = 5,
+		ChatAck = 6,
 	};
 
 	static constexpr size_t INPUT_HEADER_SIZE = 36;
@@ -652,6 +656,18 @@ namespace Netplay
 
 	static void OnJuiceReceived(juice_agent_t*, const char* data, size_t size, void*)
 	{
+		// Keep chat out of gameplay's queue, RNG, wakeups and peer progress accounting.
+		const auto* packet = reinterpret_cast<const u8*>(data);
+		if (size >= COMMON_SIZE && (packet[7] == static_cast<u8>(PacketType::Chat) ||
+				packet[7] == static_cast<u8>(PacketType::ChatAck)))
+		{
+			const bool ack = packet[7] == static_cast<u8>(PacketType::ChatAck);
+			constexpr size_t header = COMMON_SIZE + 4;
+			if (Read32(packet) == MAGIC && packet[4] == VERSION && packet[6] == 0 &&
+				(ack ? size == header : (size > header && size <= header + NetplayChat::MAX_BYTES)))
+				NetplayChat::Enqueue(Read32(packet + COMMON_SIZE), {data + header, size - header});
+			return;
+		}
 		{
 			std::lock_guard lock(s_inbox_mutex);
 			// A simulated lag holds the packet, as if it arrived later: it counts from then for everything, the ping too.
@@ -1197,6 +1213,7 @@ namespace Netplay
 
 	static void CloseConnection()
 	{
+		NetplayChat::Stop();
 		s_staged_present_pending = false;
 		s_stop_session.store(true, std::memory_order_release);
 		s_inbox_changed.notify_all();
@@ -1235,6 +1252,19 @@ namespace Netplay
 		packet[5] = static_cast<u8>(s_config.timing.delay);
 		packet[6] = static_cast<u8>((type == PacketType::Start || type == PacketType::StartAck) ? s_app_mode : count);
 		packet[7] = static_cast<u8>(type);
+	}
+
+	static void ServiceChat()
+	{
+		const NetplayTiming::Scope timing(NetplayTiming::CPU::Network);
+		NetplayChat::Service([](u32 id, std::string_view text) {
+			std::array<u8, COMMON_SIZE + 4 + NetplayChat::MAX_BYTES> packet;
+			WriteCommon(packet.data(), text.empty() ? PacketType::ChatAck : PacketType::Chat);
+			Write32(packet.data() + COMMON_SIZE, id);
+			if (!text.empty())
+				std::memcpy(packet.data() + COMMON_SIZE + 4, text.data(), text.size());
+			SendPacket(packet.data(), COMMON_SIZE + 4 + text.size());
+		});
 	}
 
 	static void SendInputs()
@@ -1403,6 +1433,9 @@ namespace Netplay
 		const u64 value = size >= COMMON_SIZE + 8 ? Read64(&packet[COMMON_SIZE]) : 0;
 		switch (type)
 		{
+			case PacketType::Chat:
+			case PacketType::ChatAck:
+				return; // Diverted before entering the game inbox.
 			case PacketType::Input:
 				if (s_phase != Phase::Playing)
 					break;
@@ -2545,6 +2578,7 @@ namespace Netplay
 			s_live->started = Common::Timer::GetCurrentValue();
 			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
 				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
+			NetplayChat::Start(s_config.host, s_player_names);
 			Console.WriteLn("Netplay: the match starts.");
 			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
 			{
@@ -2649,6 +2683,7 @@ namespace Netplay
 			std::lock_guard lock(s_stats_mutex);
 			s_stats.wait_ms += (waited_ms - s_stats.wait_ms) * WAIT_AVERAGE_WEIGHT;
 		}
+		ServiceChat();
 
 		s_frame++;
 		s_playing_frame.store(s_frame, std::memory_order_release);
@@ -2850,6 +2885,7 @@ namespace Netplay
 			live.started = Common::Timer::GetCurrentValue();
 			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
 				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
+			NetplayChat::Start(s_config.host, s_player_names);
 			Console.WriteLn("Netplay: the match starts.");
 			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
 			{
@@ -3060,6 +3096,7 @@ namespace Netplay
 			std::lock_guard lock(s_stats_mutex);
 			s_stats.wait_ms += (waited_ms - s_stats.wait_ms) * WAIT_AVERAGE_WEIGHT;
 		}
+		ServiceChat();
 
 		Input held = NEUTRAL_INPUT;
 		if (!ReconcileLive(frame, held) || s_local[frame % RING_SIZE].tag != frame + 1)

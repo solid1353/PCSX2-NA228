@@ -6,6 +6,7 @@
 #include "Input/InputManager.h"
 #include "Input/InputSource.h"
 #include "Netplay.h"
+#include "NetplayChat.h"
 #include "NetplayTiming.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
@@ -99,6 +100,8 @@ struct PadVibrationBinding
 // ------------------------------------------------------------------------
 namespace InputManager
 {
+	static std::shared_ptr<InputBinding> ParseBinding(const std::string_view binding, const InputEventHandler& handler);
+	static void ClearSource(InputBindingKey key, bool cancel);
 	static std::optional<InputBindingKey> ParseHostKeyboardKey(const std::string_view source, const std::string_view sub_binding);
 	static std::optional<InputBindingKey> ParsePointerKey(const std::string_view source, const std::string_view sub_binding);
 
@@ -145,7 +148,14 @@ static bool s_physical_input_disabled = false;
 static VibrationBindingArray s_pad_vibration_array;
 static std::mutex s_binding_map_write_lock;
 static std::mutex s_host_event_mutex;
-static std::vector<std::pair<InputBindingKey, float>> s_host_event_queue;
+struct HostEvent
+{
+	InputBindingKey key;
+	float value;
+	NetplayChat::Key data;
+	bool focus_loss = false;
+};
+static std::vector<HostEvent> s_host_event_queue;
 static std::vector<std::pair<std::shared_ptr<InputBinding>, s32>> s_deferred_hotkeys;
 static bool s_defer_hotkey_handlers = false;
 
@@ -175,7 +185,38 @@ static std::atomic<InputLayout> s_gamepad_icon_preference = InputLayout::Unknown
 // ------------------------------------------------------------------------
 // Hotkeys
 // ------------------------------------------------------------------------
-static const HotkeyInfo* const s_hotkey_list[] = {g_common_hotkeys, g_gs_hotkeys, g_host_hotkeys};
+// Chat chords have their own masks: an inactive action must never shadow a game binding,
+// and the longest matching chord must win before the first key reaches the game or editor.
+namespace
+{
+	struct ChatBinding
+	{
+		std::shared_ptr<InputBinding> binding;
+		NetplayChat::Action action;
+	};
+	struct HeldKey
+	{
+		InputBindingKey key;
+		bool consumed = false;
+		bool repeat = false;
+	};
+	static std::vector<ChatBinding> s_chat_bindings;
+	static std::vector<HeldKey> s_held;
+	static void ActivateChat(NetplayChat::Action action);
+}
+
+BEGIN_HOTKEY_LIST(s_chat_hotkeys)
+DEFINE_HOTKEY("NetplayOpenChat", TRANSLATE_NOOP("Hotkeys", "Netplay"), TRANSLATE_NOOP("Hotkeys", "Open chat"),
+	[](s32 pressed) { if (pressed > 0) ActivateChat(NetplayChat::Action::Open); })
+DEFINE_HOTKEY("NetplayCloseChat", TRANSLATE_NOOP("Hotkeys", "Netplay"), TRANSLATE_NOOP("Hotkeys", "Close chat"),
+	[](s32 pressed) { if (pressed > 0) ActivateChat(NetplayChat::Action::Close); })
+DEFINE_HOTKEY("NetplayToggleChat", TRANSLATE_NOOP("Hotkeys", "Netplay"), TRANSLATE_NOOP("Hotkeys", "Toggle chat"),
+	[](s32 pressed) { if (pressed > 0) ActivateChat(NetplayChat::Action::Toggle); })
+DEFINE_HOTKEY("NetplayToggleChatNotifications", TRANSLATE_NOOP("Hotkeys", "Netplay"), TRANSLATE_NOOP("Hotkeys", "Toggle chat notifications"),
+	[](s32 pressed) { if (pressed > 0) ActivateChat(NetplayChat::Action::Notifications); })
+END_HOTKEY_LIST()
+
+static const HotkeyInfo* const s_hotkey_list[] = {g_common_hotkeys, g_gs_hotkeys, g_host_hotkeys, s_chat_hotkeys};
 
 namespace
 {
@@ -190,6 +231,10 @@ namespace
 // Run by the NA2.28 app, the hotkeys a player gets, in the order its Hotkeys window lists them, under the names it
 // gives them, with the inputs a new settings file or Restore Defaults binds them to.
 static constexpr NA228AppHotkey s_na228_app_hotkeys[] = {
+	{"NetplayOpenChat", TRANSLATE_NOOP("Hotkeys", "Open chat"), {"Keyboard/T"}},
+	{"NetplayCloseChat", TRANSLATE_NOOP("Hotkeys", "Close chat"), {"Keyboard/Escape"}},
+	{"NetplayToggleChat", TRANSLATE_NOOP("Hotkeys", "Toggle chat"), {"Keyboard/Alt & Keyboard/T"}},
+	{"NetplayToggleChatNotifications", TRANSLATE_NOOP("Hotkeys", "Toggle chat notifications"), {"Keyboard/Alt & Keyboard/H"}},
 	{"OpenPauseMenu", TRANSLATE_NOOP("Hotkeys", "Open pause menu"), {"Keyboard/Escape", "SDL-0/Guide"}},
 	{"ShutdownVM", TRANSLATE_NOOP("Hotkeys", "Close game"), {"Keyboard/Alt & Keyboard/F4"}},
 	{"ToggleFullscreen", TRANSLATE_NOOP("Hotkeys", "Full screen"), {"Keyboard/Alt & Keyboard/Return"}},
@@ -617,7 +662,7 @@ void InputManager::PrettifyInputBindingPart(const std::string_view binding, Smal
 }
 
 
-std::shared_ptr<InputBinding> InputManager::AddBinding(const std::string_view binding, const InputEventHandler& handler)
+std::shared_ptr<InputBinding> InputManager::ParseBinding(const std::string_view binding, const InputEventHandler& handler)
 {
 	std::shared_ptr<InputBinding> ibinding;
 	const std::vector<std::string_view> chord_bindings(SplitChord(binding));
@@ -650,6 +695,12 @@ std::shared_ptr<InputBinding> InputManager::AddBinding(const std::string_view bi
 		ibinding->num_keys++;
 	}
 
+	return ibinding;
+}
+
+std::shared_ptr<InputBinding> InputManager::AddBinding(const std::string_view binding, const InputEventHandler& handler)
+{
+	auto ibinding = ParseBinding(binding, handler);
 	if (!ibinding)
 		return nullptr;
 
@@ -913,7 +964,8 @@ static bool NA228AppHotkeyWorks(const char* name)
 	if (Netplay::IsLiveMatch())
 	{
 		static constexpr const char* LIVE_MATCH_HOTKEYS[] = {"ShutdownVM", "ToggleFullscreen", "RecenterDisplay",
-			"Screenshot", "Mute", "IncreaseVolume", "DecreaseVolume"};
+			"Screenshot", "Mute", "IncreaseVolume", "DecreaseVolume", "NetplayOpenChat", "NetplayCloseChat",
+			"NetplayToggleChat", "NetplayToggleChatNotifications"};
 		for (const char* live : LIVE_MATCH_HOTKEYS)
 		{
 			if (std::strcmp(name, live) == 0)
@@ -966,7 +1018,8 @@ std::vector<const HotkeyInfo*> InputManager::GetHotkeyList()
 		// The Hotkeys window lists the hotkeys that work in the game as it plays now.
 		for (const HotkeyInfo& hotkey : NA228AppHotkeyInfos(NA228AppDumpsStates()))
 		{
-			if (NA228AppHotkeyWorks(hotkey.name))
+			if (NA228AppHotkeyWorks(hotkey.name) &&
+				(std::string_view(hotkey.category) != "Netplay" || !Netplay::IsLiveMatch() || NetplayChat::Enabled()))
 				ret.push_back(&hotkey);
 		}
 		return ret;
@@ -1017,6 +1070,16 @@ bool InputManager::IsHotkeyConfigSection(std::string_view section)
 
 void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 {
+	s_chat_bindings.clear();
+	for (const HotkeyInfo* info = s_chat_hotkeys; info->name; ++info)
+	{
+		for (const std::string& chord : GetHotkeyBindings(si, *info))
+		{
+			if (auto binding = ParseBinding(chord, InputButtonEventHandler{info->handler}))
+				s_chat_bindings.push_back({std::move(binding), static_cast<NetplayChat::Action>(info - s_chat_hotkeys)});
+		}
+	}
+
 	// Run by the NA2.28 app, only the hotkeys it offers, whatever a settings file binds another to, each doing nothing
 	// and showing nothing where it doesn't work as the game plays then.
 	if (Host::RunByNA228App())
@@ -1027,6 +1090,8 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 
 		for (const HotkeyInfo& hotkey : NA228AppHotkeyInfos(false))
 		{
+			if (std::string_view(hotkey.category) == "Netplay")
+				continue;
 			const std::vector<std::string> bindings(si.GetStringList("Hotkeys", hotkey.name));
 			if (bindings.empty())
 				continue;
@@ -1042,7 +1107,7 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 	for (const HotkeyInfo* hotkey : GetHotkeyList())
 	{
 		// Qt handles interface-only keyboard shortcuts in their widget context.
-		if (!hotkey->handler)
+		if (!hotkey->handler || std::string_view(hotkey->category) == "Netplay")
 			continue;
 
 		const std::vector<std::string> bindings(GetHotkeyBindings(si, *hotkey));
@@ -1104,8 +1169,22 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 					// we use axes for all pad bindings to simplify things, and because they are pressure sensitive
 					const float sensitivity = si.GetFloatValue(section.c_str(), fmt::format("{}Scale", bi.name).c_str(), 1.0f);
 					const float deadzone = si.GetFloatValue(section.c_str(), fmt::format("{}Deadzone", bi.name).c_str(), 0.0f);
+					// When chat releases the keyboard, keep any independent controller contribution
+					// to the same button. A release must never invent a press on a different device.
+					using Values = std::vector<std::pair<InputBindingKey, float>>;
+					auto held = bindings.size() > 1 ? std::make_shared<Values>() : nullptr;
 					AddBindings(
-						bindings, InputAxisEventHandler{[pad_index, bind_index = bi.bind_index, sensitivity, deadzone](InputBindingKey key, float value) {
+						bindings, InputAxisEventHandler{[pad_index, bind_index = bi.bind_index, sensitivity, deadzone, held](InputBindingKey key, float value) {
+							if (held && NetplayChat::Enabled())
+							{
+								const auto item = std::find_if(held->begin(), held->end(), [key](const auto& entry) { return entry.first == key; });
+								if (item != held->end())
+									item->second = value;
+								else if (value > 0)
+									held->emplace_back(key, value);
+								for (const auto& entry : *held)
+									value = std::max(value, entry.second);
+							}
 							Pad::SetControllerState(pad_index, bind_index, ApplySingleBindingScale(sensitivity, deadzone, value));
 						}},
 						bi.bind_type, si, section.c_str(), bi.name, is_profile);
@@ -1365,22 +1444,158 @@ InputManager::ScopedDeferHotkeys::~ScopedDeferHotkeys()
 	s_defer_hotkey_handlers = m_prev;
 }
 
-void InputManager::EnqueueHostEvent(InputBindingKey key, float value)
+static void QueueHostEvent(HostEvent event)
 {
 	bool was_empty;
 	{
 		std::lock_guard lock(s_host_event_mutex);
 		was_empty = s_host_event_queue.empty();
-		s_host_event_queue.emplace_back(key, value);
+		s_host_event_queue.push_back(std::move(event));
 	}
 	if (was_empty)
 		Host::RunOnCPUThread([]() { InputManager::DrainHostEvents(false); });
 }
 
+void InputManager::EnqueueHostEvent(InputBindingKey key, float value)
+{
+	QueueHostEvent({key, value, {}});
+}
+
+void InputManager::EnqueueKeyboardEvent(InputBindingKey key, bool pressed, NetplayChat::Key data)
+{
+	QueueHostEvent({key, static_cast<float>(pressed), std::move(data)});
+}
+
+void InputManager::EnqueueKeyboardFocusLoss()
+{
+	QueueHostEvent({MakeHostKeyboardKey(0), 0, {}, true});
+}
+
+void InputManager::ResetChatBindings()
+{
+	s_held.clear();
+	for (const ChatBinding& chat : s_chat_bindings)
+		chat.binding->current_mask = 0;
+}
+
+namespace
+{
+	static void ReleaseKeyboard()
+	{
+		std::erase_if(s_deferred_hotkeys, [](const auto& event) {
+			const auto& binding = *event.first;
+			for (u32 i = 0; i < binding.num_keys; ++i)
+			{
+				if (binding.keys[i].source_type == InputSourceType::Keyboard)
+					return true;
+			}
+			return false;
+		});
+		InputManager::ClearSource(InputManager::MakeHostKeyboardKey(0), true);
+		for (HeldKey& held : s_held)
+		{
+			if (!held.consumed)
+				InputManager::PreprocessEvent(held.key, 0.0f, GenericInputBinding::Unknown, GenericInputBinding::Unknown, GenericInputBinding::Unknown);
+			held.consumed = true;
+			held.repeat = false;
+		}
+	}
+
+	static void CancelKeyboard()
+	{
+		if (NetplayChat::Open())
+			NetplayChat::Activate(NetplayChat::Action::Close);
+		ReleaseKeyboard();
+		InputManager::ResetChatBindings();
+	}
+
+	static void ActivateChat(NetplayChat::Action action)
+	{
+		const bool was_open = NetplayChat::Open();
+		NetplayChat::Activate(action);
+		if (!was_open && NetplayChat::Open())
+			ReleaseKeyboard();
+	}
+
+	static bool ChatEvent(InputBindingKey key, float value, const NetplayChat::Key* data)
+	{
+		using Action = NetplayChat::Action;
+		const bool open = NetplayChat::Open();
+		HeldKey* held = nullptr;
+		bool consumed = false;
+		if (data)
+		{
+			// A text-only event (e.g. an IME commit) has no physical key.
+			if (!key.data)
+			{
+				if (open)
+					NetplayChat::Type(*data);
+				return true;
+			}
+			auto it = std::find_if(s_held.begin(), s_held.end(), [key](const auto& h) { return h.key == key; });
+			if (data->repeat)
+			{
+				if (open && value && it != s_held.end() && it->repeat)
+					NetplayChat::Type(*data);
+				return true;
+			}
+			if (value)
+			{
+				if (it != s_held.end())
+					return true;
+				held = &s_held.emplace_back(HeldKey{key});
+			}
+			else if (it != s_held.end())
+			{
+				consumed = it->consumed;
+				s_held.erase(it);
+			}
+		}
+
+		const ChatBinding* winner = nullptr;
+		for (const ChatBinding& chat : s_chat_bindings)
+		{
+			auto& b = *chat.binding;
+			for (u32 i = 0; i < b.num_keys; ++i)
+			{
+				if (b.keys[i].MaskDirection() != key.MaskDirection())
+					continue;
+				const u8 bit = static_cast<u8>(1u << i);
+				const bool down = b.keys[i].modifier == InputModifier::Negate ? value < 0 : value > 0;
+				const bool was_active = b.current_mask == b.full_mask;
+				b.current_mask = down ? (b.current_mask | bit) : (b.current_mask & ~bit);
+				if (!was_active && b.current_mask == b.full_mask &&
+					(!winner || b.num_keys > winner->binding->num_keys) &&
+					!(open && chat.action == Action::Open) && !(!open && chat.action == Action::Close) &&
+					(!data || b.num_keys > static_cast<u32>(data->control) + static_cast<u32>(data->alt)))
+					winner = &chat;
+			}
+		}
+		if (winner)
+		{
+			if (held)
+				held->consumed = true;
+			ActivateChat(winner->action);
+			return true;
+		}
+		if (data && open)
+		{
+			if (held)
+			{
+				held->consumed = true;
+				held->repeat = true;
+				NetplayChat::Type(*data);
+			}
+			return true;
+		}
+		return consumed;
+	}
+}
+
 void InputManager::DrainHostEvents(bool defer_hotkeys)
 {
 	const NetplayTiming::Scope timing(NetplayTiming::CPU::Poll);
-	std::vector<std::pair<InputBindingKey, float>> events;
+	std::vector<HostEvent> events;
 	{
 		std::lock_guard lock(s_host_event_mutex);
 		events.swap(s_host_event_queue);
@@ -1395,14 +1610,31 @@ void InputManager::DrainHostEvents(bool defer_hotkeys)
 			std::get<InputButtonEventHandler>(binding->handler)(pressed);
 	}
 
-	for (const auto& [key, value] : events)
-		InvokeEvents(key, value);
+	for (const HostEvent& event : events)
+	{
+		if (event.focus_loss)
+		{
+			if (NetplayChat::Enabled())
+				CancelKeyboard();
+			continue;
+		}
+		if (event.key.source_type == InputSourceType::Keyboard)
+		{
+			if (NetplayChat::Enabled() && ChatEvent(event.key, event.value, &event.data))
+				continue;
+			if (event.data.repeat || event.key.data == 0)
+				continue;
+		}
+		InvokeEvents(event.key, event.value);
+	}
 }
 
 bool InputManager::InvokeEvents(InputBindingKey key, float value, GenericInputBinding generic_key,
 	GenericInputBinding axis_neg_key, GenericInputBinding axis_pos_key)
 {
 	if (DoEventHook(key, value))
+		return true;
+	if (key.source_type != InputSourceType::Keyboard && NetplayChat::Enabled() && ChatEvent(key, value, nullptr))
 		return true;
 
 	// If imgui ate the event, don't fire our handlers.
@@ -1642,10 +1874,18 @@ void InputManager::ClearBindStateFromSource(InputBindingKey key)
 		std::lock_guard lock(s_host_event_mutex);
 		s_host_event_queue.erase(
 			std::remove_if(s_host_event_queue.begin(), s_host_event_queue.end(),
-				[key](const auto& entry) { return entry.first.source_type == key.source_type; }),
+				[key](const auto& entry) { return entry.key.source_type == key.source_type; }),
 			s_host_event_queue.end());
 	}
 
+	if (key.source_type == InputSourceType::Keyboard && NetplayChat::Enabled())
+		CancelKeyboard();
+	else
+		ClearSource(key, false);
+}
+
+void InputManager::ClearSource(InputBindingKey key, bool cancel)
+{
 	// Why are we doing it this way? Because any of the bindings could cause a reload and invalidate our iterators :(.
 	// Axis handlers should be fine, so we'll do those as a first pass.
 	for (const auto& [match_key, binding] : s_binding_map)
@@ -1674,7 +1914,7 @@ void InputManager::ClearBindStateFromSource(InputBindingKey key)
 			}
 			else
 			{
-				std::get<InputAxisEventHandler>(binding->handler)(key, 0.0f);
+				std::get<InputAxisEventHandler>(binding->handler)(match_key, 0.0f);
 			}
 			break;
 		}
@@ -1708,7 +1948,7 @@ void InputManager::ClearBindStateFromSource(InputBindingKey key)
 				const u8 current_mask = binding->current_mask;
 				binding->current_mask &= ~bit;
 
-				if (current_mask == binding->full_mask)
+				if (!cancel && current_mask == binding->full_mask)
 				{
 					std::get<InputButtonEventHandler>(binding->handler)(0.0f);
 					matched = true;

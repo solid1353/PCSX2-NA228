@@ -28,6 +28,7 @@
 #include "NA228ResourceMonitor.h"
 #include "NA228UJFrame.h"
 #include "Netplay.h"
+#include "NetplayChat.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
 #include "Recording/InputRecording.h"
@@ -1333,6 +1334,141 @@ __ri void ImGuiManager::DrawNetplayOverlay(float& position_y, float scale, float
 		stats->wait_ms >= STUTTER_WAIT_MS ? IM_COL32(255, 160, 0, 255) : white_color);
 }
 
+// This is an OSD layer only. Giving ImGui keyboard focus would also capture
+// controllers, and would depend on whether a render happened between two keys.
+static void DrawMatchChat()
+{
+	if (!NetplayChat::Enabled())
+		return;
+	const auto view = NetplayChat::GetView();
+	if (!view || FullscreenUI::HasActiveWindow())
+		return;
+
+	float left, top, right, bottom;
+	GSGetPresentedRect(&left, &top, &right, &bottom);
+	if (right <= left || bottom <= top)
+	{
+		left = top = 0.0f;
+		right = ImGuiManager::GetWindowWidth();
+		bottom = ImGuiManager::GetWindowHeight();
+	}
+	const float height = bottom - top;
+	const float width = std::floor((right - left) * 0.50f);
+	if (width < 80 || height < 80)
+		return;
+	const float size = std::max(4.0f, std::floor(std::min(height * 0.031f, width / 25.0f)));
+	const float pad = std::round(size * 0.6f);
+	const float x = std::floor((left + right - width) / 2);
+	const float y = std::floor(bottom - height * 0.085f);
+	ImFont* const font = ImGuiManager::GetOSDFont();
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	const auto measure = [&](std::string_view text, float wrap = 0.0f) {
+		return font->CalcTextSizeA(size, FLT_MAX, wrap, text.data(), text.data() + text.size());
+	};
+	const auto draw = [&](float px, float py, const ImU32 color, std::string_view text, float wrap = 0.0f) {
+		dl->AddText(font, size, ImVec2(px, py), color, text.data(), text.data() + text.size(), wrap);
+	};
+	const float start = x + pad, end = x + width - pad;
+	if (!view->open)
+	{
+		const double elapsed = Common::Timer::ConvertValueToSeconds(Common::Timer::GetCurrentValue() - view->preview_start);
+		if (elapsed >= 5 || view->lines.empty())
+			return;
+		const float fade = static_cast<float>(std::min(5.0 - elapsed, 1.0));
+		const int alpha = static_cast<int>(255 * fade);
+		const float line_y = y - pad - size;
+		dl->AddRectFilled(ImVec2(x, line_y - pad), ImVec2(x + width, y), IM_COL32(12, 17, 26, static_cast<int>(203 * fade)), pad);
+		const std::string& name = view->names[1];
+		const float tx = start + measure(name).x + pad;
+		const auto& message = view->lines.front().text;
+		dl->PushClipRect(ImVec2(start, line_y - pad), ImVec2(end, y), true);
+		draw(start, line_y, IM_COL32(255, 202, 124, alpha), name);
+		if (tx + measure(message).x <= end)
+			draw(tx, line_y, IM_COL32(255, 255, 255, alpha), message);
+		else
+		{
+			const char* cut = nullptr;
+			const float max_width = std::max(1.0f, end - tx - measure("…").x);
+			font->CalcTextSizeA(size, max_width, 0.0f, message.data(), message.data() + message.size(), &cut);
+			std::string clipped(message.data(), cut);
+			clipped += "…";
+			draw(tx, line_y, IM_COL32(255, 255, 255, alpha), clipped);
+		}
+		dl->PopClipRect();
+		return;
+	}
+
+	const ImU32 primary = IM_COL32(249, 250, 254, 255);
+	const ImU32 dim = IM_COL32(180, 193, 212, 255);
+	const ImU32 accent = IM_COL32(117, 244, 224, 255);
+	const float header = std::floor(y - height * 0.51f);
+	const float input = y - size - pad;
+	const float box = input - pad;
+	const float history = header + 2 * pad + size;
+	dl->AddRectFilled(ImVec2(x, header), ImVec2(x + width, y), IM_COL32(10, 16, 26, 217), pad);
+	draw(start, header + pad, accent, TRANSLATE_SV("Netplay", "Match chat"));
+	const std::string_view notice = view->busy ? TRANSLATE_SV("Netplay", "Try again shortly") :
+		(view->scrolled ? TRANSLATE_SV("Netplay", "Earlier messages") : std::string_view());
+	if (!notice.empty())
+		draw(end - measure(notice).x, header + pad, dim, notice);
+
+	float line_y = box - pad;
+	dl->PushClipRect(ImVec2(start, history), ImVec2(end, box), true);
+	for (const auto& line : view->lines)
+	{
+		const std::string& name = view->names[line.local ? 0 : 1];
+		// Scroll by one message, always fitting that entire entry. Long names get a
+		// separate row so even a full-width 160-character body can use the whole panel.
+		const float wrap = end - start;
+		if (line.unconfirmed)
+			line_y -= size;
+		float body = size;
+		float body_height;
+		for (;;)
+		{
+			body_height = font->CalcTextSizeA(body, FLT_MAX, wrap, line.text.c_str()).y;
+			if (&line != &view->lines.front() || line_y - size - body_height >= history || body <= 4)
+				break;
+			body -= 1;
+		}
+		// Commit the author, wrapped body and delivery status as a single unit.
+		if (line_y - size - body_height < history)
+			break;
+		if (line.unconfirmed)
+			draw(start, line_y, dim, TRANSLATE_SV("Netplay", "Delivery unconfirmed"));
+		line_y -= body_height;
+		dl->AddText(font, body, ImVec2(start, line_y), primary, line.text.c_str(), nullptr, wrap);
+		line_y -= size;
+		draw(start, line_y, line.local ? accent : IM_COL32(255, 202, 124, 255), name);
+		line_y -= pad * 0.75f;
+		if (line_y <= history)
+			break;
+	}
+	dl->PopClipRect();
+
+	dl->AddRectFilled(ImVec2(x + pad * 0.45f, box), ImVec2(x + width - pad * 0.45f, y - pad * 0.45f),
+		IM_COL32(55, 66, 83, 211), pad * 0.55f);
+	const std::string count = fmt::format("{}/{}", view->characters, NetplayChat::MAX_CHARACTERS);
+	const float count_x = end - measure(count).x;
+	draw(count_x, input, view->characters == NetplayChat::MAX_CHARACTERS ? accent : dim, count);
+	const std::string_view text = view->draft;
+	const float caret = measure(text.substr(0, view->caret)).x;
+	const float origin = std::min(start, count_x - pad - caret - 2);
+	dl->PushClipRect(ImVec2(start, box), ImVec2(count_x - pad, y), true);
+	if (view->anchor != view->caret)
+	{
+		const float anchor = measure(text.substr(0, view->anchor)).x;
+		dl->AddRectFilled(ImVec2(origin + std::min(anchor, caret), input), ImVec2(origin + std::max(anchor, caret), input + size),
+			IM_COL32(54, 140, 180, 186));
+	}
+	if (text.empty())
+		draw(start + 2, input, dim, TRANSLATE_SV("Netplay", "Type a message…"));
+	else
+		draw(origin, input, primary, text);
+	dl->AddLine(ImVec2(origin + caret, input), ImVec2(origin + caret, input + size), accent, 1.5f);
+	dl->PopClipRect();
+}
+
 // Once the guest joined the room the player hosts while playing offline, until the game closes for the match: the
 // notice, large across the middle of the game image on a dark band, so a player in a fight sees it at a glance.
 __ri void ImGuiManager::DrawJoinedNotice()
@@ -2084,6 +2220,7 @@ void ImGuiManager::RenderOverlays()
 	DrawVideoCaptureOverlay(position_y, scale, margin, spacing);
 	DrawInputRecordingOverlay(position_y, scale, margin, spacing);
 	DrawNetplayOverlay(position_y, scale, margin, spacing);
+	DrawMatchChat();
 	DrawJoinedNotice();
 	DrawTextureReplacementsOverlay(position_y, scale, margin, spacing);
 	s_performance_overlay_bounds = ImVec4(GetWindowWidth(), GetWindowHeight(), 0.0f, 0.0f);

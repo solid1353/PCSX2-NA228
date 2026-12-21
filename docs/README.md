@@ -63,6 +63,19 @@ the game does not see the chord's inputs. A keyboard key a chord took presses
 no pad input until it is released, whichever key lifts first, so Enter does not
 reach the game after Alt+Enter (`pcsx2/Input/InputManager.cpp`).
 
+Chat is available throughout a connected match when `EnableChat` in
+`[Netplay]` is on (the default). The app's default shortcuts are T to open,
+Esc to close, Alt+T to toggle chat and Alt+H to toggle incoming previews.
+Closing keeps the draft. Enter sends and closes, Shift+Enter sends and stays,
+and the wheel or Page Up and Page Down scroll through messages. While typing,
+the keyboard belongs to chat and controllers keep working. Outside the app,
+the four actions use `[Hotkeys/Netplay]`.
+
+Each peer can turn chat off independently. Messages travel on the match
+connection and stay in memory for that match only. The last 1,000 messages
+are available while connected. Input recordings, timing files and exported
+replay videos contain no chat. Capturing the window itself can show chat.
+
 Starting a game with a non-default PAL frame rate shows no warning.
 
 PCSX2 presents an NA228 disc, one with `228/228.BIN`, at 16:9 from its first

@@ -17114,6 +17114,22 @@ Swap chain: see Microsoft&apos;s Terminology Portal.</extracomment>
   <context>
     <name>Hotkeys</name>
     <message>
+      <source>Open chat</source>
+      <translation>Abrir chat</translation>
+    </message>
+    <message>
+      <source>Close chat</source>
+      <translation>Fechar chat</translation>
+    </message>
+    <message>
+      <source>Toggle chat</source>
+      <translation>Alternar chat</translation>
+    </message>
+    <message>
+      <source>Toggle chat notifications</source>
+      <translation>Alternar notificações do chat</translation>
+    </message>
+    <message>
       <location filename="../../pcsx2/GS/GS.cpp" line="1185"/>
       <location filename="../../pcsx2/GS/GS.cpp" line="1193"/>
       <location filename="../../pcsx2/GS/GS.cpp" line="1213"/>
@@ -27625,6 +27641,34 @@ O PCSX2 será capaz de executar uma vez que você colocou sua imagem da BIOS den
   </context>
   <context>
     <name>Netplay</name>
+    <message>
+      <source>Chat notifications enabled</source>
+      <translation>Notificações do chat ativadas</translation>
+    </message>
+    <message>
+      <source>Chat notifications disabled</source>
+      <translation>Notificações do chat desativadas</translation>
+    </message>
+    <message>
+      <source>Try again shortly</source>
+      <translation>Tente de novo em breve</translation>
+    </message>
+    <message>
+      <source>Delivery unconfirmed</source>
+      <translation>Entrega não confirmada</translation>
+    </message>
+    <message>
+      <source>Match chat</source>
+      <translation>Chat da partida</translation>
+    </message>
+    <message>
+      <source>Earlier messages</source>
+      <translation>Mensagens anteriores</translation>
+    </message>
+    <message>
+      <source>Type a message…</source>
+      <translation>Digite uma mensagem…</translation>
+    </message>
     <message>
       <source>Netplay: the match starts.</source>
       <translation>Netplay: a partida começou.</translation>

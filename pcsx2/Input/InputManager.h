@@ -17,6 +17,7 @@
 #include "pcsx2/Config.h"
 
 class SmallStringBase;
+namespace NetplayChat { struct Key; }
 
 /// Class, or source of an input event.
 enum class InputSourceType : u32
@@ -292,6 +293,9 @@ namespace InputManager
 
 	/// Thread-safe queue for host keyboard/mouse events during netplay, drained on the CPU thread.
 	void EnqueueHostEvent(InputBindingKey key, float value);
+	void EnqueueKeyboardEvent(InputBindingKey key, bool pressed, NetplayChat::Key data);
+	void EnqueueKeyboardFocusLoss();
+	void ResetChatBindings();
 
 	/// Drains queued host events on the CPU thread. When defer_hotkeys is true, pad/axis handlers fire
 	/// immediately while hotkey button handlers are queued until a subsequent DrainHostEvents(false).
