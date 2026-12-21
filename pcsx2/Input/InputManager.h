@@ -245,6 +245,9 @@ namespace InputManager
 	/// no other.
 	void SetNA228AppHotkeyDefaults(SettingsInterface& si);
 
+	/// Fill only absent chat bindings when the app loads an existing settings file.
+	void AddMissingNA228ChatHotkeys(SettingsInterface& si);
+
 	/// Enumerates available devices. Returns a pair of the prefix (e.g. SDL-0) and the device name.
 	std::vector<std::pair<std::string, std::string>> EnumerateDevices();
 

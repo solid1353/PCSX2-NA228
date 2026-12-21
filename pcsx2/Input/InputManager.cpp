@@ -1119,19 +1119,41 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 	}
 }
 
+static void SetNA228AppHotkeyDefault(SettingsInterface& si, const NA228AppHotkey& hotkey)
+{
+	std::vector<std::string> inputs;
+	for (const char* input : hotkey.defaults)
+	{
+		if (input)
+			inputs.emplace_back(input);
+	}
+	if (!inputs.empty())
+		si.SetStringList("Hotkeys", hotkey.name, inputs);
+}
+
 void InputManager::SetNA228AppHotkeyDefaults(SettingsInterface& si)
 {
 	si.ClearSection("Hotkeys");
 	for (const NA228AppHotkey& hotkey : s_na228_app_hotkeys)
+		SetNA228AppHotkeyDefault(si, hotkey);
+}
+
+void InputManager::AddMissingNA228ChatHotkeys(SettingsInterface& si)
+{
+	for (const HotkeyInfo* chat = s_chat_hotkeys; chat->name; ++chat)
 	{
-		std::vector<std::string> inputs;
-		for (const char* input : hotkey.defaults)
+		// Clearing a shortcut in the Hotkeys window leaves an explicit empty value.
+		if (si.ContainsValue("Hotkeys", chat->name))
+			continue;
+
+		for (const NA228AppHotkey& hotkey : s_na228_app_hotkeys)
 		{
-			if (input)
-				inputs.emplace_back(input);
+			if (std::strcmp(hotkey.name, chat->name) == 0)
+			{
+				SetNA228AppHotkeyDefault(si, hotkey);
+				break;
+			}
 		}
-		if (!inputs.empty())
-			si.SetStringList("Hotkeys", hotkey.name, inputs);
 	}
 }
 

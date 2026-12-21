@@ -1755,6 +1755,12 @@ bool QtHost::InitializeConfig()
 		if (!s_run_setup_wizard)
 			SaveSettings();
 	}
+	else if (Host::RunByNA228App())
+	{
+		InputManager::AddMissingNA228ChatHotkeys(*s_base_settings_interface);
+		if (s_base_settings_interface->IsDirty() && !s_base_settings_interface->Save(&error))
+			Console.ErrorFmt("Failed to save chat shortcuts: {}", error.GetDescription());
+	}
 
 	// Layer secrets ini on top
 	const std::string secrets_path = Path::Combine(EmuFolders::Settings, "secrets.ini");

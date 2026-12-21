@@ -34,6 +34,39 @@ TEST(HotkeyBindings, ActiveBindingsComeOnlyFromSettings)
 	EXPECT_TRUE(InputManager::GetHotkeyBindings(settings, hotkey).empty());
 }
 
+TEST(HotkeyBindings, ExistingAppSettingsGainOnlyChatDefaults)
+{
+	MemorySettingsInterface settings;
+	settings.SetBoolValue("Netplay", "EnableChat", false);
+	settings.SetStringValue("Hotkeys", "ShutdownVM", "Keyboard/F9");
+	InputManager::AddMissingNA228ChatHotkeys(settings);
+	EXPECT_FALSE(settings.GetBoolValue("Netplay", "EnableChat", true));
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "ShutdownVM"), "Keyboard/F9");
+	EXPECT_EQ(settings.GetKeyValueList("Hotkeys").size(), 5u);
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayOpenChat"), "Keyboard/T");
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayCloseChat"), "Keyboard/Escape");
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayToggleChat"), "Keyboard/Alt & Keyboard/T");
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayToggleChatNotifications"), "Keyboard/Alt & Keyboard/H");
+}
+
+TEST(HotkeyBindings, AppChatDefaultsPreserveClearedAndRepeatedBindings)
+{
+	MemorySettingsInterface settings;
+	settings.SetStringValue("Hotkeys", "NetplayCloseChat", "");
+	settings.SetStringList("Hotkeys", "NetplayOpenChat", {"Keyboard/F3", "Keyboard/F4"});
+	settings.SetStringValue("Hotkeys", "NetplayToggleChat", "Keyboard/F5");
+	const auto bindings = settings.GetStringList("Hotkeys", "NetplayOpenChat");
+
+	InputManager::AddMissingNA228ChatHotkeys(settings);
+	InputManager::AddMissingNA228ChatHotkeys(settings);
+	EXPECT_TRUE(settings.ContainsValue("Hotkeys", "NetplayCloseChat"));
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayCloseChat"), "");
+	EXPECT_EQ(settings.GetStringList("Hotkeys", "NetplayOpenChat"), bindings);
+	EXPECT_EQ(settings.GetStringValue("Hotkeys", "NetplayToggleChat"), "Keyboard/F5");
+	EXPECT_EQ(settings.GetStringList("Hotkeys", "NetplayToggleChatNotifications"), (std::vector<std::string>{"Keyboard/Alt & Keyboard/H"}));
+	EXPECT_FALSE(settings.ContainsValue("Netplay", "EnableChat"));
+}
+
 TEST(HotkeyBindings, DefaultsAndProfileCopyUseCategorySections)
 {
 	MemorySettingsInterface source;

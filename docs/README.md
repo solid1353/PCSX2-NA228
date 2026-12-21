@@ -23,6 +23,8 @@ allows, it behaves as these documents describe.
 - The toolbar holds the app's buttons for the mode, with no Toolbar Buttons
   menu or reordering.
 - Hotkeys stay in one `[Hotkeys]` section instead of a section per category.
+  At startup, missing chat shortcuts get their defaults. A shortcut the player
+  cleared stays unbound.
 - The cycle-rate warning shows, and controllers connected at startup are
   announced.
 - No default input profile applies: the controllers are the shared settings.
