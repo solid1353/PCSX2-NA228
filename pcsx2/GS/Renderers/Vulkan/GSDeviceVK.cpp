@@ -4950,6 +4950,8 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	if (mod)
 		Vulkan::SetObjectName(m_device, mod, "TFX Vertex %08X", sel.key);
 
+	if (!mod && IsPrecompiling())
+		return VK_NULL_HANDLE;
 	m_tfx_vertex_shaders.emplace(sel.key, mod);
 	return mod;
 }
@@ -5031,6 +5033,8 @@ VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector
 	if (mod)
 		Vulkan::SetObjectName(m_device, mod, "TFX Fragment %016" PRIX64 "_%016" PRIX64, sel.key_hi, sel.key_lo);
 
+	if (!mod && IsPrecompiling())
+		return VK_NULL_HANDLE;
 	m_tfx_fragment_shaders.emplace(sel, mod);
 	return mod;
 }
@@ -5169,6 +5173,8 @@ VkPipeline GSDeviceVK::GetTFXPipeline(const PipelineSelector& p)
 		return it->second;
 
 	VkPipeline pipeline = CreateTFXPipeline(p);
+	if (!pipeline && IsPrecompiling())
+		return VK_NULL_HANDLE;
 	m_tfx_pipelines.emplace(p, pipeline);
 	return pipeline;
 }

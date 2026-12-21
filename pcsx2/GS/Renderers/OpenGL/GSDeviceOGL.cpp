@@ -2806,22 +2806,23 @@ void GSDeviceOGL::SetScissor(const GSVector4i& scissor)
 	}
 }
 
-void GSDeviceOGL::SetupPipeline(const ProgramSelector& psel)
+GLProgram* GSDeviceOGL::GetTFXProgram(const ProgramSelector& psel)
 {
 	auto it = m_programs.find(psel);
 	if (it != m_programs.end())
-	{
-		it->second.Bind();
-		return;
-	}
+		return &it->second;
 
 	const std::string vs(GetVSSource(psel.vs));
 	const std::string ps(GetPSSource(psel.ps));
-
 	GLProgram prog;
-	m_shader_cache.GetProgram(&prog, vs, ps);
-	it = m_programs.emplace(psel, std::move(prog)).first;
-	it->second.Bind();
+	if (!m_shader_cache.GetProgram(&prog, vs, ps) && IsPrecompiling())
+		return nullptr;
+	return &m_programs.emplace(psel, std::move(prog)).first->second;
+}
+
+void GSDeviceOGL::SetupPipeline(const ProgramSelector& psel)
+{
+	GetTFXProgram(psel)->Bind();
 }
 
 void GSDeviceOGL::SetupSampler(PSSamplerSelector ssel)

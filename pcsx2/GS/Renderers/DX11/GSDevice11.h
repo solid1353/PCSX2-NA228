@@ -410,6 +410,9 @@ public:
 
 	void UpdateSubresource(ID3D11Buffer* buffer, const void* cb_uniforms, void* cached_cb_uniforms, size_t cb_uniforms_size);
 
+	void PrecompileTFX() override;
+	const GSVertexShader11* GetTFXVertexShader(VSSelector sel);
+	ID3D11PixelShader* GetTFXPixelShader(const PSSelector& sel);
 	void SetupVS(VSSelector sel, const GSHWDrawConfig::VSConstantBuffer* cb);
 	void SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel);
 	void SetupOM(OMDepthStencilSelector dssel, OMBlendSelector bsel, u8 afix);

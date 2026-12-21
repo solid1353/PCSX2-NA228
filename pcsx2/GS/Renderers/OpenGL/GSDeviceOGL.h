@@ -434,6 +434,10 @@ public:
 	GLuint CreateSampler(PSSamplerSelector sel);
 	GSDepthStencilOGL* CreateDepthStencil(OMDepthStencilSelector dssel);
 
+#ifdef _WIN32
+	void PrecompileTFX() override;
+#endif
+	GLProgram* GetTFXProgram(const ProgramSelector& psel);
 	void SetupPipeline(const ProgramSelector& psel);
 	void SetupSampler(PSSamplerSelector ssel);
 	void SetupOM(OMDepthStencilSelector dssel);

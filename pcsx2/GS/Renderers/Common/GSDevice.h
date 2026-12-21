@@ -1439,7 +1439,27 @@ public:
 	};
 	// clang-format on
 
+#ifdef _WIN32
+private:
+	enum class Warmup : u8 { Pending, Running, Done };
+	Warmup m_warmup = Warmup::Pending;
+	virtual void PrecompileTFX() {}
+
+public:
+	static void PrecompileNA228();
+#endif
+
 protected:
+	// An optional warmup failure must leave the draw free to try again.
+	bool IsPrecompiling() const
+	{
+#ifdef _WIN32
+		return m_warmup == Warmup::Running;
+#else
+		return false;
+#endif
+	}
+
 	std::string m_name = "Unknown";
 	FeatureSupport m_features;
 	u32 m_max_texture_size = 0;

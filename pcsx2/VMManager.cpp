@@ -13,6 +13,9 @@
 #include "Elfheader.h"
 #include "FW.h"
 #include "GS.h"
+#ifdef _WIN32
+#include "GS/Renderers/Common/GSDevice.h"
+#endif
 #include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "GSDumpReplayer.h"
 #include "GameDatabase.h"
@@ -142,7 +145,7 @@ namespace VMManager
 	static void WarnAboutUnsafeSettings();
 
 	static bool AutoDetectSource(const std::string& filename, Error* error = nullptr);
-	static void UpdateDiscDetails(bool booting);
+	static bool UpdateDiscDetails(bool booting);
 	static void ClearDiscDetails();
 	static void HandleELFChange(bool verbose_patches_if_changed);
 	static void UpdateELFInfo(std::string elf_path);
@@ -179,7 +182,7 @@ namespace VMManager
 	static void ShutdownImpl(bool save_resume_state, bool restarting);
 	static void LoadCoreSettings(SettingsInterface& si);
 	static void ApplyCoreSettings();
-	static void UpdateNA228Widescreen();
+	static bool UpdateNA228Widescreen();
 	static void LoadInputBindings(SettingsInterface& si, std::unique_lock<std::mutex>& lock);
 	static bool HasAnyBindingsForPad(const SettingsInterface& si, u32 port);
 	static void WarnAboutUnconfiguredController();
@@ -1324,7 +1327,8 @@ bool VMManager::UpdateGameSettingsLayer()
 	return true;
 }
 
-void VMManager::UpdateDiscDetails(bool booting)
+// Returns whether the new disc carries the NA2.28 marker, independent of presentation.
+bool VMManager::UpdateDiscDetails(bool booting)
 {
 	std::string memcardFilters;
 	{
@@ -1369,7 +1373,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 		if (!booting && s_disc_serial == old_serial && s_disc_crc == old_crc)
 		{
 			Console.WriteLn("Skipping disc details update, no change.");
-			return;
+			return false;
 		}
 
 		SaveSessionTime(old_serial, old_crc);
@@ -1434,7 +1438,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 
 	// Patches are game-dependent, thus should get applied after game settings ia loaded.
 	Patch::ReloadPatches(s_disc_serial, HasBootedELF() ? s_current_crc : 0, true, true, false, false);
-	UpdateNA228Widescreen();
+	const bool na228_disc = UpdateNA228Widescreen();
 
 	ReportGameChangeToHost();
 	if (MTGS::IsOpen())
@@ -1447,6 +1451,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 		UpdateDiscordPresence(s_state.load(std::memory_order_relaxed) == VMState::Initializing);
 		FileMcd_Reopen(memcardFilters.empty() ? s_disc_serial : memcardFilters);
 	}
+	return na228_disc;
 }
 
 void VMManager::ClearDiscDetails()
@@ -1754,7 +1759,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	ScopedGuard close_cdvd(&DoCDVDclose);
 
 	// Figure out which game we're running! This also loads game settings.
-	UpdateDiscDetails(true);
+	[[maybe_unused]] const bool na228_disc = UpdateDiscDetails(true);
 
 	ScopedGuard close_memcards(&FileMcd_EmuClose);
 
@@ -1829,6 +1834,17 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		Error::SetString(error, TRANSLATE_STR("VMManager", "Failed to initialize GS."));
 		return VMBootResult::StartupFailure;
 	}
+
+#ifdef _WIN32
+	// Boot only. A renderer switch during play must never block on a warmup.
+	if (na228_disc && !Netplay::IsMakingStateSession() && !Netplay::IsVideoSession() &&
+		!EmuConfig.GS.DisableShaderCache && EmuConfig.GS.Renderer != GSRendererType::SW &&
+		EmuConfig.GS.Renderer != GSRendererType::Null)
+	{
+		MTGS::RunOnGSThread(&GSDevice::PrecompileNA228);
+		MTGS::WaitGS(false);
+	}
+#endif
 
 	ScopedGuard close_gs = []() {
 		if (!s_gs_open_on_initialize)
@@ -3961,18 +3977,19 @@ void VMManager::Internal::EntryPointCompilingOnCPUThread()
 	R5900SymbolImporter.OnElfLoadedInMemory();
 }
 
-void VMManager::UpdateNA228Widescreen()
+bool VMManager::UpdateNA228Widescreen()
 {
 	// A widescreen NA228 build draws for 16:9 presentation, as `gsaspectratio=16:9` requests. Its disc decides this
 	// before the game draws, so the window is sized once.
+	bool na228_disc = false;
 	bool widescreen = false;
 	if (CDVDsys_GetSourceType() != CDVD_SourceType::NoDisc && s_elf_override.empty() && !s_disc_elf.empty() &&
 		!GSDumpReplayer::IsReplayingDump())
 	{
 		IsoReader isor;
 		ElfObject elfo;
-		widescreen = isor.Open() && isor.FileExists(NA228Widescreen::DISC_MARKER_PATH) &&
-					 cdvdLoadDiscElf(&elfo, isor, s_disc_elf, false, nullptr) && NA228Widescreen::Detect(elfo.GetData());
+		na228_disc = isor.Open() && isor.FileExists(NA228Widescreen::DISC_MARKER_PATH);
+		widescreen = na228_disc && cdvdLoadDiscElf(&elfo, isor, s_disc_elf, false, nullptr) && NA228Widescreen::Detect(elfo.GetData());
 	}
 
 	s_na228_widescreen.store(widescreen, std::memory_order_release);
@@ -3980,6 +3997,7 @@ void VMManager::UpdateNA228Widescreen()
 	Patch::SetRuntimeAspectRatio(widescreen ? std::optional<float>(16.0f / 9.0f) : std::nullopt);
 	if (EmuConfig.CurrentCustomAspectRatio != old_aspect_ratio)
 		ApplyCoreSettings();
+	return na228_disc;
 }
 
 void VMManager::Internal::VSyncOnCPUThread()

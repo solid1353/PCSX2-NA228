@@ -1991,7 +1991,7 @@ void GSDevice11::DoShadeBoost(GSTexture* sTex, GSTexture* dTex, const float para
 	DoStretchRect(sTex, sRect, dTex, dRect, m_shadeboost.ps.get(), m_shadeboost.cb.get(), Nearest);
 }
 
-void GSDevice11::SetupVS(VSSelector sel, const GSHWDrawConfig::VSConstantBuffer* cb)
+const GSVertexShader11* GSDevice11::GetTFXVertexShader(VSSelector sel)
 {
 	auto i = std::as_const(m_vs).find(sel.key);
 
@@ -2027,20 +2027,27 @@ void GSDevice11::SetupVS(VSSelector sel, const GSHWDrawConfig::VSConstantBuffer*
 			vs.vs = m_shader_cache.GetVertexShader(m_dev.get(), m_tfx_source, sm.GetPtr(), "vs_main_expand");
 		}
 
+		if (!vs.vs && IsPrecompiling())
+			return nullptr;
 		i = m_vs.try_emplace(sel.key, std::move(vs)).first;
 	}
+	return &i->second;
+}
 
+void GSDevice11::SetupVS(VSSelector sel, const GSHWDrawConfig::VSConstantBuffer* cb)
+{
+	const GSVertexShader11* shader = GetTFXVertexShader(sel);
 	if (m_vs_cb_cache.Update(*cb))
 	{
 		m_ctx->UpdateSubresource(m_vs_cb.get(), 0, NULL, cb, 0, 0);
 	}
 
-	VSSetShader(i->second.vs.get(), m_vs_cb.get());
+	VSSetShader(shader->vs.get(), m_vs_cb.get());
 
-	IASetInputLayout(i->second.il.get());
+	IASetInputLayout(shader->il.get());
 }
 
-void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel)
+ID3D11PixelShader* GSDevice11::GetTFXPixelShader(const PSSelector& sel)
 {
 	auto i = std::as_const(m_ps).find(sel);
 
@@ -2116,9 +2123,16 @@ void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstant
 		sm.AddMacro("PS_ROV_DEPTH", static_cast<u32>(sel.rov_depth));
 
 		wil::com_ptr_nothrow<ID3D11PixelShader> ps = m_shader_cache.GetPixelShader(m_dev.get(), m_tfx_source, sm.GetPtr(), "ps_main");
+		if (!ps && IsPrecompiling())
+			return nullptr;
 		i = m_ps.try_emplace(sel, std::move(ps)).first;
 	}
+	return i->second.get();
+}
 
+void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel)
+{
+	ID3D11PixelShader* shader = GetTFXPixelShader(sel);
 	if (cb && m_ps_cb_cache.Update(*cb))
 	{
 		m_ctx->UpdateSubresource(m_ps_cb.get(), 0, NULL, cb, 0, 0);
@@ -2177,7 +2191,7 @@ void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstant
 
 	PSSetSamplerState(ss0.get());
 
-	PSSetShader(i->second.get(), m_ps_cb.get());
+	PSSetShader(shader, m_ps_cb.get());
 }
 
 void GSDevice11::SetupOM(OMDepthStencilSelector dssel, OMBlendSelector bsel, u8 afix)
