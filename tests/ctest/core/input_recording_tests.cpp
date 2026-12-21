@@ -712,7 +712,7 @@ TEST_F(NetplayRecordingTest, RejectsPartialPairsAndHeaderBeyondWrittenData)
 
 TEST(NetplayRoomTiming, AcceptsOnlyCompleteInRangePairs)
 {
-	EXPECT_EQ(Netplay::LiveTiming{}.delay, 2u);
+	EXPECT_EQ(Netplay::LiveTiming{}.delay, 0u);
 	EXPECT_EQ(Netplay::LiveTiming{}.cap, 5u);
 	for (u32 delay = 0; delay <= 8; ++delay)
 	{
@@ -726,6 +726,49 @@ TEST(NetplayRoomTiming, AcceptsOnlyCompleteInRangePairs)
 	}
 	for (const auto invalid : {"", "5", "2,", ",5", "-1,5", "2,0", "9,1", "8,9", "2,50", "2.5", "2,5,3", "2, 5", "2,5x"})
 		EXPECT_FALSE(Netplay::LiveTiming::ParseRoomTiming(invalid)) << invalid;
+}
+
+TEST(NetplayRoomTiming, UsesRoundedOneWayFramesAndReservesOneRollbackFrame)
+{
+	for (const auto& [ping, delay] : std::array<std::pair<u32, u32>, 12>{{
+			 {0, 0}, {50, 0}, {100, 0}, {133, 0}, {134, 1}, {150, 1},
+			 {200, 2}, {250, 4}, {300, 5}, {367, 7}, {368, 8}, {0xffffffffu, 8}}})
+	{
+		Netplay::LiveTiming timing;
+		const u64 start = timing.SelectStart(ping);
+		EXPECT_EQ(timing.delay, delay) << ping;
+		EXPECT_EQ(start, (u64(ping) << 32) | delay);
+	}
+}
+
+TEST(NetplayRoomTiming, AppliesMinimumAndCapBeforeAgreement)
+{
+	Netplay::LiveTiming host{0, 8};
+	Netplay::LiveTiming guest{1, 8};
+	const auto value = host.SelectStart(300);
+	EXPECT_EQ(host.delay, 2u);
+	EXPECT_EQ(value, (u64(300) << 32) | (8u << 8) | 2u);
+	EXPECT_EQ(guest.SelectStart(static_cast<u32>(value >> 32)), value);
+
+	Netplay::LiveTiming higher{3, 8};
+	EXPECT_NE(higher.SelectStart(300), value);
+	EXPECT_EQ(higher.delay, 3u);
+	Netplay::LiveTiming other_cap{0, 1};
+	EXPECT_NE(other_cap.SelectStart(300), value);
+	EXPECT_EQ(other_cap.delay, 8u);
+	Netplay::LiveTiming smallest{0, 1};
+	smallest.SelectStart(1);
+	EXPECT_EQ(smallest.delay, 1u);
+}
+
+TEST(NetplayRoomTiming, DevelopmentOverridesStayFixed)
+{
+	auto timing = Netplay::LiveTiming::Development();
+	timing.cap = 1;
+	timing.SelectStart(300);
+	EXPECT_EQ(timing.delay, 2u);
+	timing.delay = 0;
+	EXPECT_EQ(timing.SelectStart(300), (u64(300) << 32) | (1u << 8));
 }
 
 TEST(NetplayMatchMetrics, MeasuresOnlyUniqueLiveProbesAndUsesArrivalOrderForJitter)

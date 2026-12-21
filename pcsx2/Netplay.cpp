@@ -295,11 +295,9 @@ namespace Netplay
 	static std::atomic<bool> s_end_reported{false};
 	// This PC's identity line, set before matchmaking starts.
 	static std::string s_identity;
-	// Before booting: the host's round trips, the ping it tells the guest, and whether each side has the other's
-	// word on the delay.
 	static std::vector<double> s_round_trips;
-	static u32 s_start_ping_ms = 0;
-	static bool s_start_received = false;
+	// A zero Start value is valid (zero ping, zero delay and the default cap).
+	static std::optional<u64> s_start_value;
 	static bool s_start_acknowledged = false;
 	static bool s_heard_from_peer = false;
 	// The VSync about to run, counted from power-on, and its copy for PINE.
@@ -1305,12 +1303,20 @@ namespace Netplay
 		SendPacket(packet.data(), packet.size());
 	}
 
-	// Leave the standard Start and StartAck unchanged. The low byte is the
-	// delay, and the next byte carries a nondefault rollback limit.
-	static u32 StartTiming()
+	u64 LiveTiming::SelectStart(u32 ping_ms)
 	{
-		const LiveTiming& timing = s_config.timing;
-		return timing.delay | (timing.cap == LiveTiming{}.cap ? 0u : timing.cap << 8);
+		if (!fixed)
+		{
+			// Round the one-way trip up at exactly 59.94 Hz. Leave one frame
+			// of headroom in the rollback window and delay only the excess.
+			constexpr u64 divisor = 2000 * 100;
+			const u32 travel = static_cast<u32>((u64(ping_ms) * 5994 + divisor - 1) / divisor);
+			if (travel >= cap)
+				delay = std::clamp(travel - (cap - 1), delay, MAX_DELAY);
+		}
+
+		// Both peers pack the host's integer ping, effective delay and nondefault cap.
+		return (u64(ping_ms) << 32) | (cap == LiveTiming{}.cap ? 0u : cap << 8) | delay;
 	}
 
 	// The host's Start: the match timing and ping, the players' names as the game's bytes, and the host's P1 control slot.
@@ -1457,7 +1463,7 @@ namespace Netplay
 						Common::Timer::ConvertValueToMilliseconds(arrived - value) - Read32(&packet[COMMON_SIZE + 8]) / 1000.0);
 					if (s_phase == Phase::Lobby)
 					{
-						if (s_config.host)
+						if (s_config.host && s_round_trips.size() < PING_SAMPLES && arrived >= value)
 							s_round_trips.push_back(round_trip);
 					}
 					else
@@ -1480,26 +1486,33 @@ namespace Netplay
 				if (start == s_config.host || size < (start ? START_SIZE : START_ACK_SIZE))
 					break;
 
-				const u32 timing = StartTiming();
-				if (s_phase != Phase::Lobby || Stopping())
+				if (Stopping() || packet[5] != static_cast<u8>(value))
+					break;
+				if (start && s_start_value)
 				{
-					// Repeat the acknowledgement if the first was lost, even after boot.
-					if (start)
-						SendStartAck((value & 0xffffffff00000000ULL) | timing);
+					// The first ACK may have been lost. Only acknowledge the original
+					// agreement, even when a duplicate arrives in the same inbox batch.
+					if (value == *s_start_value)
+						SendStartAck(*s_start_value);
 					break;
 				}
-				if (static_cast<u32>(value) != timing)
+				if (s_phase != Phase::Lobby || (!start && (!s_start_value || s_start_acknowledged)))
+					break;
+
+				// The guest computes the delay independently from the host's ping.
+				// The host checks the entire echo, including that exact ping.
+				const u64 expected = start ? s_config.timing.SelectStart(static_cast<u32>(value >> 32)) : *s_start_value;
+				if (value != expected)
 				{
-					// On disagreement, tell the host our own settings so both can stop.
 					if (start)
-						SendStartAck((value & 0xffffffff00000000ULL) | timing);
+						SendStartAck(expected);
 					SetSessionError("setup_failed", "the players chose different input delays or rollback limits");
 					s_stop_session.store(true, std::memory_order_release);
 					break;
 				}
 				if (start)
 				{
-					s_start_ping_ms = static_cast<u32>(value >> 32);
+					s_start_value = expected;
 					// The host's names, whatever this PC was given, so both write the same bytes.
 					std::memcpy(s_player_names.data(), &packet[COMMON_SIZE + 8], s_player_names.size());
 					const NA228Detection::ControlSlot p1 = NA228Detection::SanitizeControlSlot(
@@ -1508,8 +1521,7 @@ namespace Netplay
 					std::memcpy(s_match_controls.data(), p1.data(), p1.size());
 					// The guest acknowledges the combined mode, including its own launch.
 					s_app_mode = s_app_mode || packet[6] != 0;
-					s_start_received = true;
-					SendStartAck((value & 0xffffffff00000000ULL) | timing);
+					SendStartAck(*s_start_value);
 				}
 				else
 				{
@@ -1725,8 +1737,19 @@ namespace Netplay
 		return relayed == Attempt::Connected || (relayed == Attempt::NotConnected && NoRoute());
 	}
 
-	// Both PCs agree on the delay and rollback limit. The host still measures
-	// the ping for the room, connection display and clock adjustment.
+	// Publish only the selected delay, never the minimum. The same timing
+	// drives the packet header, pad schedule, overlay and match reports.
+	static void PublishStartTiming()
+	{
+		std::lock_guard lock(s_room_mutex);
+		s_room.ping_ms = static_cast<u32>(*s_start_value >> 32);
+		s_room.input_delay = s_config.timing.delay;
+		s_room.rollback_cap = s_config.timing.cap;
+		s_room.stage = Stage::Starting;
+		s_room.status = "Starting the game...";
+	}
+
+	// Select the timing once from the host's pre-match round trips.
 	static bool AgreeAsHost()
 	{
 		SetStatus(Stage::Measuring, "Measuring the ping...");
@@ -1753,14 +1776,8 @@ namespace Netplay
 		std::sort(round_trips.begin(), round_trips.end());
 		const double round_trip = round_trips[round_trips.size() * 9 / 10 - 1];
 		const u32 ping_ms = static_cast<u32>(std::lround(round_trip));
-		{
-			std::lock_guard lock(s_room_mutex);
-			s_room.ping_ms = ping_ms;
-			s_room.input_delay = s_config.timing.delay;
-			s_room.rollback_cap = s_config.timing.cap;
-			s_room.stage = Stage::Starting;
-			s_room.status = "Starting the game...";
-		}
+		s_start_value = s_config.timing.SelectStart(ping_ms);
+		PublishStartTiming();
 
 		start = Common::Timer::GetCurrentValue();
 		Common::Timer::Value last_start = 0;
@@ -1776,11 +1793,10 @@ namespace Netplay
 			if (last_start == 0 || MillisecondsSince(last_start) >= START_RESEND_MS)
 			{
 				last_start = Common::Timer::GetCurrentValue();
-				SendStart(StartTiming() | (u64(ping_ms) << 32));
+				SendStart(*s_start_value);
 			}
 			Receive(5.0);
 		}
-		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", std::lround(round_trip), s_config.timing.delay);
 		return true;
 	}
 
@@ -1789,7 +1805,7 @@ namespace Netplay
 	{
 		SetStatus(Stage::Measuring, "Measuring the ping...");
 		const Common::Timer::Value start = Common::Timer::GetCurrentValue();
-		while (!s_start_received)
+		while (!s_start_value)
 		{
 			if (Stopping())
 				return false;
@@ -1800,15 +1816,7 @@ namespace Netplay
 			}
 			Receive(5.0);
 		}
-		{
-			std::lock_guard lock(s_room_mutex);
-			s_room.ping_ms = s_start_ping_ms;
-			s_room.input_delay = s_config.timing.delay;
-			s_room.rollback_cap = s_config.timing.cap;
-			s_room.stage = Stage::Starting;
-			s_room.status = "Starting the game...";
-		}
-		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.", s_start_ping_ms, s_config.timing.delay);
+		PublishStartTiming();
 		return true;
 	}
 
@@ -1828,6 +1836,8 @@ namespace Netplay
 			return;
 		}
 
+		Console.WriteLnFmt("Netplay: ping {} ms, input delay {}; starting the game.",
+			static_cast<u32>(*s_start_value >> 32), s_config.timing.delay);
 		// Frames before the delay have no input from either player: both run them with released pads.
 		for (u32 frame = 0; frame < s_config.timing.delay; frame++)
 		{
@@ -3224,8 +3234,7 @@ namespace Netplay
 		s_end_reported.store(false, std::memory_order_release);
 		s_identity = {};
 		s_round_trips = {};
-		s_start_ping_ms = 0;
-		s_start_received = false;
+		s_start_value.reset();
 		s_start_acknowledged = false;
 		s_heard_from_peer = false;
 		s_frame = 0;

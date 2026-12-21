@@ -35,8 +35,13 @@ namespace Netplay
 	struct LiveTiming
 	{
 		static constexpr u32 MAX_DELAY = 8;
-		u32 delay = 2;
+		// Before agreement, delay is the room minimum. Afterward it is the fixed
+		// input delay for the entire match. Development overrides bypass adaptation.
+		u32 delay = 0;
 		u32 cap = 5;
+		bool fixed = false;
+		static constexpr LiveTiming Development() { return {.delay = 2, .fixed = true}; }
+		u64 SelectStart(u32 ping_ms);
 		static std::optional<LiveTiming> ParseRoomTiming(std::string_view value);
 	};
 

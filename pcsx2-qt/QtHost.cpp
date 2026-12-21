@@ -2676,11 +2676,11 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -netplay-host <code>: Hosts the game given in the netplay room with this code, which the\n"
 						 "    matchmaking server opened; you are player 1.\n");
 	std::fprintf(stderr, "  -netplay-join <code>: Joins the netplay room with this code on the game given; you are player 2.\n");
-	std::fprintf(stderr, "  -netplay-room-timing <delay>,<cap>: Set the app room's delay and rollback limit in frames.\n"
-						 "    Both peers must agree before boot (delay 0 to %u, limit 1 to %u).\n",
+	std::fprintf(stderr, "  -netplay-room-timing <minimum>,<cap>: Set the app room's minimum delay and rollback limit.\n"
+						 "    Both peers choose a fixed delay from ping before boot (minimum 0 to %u, limit 1 to %u).\n",
 		Netplay::LiveTiming::MAX_DELAY, RollbackCore::CAPACITY);
 	std::fprintf(stderr, "  -netplay-delay <frames>: In a live development match, set input delay (0 to %u, default %u).\n",
-		Netplay::LiveTiming::MAX_DELAY, Netplay::LiveTiming{}.delay);
+		Netplay::LiveTiming::MAX_DELAY, Netplay::LiveTiming::Development().delay);
 	std::fprintf(stderr, "  -netplay-rollback <frames>: In a live development match, set the rollback limit (1 to %u, default %u).\n",
 		RollbackCore::CAPACITY, Netplay::LiveTiming{}.cap);
 	std::fprintf(stderr, "  -netplay-lag <ms> [-netplay-jitter <ms>]: For tests, holds every packet from the other PC this\n"
@@ -3484,7 +3484,7 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 					return false;
 				}
 				if (!s_netplay_timing)
-					s_netplay_timing.emplace();
+					s_netplay_timing = Netplay::LiveTiming::Development();
 				(delay ? s_netplay_timing->delay : s_netplay_timing->cap) = frames;
 				continue;
 			}

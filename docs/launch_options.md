@@ -112,13 +112,21 @@ the VM shuts down, for example after the PINE shutdown opcode.
 
 ## Live room timing
 
-The desktop app can pass `-netplay-room-timing <delay>,<cap>` alongside
+The desktop app can pass `-netplay-room-timing <minimum>,<cap>` alongside
 `-na228-app` and either `-netplay-host <code>` or `-netplay-join <code>`.
-Supply one pair without spaces, for example `2,5` (the default). Input
+Supply one pair without spaces, for example `0,5` (the default). Minimum input
 delay ranges from 0 to 8 frames and the rollback limit from 1 to 8 frames.
-The existing handshake checks both values before boot. They stay fixed
-until the match ends. This option cannot be combined with the development
-overrides `-netplay-delay` or `-netplay-rollback`.
+
+The host measures 20 round trips and sends the 90th percentile rounded to
+milliseconds. Both peers round that one-way trip up to a whole frame at
+59.94 Hz. Rollback covers up to `cap - 1` frames of that trip, leaving one
+frame in reserve. The remaining frames become input delay, bounded by the
+minimum and 8. Both peers must agree on the resulting delay and cap before
+boot. Later ping changes do not adjust them.
+
+The development overrides `-netplay-delay` and `-netplay-rollback` select
+fixed timing instead (defaults 2 and 5 for omitted values). They cannot be
+combined with room timing.
 
 The [match summary](netplay_timing.md#match-summary) records the values used.
 
