@@ -49,7 +49,8 @@ If Metal's compiler stops on a bus error, run it again with fewer jobs,
 This builds and packages `bin/PCSX2.app` with the executable at
 `bin/PCSX2.app/Contents/MacOS/PCSX2`, and signs it ad hoc, without which
 macOS won't start it. Run `ws pcsx2 deploy` to copy the app from
-`@pcsx2_fork` to `@pcsx2_dev`. Workshop writes `portable.txt` alongside the
-deployed app so PCSX2 uses that directory for its data.
+`@pcsx2_fork/bin/PCSX2.app` to `@pcsx2_dev/PCSX2.app`. Workshop writes
+`portable.txt` alongside the deployed app so PCSX2 uses that directory
+for its data.
 
 Use the [fork's launch options](launch_options.md) with the bundled executable.
