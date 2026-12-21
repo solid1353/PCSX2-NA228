@@ -3,6 +3,7 @@
 
 #include "Netplay.h"
 #include "NetplayChat.h"
+#include "NetplayMetrics.h"
 #include "NetplayTiming.h"
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
@@ -37,6 +38,7 @@
 #include "common/Error.h"
 #include "common/FileSystem.h"
 #include "common/HTTPDownloader.h"
+#include "common/HostSys.h"
 #include "common/ScopedGuard.h"
 #include "common/SettingsInterface.h"
 #include "common/StringUtil.h"
@@ -437,6 +439,7 @@ namespace Netplay
 		Common::Timer::Value started = 0;
 		Common::Timer::Value exec_start = 0;
 		Common::Timer::Value exec_ticks = 0;
+		std::optional<MatchMetrics> metrics;
 	};
 	static std::unique_ptr<LiveMatch> s_live;
 
@@ -1295,6 +1298,8 @@ namespace Netplay
 	static void SendLobbyPacket(PacketType type, u64 value)
 	{
 		std::array<u8, COMMON_SIZE + 8> packet = {};
+		if (type == PacketType::Ping && s_live && s_live->metrics)
+			s_live->metrics->Ping(value);
 		WriteCommon(packet.data(), type);
 		Write64(&packet[COMMON_SIZE], value);
 		SendPacket(packet.data(), packet.size());
@@ -1457,6 +1462,8 @@ namespace Netplay
 					}
 					else
 					{
+						if (s_live && s_live->metrics && arrived >= value)
+							s_live->metrics->Pong(value, round_trip);
 						s_live_ping_ms = round_trip;
 						{
 							std::lock_guard lock(s_stats_mutex);
@@ -1885,10 +1892,9 @@ namespace Netplay
 		return elapsed;
 	}
 
-	static void ReportLive(bool final)
+	static void ReportLive(bool final, double elapsed, std::string_view code = {})
 	{
-		const LiveMatch& live = *s_live;
-		const double elapsed = live.started ? MillisecondsSince(live.started) : 0.0;
+		LiveMatch& live = *s_live;
 		const double speed = elapsed > 0.0 ? live.core.Frame() * VSYNC_MS * 100.0 / elapsed : 0.0;
 		Console.WriteLnFmt("Netplay rollback: {} delay={} cap={} frames={} completed={} confirmed={} remote_until={} "
 						   "predicted={} resolved={} wrong={} corrected={} propagated={} first_correction={} "
@@ -1916,6 +1922,31 @@ namespace Netplay
 		}
 		live.core.ReportMetrics();
 		ReportMTVUGuards();
+
+		if (live.started && live.metrics)
+		{
+			MatchMetrics& metrics = *live.metrics;
+			metrics.host = s_config.host;
+			metrics.timing = s_config.timing;
+			metrics.duration_ms = static_cast<u64>(std::llround(elapsed));
+			metrics.frames = s_frame;
+			metrics.confirmed = live.confirmed;
+			metrics.checks = live.checks;
+			metrics.matched = s_matching_checks;
+			metrics.speed_pct = speed;
+			metrics.resimulated = live.core.Repeated();
+			// Timing is recorded only after the entire correction completed.
+			for (u32 depth = 1; depth <= s_config.timing.cap; ++depth)
+				metrics.depth_counts[depth - 1] = live.core.AtDepth(depth).timing.count;
+			{
+				std::lock_guard lock(s_room_mutex);
+				if (s_room.connected)
+					metrics.relayed = s_room.relayed;
+			}
+			metrics.cpu = GetCPUInfo().name;
+			if (!metrics.Write(s_config.record_path, code))
+				Console.Warning("Netplay: could not save match metrics.");
+		}
 	}
 
 	// Settle a sustained lead through the frame limiter, leaving input timing fixed.
@@ -1974,7 +2005,7 @@ namespace Netplay
 		}
 		s_reported_waits = static_cast<u16>(std::min<u32>(s_window_waits, 0xffff));
 		s_reported_longest_wait = static_cast<u16>(std::min(s_window_longest_wait_ms, 65535.0f));
-		ReportLive(false);
+		ReportLive(false, MillisecondsSince(s_live->started));
 
 		s_window_start = now;
 		s_window_first_frame = s_frame;
@@ -3138,6 +3169,18 @@ namespace Netplay
 		NetplayTiming::ExecuteEnd();
 	}
 
+	std::optional<LiveTiming> LiveTiming::ParseRoomTiming(std::string_view value)
+	{
+		// The room supplies one complete pair. Do not mix it with process-local overrides.
+		if (value.size() != 3 || value[1] != ',' || value[0] < '0' || value[2] < '1' ||
+			value[0] > '9' || value[2] > '9')
+			return std::nullopt;
+		LiveTiming timing{static_cast<u32>(value[0] - '0'), static_cast<u32>(value[2] - '0')};
+		if (timing.delay > MAX_DELAY || timing.cap > RollbackCore::CAPACITY)
+			return std::nullopt;
+		return timing;
+	}
+
 	bool IsRoomCode(std::string_view code)
 	{
 		// The server's codes leave out letters and digits that look alike: 0/O, 1/I.
@@ -3440,6 +3483,8 @@ namespace Netplay
 		if (!IsActive())
 			return;
 
+		// Stop the live clock before draining the recorder and the graphics queue.
+		const double played_ms = s_live && s_live->started ? MillisecondsSince(s_live->started) : 0.0;
 		s_ended.store(true, std::memory_order_release);
 		if (s_config.video)
 		{
@@ -3461,9 +3506,13 @@ namespace Netplay
 			if (THREAD_VU1 && vu1Thread.IsOpen())
 				vu1Thread.WaitVU();
 			if (MTGS::IsOpen())
+			{
+				if (s_live->started && s_live->metrics)
+					MTGS::RunOnGSThread([metrics = &*s_live->metrics]() { metrics->ReadGraphics(); });
 				MTGS::WaitGS(false);
+			}
 			NetplayTiming::Stop();
-			ReportLive(true);
+			ReportLive(true, played_ms, code);
 			if (!s_live->core.GraphicsCaptured())
 				Console.Error("Netplay: a live rollback graphics snapshot did not fit.");
 			if (THREAD_VU1 && !s_live->core.VU1Captured())
@@ -3672,6 +3721,10 @@ namespace Netplay
 		if (IsLiveMatch() && s_phase == Phase::Playing && !s_live)
 		{
 			s_live = std::make_unique<LiveMatch>(s_config.timing.cap);
+			// Use this launch's mode, not the combined flag negotiated with the peer.
+			if (Host::RunByNA228App() && !s_config.record_path.empty() &&
+				Host::GetBaseBoolSettingValue("Netplay", "EnableMetrics", true))
+				s_live->metrics.emplace();
 			if (s_recording)
 				NetplayTiming::Start(s_config.record_path, s_config.host, s_config.timing.delay, s_config.timing.cap);
 		}

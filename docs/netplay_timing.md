@@ -6,6 +6,35 @@ No duration threshold selects records. No pad values, names, addresses, room
 codes or pairing identifiers are stored. Match the peers by their recordings
 and compare frame numbers, because their clock origins are unrelated.
 
+## Match summary
+
+Each peer in an app-launched live match with a recording path writes
+`<recording>.metrics.json` locally when the match ends, including a handled
+disconnect or desync. The app can suppress this file with `EnableMetrics=false`
+in `[Netplay]`. This leaves the separate binary timing file unchanged.
+A forced exit or failure before play starts can leave no summary.
+
+The app reads the following fields from version 1.
+
+- `host` gives the local role. `delay` and `cap` are the agreed frame counts.
+  `duration_ms` runs from the first live input boundary until shutdown starts,
+  excluding recorder and graphics drains. `speed_pct` uses completed frames.
+- `frames` counts advanced live inputs and `confirmed` the confirmed prefix.
+  `checks` counts published sync checks and `matched` those compared and equal.
+  `depth_counts` has eight entries for completed corrections of depths 1 to 8.
+  `resimulated` counts repeated inputs. Neither includes anchor reconstruction.
+- `route` gives the last known direct or relay route, or unknown. Each live
+  ping contributes at most one reply to `ping_samples`, `ping_median_ms` and
+  `ping_peak_ms`. `jitter_ms` is the mean absolute difference between successive
+  round trips in reply order. An unavailable measurement is JSON null.
+- `end_reason` distinguishes local shutdown (`stopped`, `left`), loss of the
+  connection (`connection_broke`), timeout (`stopped_responding`), desync
+  (`out_of_sync`), rollback failure (`rollback_failed`) and `other`. A timeout
+  alone does not establish why the peer went silent.
+- `renderer` and `resolution_scale` describe the final active graphics
+  configuration. Optional `cpu` and `gpu` labels identify the processor and
+  active graphics device models. Unrecognized labels are omitted.
+
 ## Reading version 1
 
 All quantities are unsigned little-endian integers. In the formats below

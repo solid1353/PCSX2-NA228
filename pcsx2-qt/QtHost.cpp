@@ -130,6 +130,7 @@ static bool s_na228_app = false;
 static std::optional<Netplay::SessionConfig> s_netplay;
 // Optional live settings, parsed independently of the position of -netplay-host or -netplay-join.
 static std::optional<Netplay::LiveTiming> s_netplay_timing;
+static std::optional<Netplay::LiveTiming> s_room_timing;
 // A simulated lag for its packets, for tests.
 static double s_netplay_lag_ms = 0.0;
 static double s_netplay_jitter_ms = 0.0;
@@ -2675,6 +2676,9 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -netplay-host <code>: Hosts the game given in the netplay room with this code, which the\n"
 						 "    matchmaking server opened; you are player 1.\n");
 	std::fprintf(stderr, "  -netplay-join <code>: Joins the netplay room with this code on the game given; you are player 2.\n");
+	std::fprintf(stderr, "  -netplay-room-timing <delay>,<cap>: Set the app room's delay and rollback limit in frames.\n"
+						 "    Both peers must agree before boot (delay 0 to %u, limit 1 to %u).\n",
+		Netplay::LiveTiming::MAX_DELAY, RollbackCore::CAPACITY);
 	std::fprintf(stderr, "  -netplay-delay <frames>: In a live development match, set input delay (0 to %u, default %u).\n",
 		Netplay::LiveTiming::MAX_DELAY, Netplay::LiveTiming{}.delay);
 	std::fprintf(stderr, "  -netplay-rollback <frames>: In a live development match, set the rollback limit (1 to %u, default %u).\n",
@@ -3454,6 +3458,17 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				s_input_recording = (++it)->toStdString();
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("-netplay-room-timing")))
+			{
+				if (s_room_timing || std::next(it) == args.end() ||
+					!(s_room_timing = Netplay::LiveTiming::ParseRoomTiming((++it)->toStdString())))
+				{
+					ReportStartupError(QStringLiteral("Error"),
+						QStringLiteral("-netplay-room-timing takes one delay,cap pair (0 to 8, 1 to 8)."));
+					return false;
+				}
+				continue;
+			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-netplay-delay")) || CHECK_ARG_PARAM(QStringLiteral("-netplay-rollback")))
 			{
 				const QString option = *it;
@@ -3670,6 +3685,17 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 	{
 		Console.Warning("Skipping autoboot due to no boot parameters.");
 		autoboot.reset();
+	}
+
+	if (s_room_timing)
+	{
+		if (!s_na228_app || !QtHost::PlaysLiveMatch() || s_netplay->room_code.empty() || s_netplay_timing)
+		{
+			ReportStartupError(QStringLiteral("Error"),
+				QStringLiteral("-netplay-room-timing requires a live app room without development timing overrides."));
+			return false;
+		}
+		s_netplay->timing = *s_room_timing;
 	}
 
 	// A diagnostic replay may continue past a mismatch or run silent trials. An export must do neither.

@@ -110,6 +110,18 @@ It requires `-input-recording` playback and `-pine-port`, and it cannot be
 combined with capture options or speed options. Batch mode exits PCSX2 when
 the VM shuts down, for example after the PINE shutdown opcode.
 
+## Live room timing
+
+The desktop app can pass `-netplay-room-timing <delay>,<cap>` alongside
+`-na228-app` and either `-netplay-host <code>` or `-netplay-join <code>`.
+Supply one pair without spaces, for example `2,5` (the default). Input
+delay ranges from 0 to 8 frames and the rollback limit from 1 to 8 frames.
+The existing handshake checks both values before boot. They stay fixed
+until the match ends. This option cannot be combined with the development
+overrides `-netplay-delay` or `-netplay-rollback`.
+
+The [match summary](netplay_timing.md#match-summary) records the values used.
+
 ## Rollback proof
 
 These options serve the tests that prove rollback netcode keeps a replayed

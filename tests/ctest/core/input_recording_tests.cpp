@@ -9,6 +9,7 @@
 #include "DebugTools/Debug.h"
 #include "Host.h"
 #include "Netplay.h"
+#include "NetplayMetrics.h"
 #include "NetplayTiming.h"
 #include "VMManager.h"
 #include "CDVD/CDVD.h"
@@ -707,6 +708,98 @@ TEST_F(NetplayRecordingTest, RejectsPartialPairsAndHeaderBeyondWrittenData)
 	EXPECT_FALSE(movie->commitFrameCount(2));
 	ASSERT_TRUE(movie->close());
 	VerifyMovie(1);
+}
+
+TEST(NetplayRoomTiming, AcceptsOnlyCompleteInRangePairs)
+{
+	EXPECT_EQ(Netplay::LiveTiming{}.delay, 2u);
+	EXPECT_EQ(Netplay::LiveTiming{}.cap, 5u);
+	for (u32 delay = 0; delay <= 8; ++delay)
+	{
+		for (u32 cap = 1; cap <= 8; ++cap)
+		{
+			const auto timing = Netplay::LiveTiming::ParseRoomTiming(std::to_string(delay) + "," + std::to_string(cap));
+			ASSERT_TRUE(timing);
+			EXPECT_EQ(timing->delay, delay);
+			EXPECT_EQ(timing->cap, cap);
+		}
+	}
+	for (const auto invalid : {"", "5", "2,", ",5", "-1,5", "2,0", "9,1", "8,9", "2,50", "2.5", "2,5,3", "2, 5", "2,5x"})
+		EXPECT_FALSE(Netplay::LiveTiming::ParseRoomTiming(invalid)) << invalid;
+}
+
+TEST(NetplayMatchMetrics, MeasuresOnlyUniqueLiveProbesAndUsesArrivalOrderForJitter)
+{
+	Netplay::MatchMetrics metrics;
+	metrics.Pong(7, 400); // lobby
+	EXPECT_NE(metrics.Serialize("stopped").find("\"ping_samples\":0,\"ping_median_ms\":null,\"ping_peak_ms\":null,\"jitter_ms\":null"), std::string::npos);
+	metrics.Ping(10);
+	metrics.Ping(20);
+	metrics.Pong(20, 20);
+	metrics.Pong(20, 500); // duplicate
+	EXPECT_NE(metrics.Serialize("stopped").find("\"ping_samples\":1,\"ping_median_ms\":20.000,\"ping_peak_ms\":20.000,\"jitter_ms\":null"), std::string::npos);
+	metrics.Pong(10, 4); // late
+	metrics.Ping(30);
+	metrics.Pong(30, 8);
+	EXPECT_NE(metrics.Serialize("stopped").find("\"ping_median_ms\":8.000"), std::string::npos);
+	metrics.Ping(40);
+	metrics.Pong(40, 2);
+	const auto json = metrics.Serialize("stopped");
+	EXPECT_NE(json.find("\"ping_samples\":4,\"ping_median_ms\":6.000,\"ping_peak_ms\":20.000,\"jitter_ms\":8.667"), std::string::npos);
+}
+
+TEST(NetplayMatchMetrics, OmitsUnknownModelsAndNeverCopiesUntrustedStatusText)
+{
+	Netplay::MatchMetrics metrics;
+	metrics.cpu = "Intel(R) Core(TM) i9-14900K @ 3.20GHz";
+	metrics.gpu = "NVIDIA GeForce RTX 5090/PCIe/SSE2";
+	const auto good = metrics.Serialize("out_of_sync");
+	EXPECT_NE(good.find("\"cpu\":\"Intel(R) Core(TM) i9-14900K\""), std::string::npos);
+	EXPECT_NE(good.find("\"gpu\":\"NVIDIA GeForce RTX 5090\""), std::string::npos);
+	EXPECT_NE(good.find("\"end_reason\":\"out_of_sync\""), std::string::npos);
+	metrics.cpu = "Apple M3 Max (Rosetta)";
+	metrics.gpu = "Apple M3 Max";
+	EXPECT_NE(metrics.Serialize("connection_broke").find("\"cpu\":\"Apple M3 Max\",\"gpu\":\"Apple M3 Max\""), std::string::npos);
+	for (const auto bad : {"Unknown", "NVIDIA serial 12345678", "Intel 192.0.2.1", "AMD C:\\Users\\example", "Apple M2\nsecond line", "AMD \"model\""})
+	{
+		metrics.cpu = metrics.gpu = bad;
+		const auto json = metrics.Serialize("untrusted text");
+		EXPECT_EQ(json.find("\"cpu\":"), std::string::npos);
+		EXPECT_EQ(json.find("\"gpu\":"), std::string::npos);
+		EXPECT_NE(json.find("\"end_reason\":\"other\""), std::string::npos);
+		EXPECT_EQ(json.find("untrusted"), std::string::npos);
+	}
+}
+
+TEST_F(InputRecordingFileTest, PublishesWholeMatchMetricsBesideTheRecording)
+{
+	Netplay::MatchMetrics metrics;
+	metrics.host = true;
+	metrics.timing = {0, 8};
+	metrics.frames = 124;
+	metrics.confirmed = 120;
+	metrics.checks = 2;
+	metrics.matched = 1;
+	metrics.depth_counts[0] = 4;
+	metrics.depth_counts[7] = 2;
+	metrics.resimulated = 20;
+	metrics.relayed = true;
+	metrics.renderer = GSRendererType::DX12;
+	metrics.resolution_scale = 3.5f;
+	const std::string path = m_path + ".metrics.json";
+	const std::string temporary = path + ".tmp";
+	ASSERT_TRUE(metrics.Write(m_path, "stopped_responding"));
+	const auto json = FileSystem::ReadFileToString(path.c_str());
+	ASSERT_TRUE(json);
+	EXPECT_EQ(*json, metrics.Serialize("stopped_responding"));
+	EXPECT_NE(json->find("\"version\":1,\"host\":true,\"delay\":0,\"cap\":8"), std::string::npos);
+	EXPECT_NE(json->find("\"depth_counts\":[4,0,0,0,0,0,0,2],\"resimulated\":20"), std::string::npos);
+	EXPECT_NE(json->find("\"route\":\"relay\",\"end_reason\":\"stopped_responding\",\"renderer\":\"d3d12\",\"resolution_scale\":3.5"), std::string::npos);
+	EXPECT_FALSE(FileSystem::FileExists(temporary.c_str()));
+	ASSERT_TRUE(FileSystem::WriteStringToFile(temporary.c_str(), "busy"));
+	EXPECT_FALSE(metrics.Write(m_path, "left"));
+	EXPECT_EQ(FileSystem::ReadFileToString(path.c_str()), json);
+	EXPECT_EQ(FileSystem::ReadFileToString(temporary.c_str()), "busy");
 }
 
 TEST_F(InputRecordingFileTest, TimingSidecarAccountsForNestedWorkAcrossSends)

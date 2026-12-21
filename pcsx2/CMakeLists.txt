@@ -94,6 +94,7 @@ set(pcsx2Sources
 	NA228Widescreen.cpp
 	Netplay.cpp
 	NetplayChat.cpp
+	NetplayMetrics.cpp
 	NetplayTiming.cpp
 	WaitingRoom.cpp
 	Mdec.cpp
@@ -190,6 +191,7 @@ set(pcsx2Headers
 	NA228Widescreen.h
 	Netplay.h
 	NetplayChat.h
+	NetplayMetrics.h
 	NetplayTiming.h
 	WaitingRoom.h
 	Mdec.h

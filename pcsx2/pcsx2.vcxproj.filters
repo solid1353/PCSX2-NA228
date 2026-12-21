@@ -1397,6 +1397,9 @@
     <ClCompile Include="NetplayChat.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
+    <ClCompile Include="NetplayMetrics.cpp">
+      <Filter>Misc</Filter>
+    </ClCompile>
     <ClCompile Include="NetplayTiming.cpp">
       <Filter>Misc</Filter>
     </ClCompile>
@@ -2404,6 +2407,9 @@
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="NetplayChat.h">
+      <Filter>Misc</Filter>
+    </ClInclude>
+    <ClInclude Include="NetplayMetrics.h">
       <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="NetplayTiming.h">

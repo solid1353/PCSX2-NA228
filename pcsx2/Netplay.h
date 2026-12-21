@@ -37,6 +37,7 @@ namespace Netplay
 		static constexpr u32 MAX_DELAY = 8;
 		u32 delay = 2;
 		u32 cap = 5;
+		static std::optional<LiveTiming> ParseRoomTiming(std::string_view value);
 	};
 
 	struct ReplayVideo
