@@ -29,6 +29,7 @@
 #include "VMManager.h"
 #include "WaitingRoom.h"
 #include "Recording/InputRecordingFile.h"
+#include "Recording/NetplayRecording.h"
 #include "Recording/PadData.h"
 #include "SIO/Pad/PadTypes.h"
 
@@ -67,6 +68,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <span>
 #include <random>
 #include <thread>
 #include <utility>
@@ -355,8 +358,7 @@ namespace Netplay
 	static Common::Timer::Value s_last_vsync = 0;
 	static float s_last_wait_ms = 0.0f;
 	// The match this PC records, with its sync checks beside it.
-	static std::unique_ptr<InputRecordingFile> s_recording;
-	static std::FILE* s_recorded_checks = nullptr;
+	static std::unique_ptr<NetplayRecording> s_recording;
 	// The recorded match being played back, its frame count and its sync checks by frame.
 	static std::unique_ptr<InputRecordingFile> s_replay;
 	static u32 s_replay_frames = 0;
@@ -557,12 +559,6 @@ namespace Netplay
 	{
 		PadData(0, 0, pad1).OverrideActualController();
 		PadData(1, 0, pad2).OverrideActualController();
-	}
-
-	static bool RecordInputs(u32 frame, const Inputs& inputs)
-	{
-		return s_recording->writePadData(frame, PadData(0, 0, inputs[0])) &&
-			   s_recording->writePadData(frame, PadData(1, 0, inputs[1]));
 	}
 
 	static void SetStatus(Stage stage, std::string status)
@@ -1211,14 +1207,19 @@ namespace Netplay
 
 	static bool s_staged_present_pending = false;
 
-	static void CloseConnection()
+	static void JoinSessionThread()
 	{
-		NetplayChat::Stop();
-		s_staged_present_pending = false;
 		s_stop_session.store(true, std::memory_order_release);
 		s_inbox_changed.notify_all();
 		if (s_session.joinable())
 			s_session.join();
+	}
+
+	static void CloseConnection()
+	{
+		NetplayChat::Stop();
+		s_staged_present_pending = false;
+		JoinSessionThread();
 		// The relay logins and the guest's description may still be on their way; each stops at its next try.
 		if (s_relay_fetch.joinable())
 			s_relay_fetch.join();
@@ -2062,7 +2063,7 @@ namespace Netplay
 		const bool from_state = !s_config.state_path.empty();
 		if (!recording->openNew(s_config.record_path, from_state))
 		{
-			Console.ErrorFmt("Netplay: could not record the match to {}.", s_config.record_path);
+			Console.ErrorFmt("Netplay: incomplete recording: could not open {}.", s_config.record_path);
 			return;
 		}
 		// A match from a state carries it, where PCSX2's own input recordings keep theirs: a link to the same file
@@ -2080,14 +2081,22 @@ namespace Netplay
 				FileSystem::DeleteFilePath(carried.c_str());
 			std::filesystem::create_hard_link(native(s_config.state_path), native(carried), error);
 			if (error && !FileSystem::CopyFilePath(s_config.state_path.c_str(), carried.c_str(), true))
-				Console.ErrorFmt("Netplay: could not keep the match's state beside its recording, as {}.", carried);
+			{
+				Console.ErrorFmt("Netplay: incomplete recording: could not keep the match's state as {}.", carried);
+				return;
+			}
 		}
 		recording->setEmulatorVersion();
 		recording->setAuthor(RecordingAuthor());
 		recording->setGameName(s_identity);
-		recording->writeHeader();
-		s_recorded_checks = FileSystem::OpenCFile((s_config.record_path + ".sync").c_str(), "wb");
-		s_recording = std::move(recording);
+		auto checks = FileSystem::OpenManagedCFile((s_config.record_path + ".sync").c_str(), "wb");
+		std::unique_ptr<NetplayRecording> writer(new (std::nothrow) NetplayRecording);
+		if (!writer || !writer->Start(std::move(recording), std::move(checks)))
+		{
+			Console.ErrorFmt("Netplay: incomplete recording: could not start the replay writer for {}.", s_config.record_path);
+			return;
+		}
+		s_recording = std::move(writer);
 		Console.WriteLnFmt("Netplay: recording the match to {}.", s_config.record_path);
 	}
 
@@ -2114,17 +2123,23 @@ namespace Netplay
 
 	static void StopRecording()
 	{
+		if (!s_recording)
+			return;
+
 		const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
-		if (s_recording)
+		const auto result = s_recording->Stop();
+		s_recording.reset();
+		const u32 confirmed = s_live ? s_live->confirmed : 0;
+		const u32 checks = s_live ? s_live->checks : 0;
+		if (result.error || result.overflow || result.frames != confirmed || result.checks != checks)
 		{
-			s_recording->setTotalFrames(s_live ? s_live->confirmed : 0);
-			s_recording->close();
-			s_recording.reset();
+			Console.ErrorFmt("Netplay: incomplete recording: {} overflow={} frames={}/{} checks={}/{} peak={}.",
+				result.error ? result.error : (result.overflow ? "queue full" : "missing data"), result.overflow ? 1 : 0,
+				result.frames, confirmed, result.checks, checks, result.peak);
 		}
-		if (s_recorded_checks)
+		else
 		{
-			std::fclose(s_recorded_checks);
-			s_recorded_checks = nullptr;
+			Console.WriteLnFmt("Netplay: recorded confirmed frames={} checks={} peak={}.", result.frames, result.checks, result.peak);
 		}
 	}
 
@@ -2527,16 +2542,34 @@ namespace Netplay
 		s_live->ready = {boundary + 1, checksum};
 	}
 
-	static bool PublishLiveCheck()
+	static Inputs PlayerInputs(u32 frame, const Input& remote);
+
+	static bool PublishLiveCheck(u32 previous)
 	{
 		LiveMatch& live = *s_live;
 		const Check ready = live.ready;
 		const LiveCheck& check = live.candidate;
-		if (ready.tag == 0)
+		std::optional<NetplayRecording::Check> checkpoint;
+		if (ready.tag)
+		{
+			if (ready.tag - 1 > live.confirmed || ready.tag != check.sample.tag || ready.checksum != check.sample.checksum)
+				return false;
+			checkpoint = NetplayRecording::Check{ready.tag - 1, ready.checksum};
+		}
+
+		// Copy only the final prefix after the complete rerun, before Compare can
+		// end the session. A recording fault cannot affect simulation or sync checks.
+		if (s_recording && (previous < live.confirmed || checkpoint))
+		{
+			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
+			std::array<Inputs, RollbackCore::CAPACITY> pairs;
+			for (u32 f = previous; f < live.confirmed; f++)
+				pairs[f - previous] = PlayerInputs(f, s_remote[f % RING_SIZE].input);
+			s_recording->Enqueue(previous, std::span(pairs).first(live.confirmed - previous), checkpoint);
+		}
+		if (!ready.tag)
 			return true;
 		const u32 frame = ready.tag - 1;
-		if (frame > live.confirmed || ready.tag != check.sample.tag || ready.checksum != check.sample.checksum)
-			return false;
 
 		const u32 index = (frame / CHECK_INTERVAL) % CHECK_RING_SIZE;
 		s_check_cycles[index] = check.cycles;
@@ -2548,20 +2581,6 @@ namespace Netplay
 		live.pending_checks += check.predicted;
 		live.repeated_checks += check.repeats != 0;
 		live.changed_checks += check.first != ready.checksum;
-		// Each pad write already flushes its bytes. Checkpoint the logical
-		// length here and on close, without queuing a GS notification per frame.
-		if (s_recording)
-		{
-			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
-			s_recording->setTotalFrames(live.confirmed);
-			s_recording->flush();
-		}
-		if (s_recorded_checks)
-		{
-			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
-			std::fprintf(s_recorded_checks, "%u %016llx\n", frame, static_cast<unsigned long long>(ready.checksum));
-			std::fflush(s_recorded_checks);
-		}
 		if (check.repeats)
 		{
 			Console.WriteLnFmt("Netplay rollback: check frame={} reruns={} first={:016x} final={:016x} ee_cycle={} iop_cycle={}",
@@ -2772,23 +2791,9 @@ namespace Netplay
 			live.window_max_depth = std::max(live.window_max_depth, depth);
 		}
 
-		// Write only after the complete rerun. No guessed bytes reach the file
-		// even if the player leaves immediately or the next correction fails.
-		if (s_recording && live.confirmed < until)
-		{
-			const NetplayTiming::Scope timing(NetplayTiming::CPU::Record);
-			for (u32 f = live.confirmed; f < until; f++)
-			{
-				if (!RecordInputs(f, PlayerInputs(f, s_remote[f % RING_SIZE].input)))
-				{
-					Console.ErrorFmt("Netplay: failed to record confirmed input {}.", f);
-					StopRecording();
-					break;
-				}
-			}
-		}
+		const u32 previous = live.confirmed;
 		live.confirmed = until;
-		return PublishLiveCheck() && live.checks == until / CHECK_INTERVAL + 1;
+		return PublishLiveCheck(previous) && live.checks == until / CHECK_INTERVAL + 1;
 	}
 
 	static bool BeginLiveFrame(u32 frame)
@@ -3145,6 +3150,7 @@ namespace Netplay
 	void Configure(SessionConfig config)
 	{
 		CloseConnection();
+		StopRecording();
 		s_staged_present_pending = false;
 		ResetMTVUGuards();
 		s_config = std::move(config);
@@ -3444,10 +3450,14 @@ namespace Netplay
 			else
 				Console.Error(fmt::format("Netplay video: failed: {}", reason));
 		}
+		if (s_live)
+			FinishCapWait();
+		// A cancellation can race the session thread opening the recording before boot.
+		if (!s_live && s_session.joinable())
+			JoinSessionThread();
 		StopRecording();
 		if (s_live)
 		{
-			FinishCapWait();
 			if (THREAD_VU1 && vu1Thread.IsOpen())
 				vu1Thread.WaitVU();
 			if (MTGS::IsOpen())

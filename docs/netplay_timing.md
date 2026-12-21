@@ -77,7 +77,9 @@ is charged to the innermost active category, in this storage order.
 7. GS wait — waits for GS drain, ring space or the VSync queue.
 8. GS queue — VSync packet construction and submission.
 9. Audio — output chunk writes, excluding per-sample emulation.
-10. Record — confirmed pad writes, checkpoints, sync file writes and close.
+10. Record — copying confirmed inputs and checks into the replay queue.
+    The final partial interval also covers draining and closing the recorder.
+    Background disk writes are outside the emulation thread's time budget.
 11. Remote — timed inbox sleeps while blocked at the cap.
 12. Network — processing received packets and sending inputs including resends.
 13. Capture — CPU rollback snapshot work, including queueing its graphics marker.

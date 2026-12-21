@@ -8,6 +8,7 @@
 #include "common/Pcsx2Defs.h"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,7 +57,12 @@ public:
 	bool close() noexcept;
 	// Writes what is buffered to the file, so a recording still in progress stays readable if the program ends
 	// without closing it
-	void flush() noexcept;
+	bool flush() noexcept;
+
+	// Sequential output for a live match. Only complete pairs may be appended, and
+	// only the file owner publishes a flushed prefix. Neither operation touches GS.
+	bool appendFrames(std::span<const std::byte> bytes) noexcept;
+	bool commitFrameCount(u32 frames) noexcept;
 	
 	// The number of times a save-state has been loaded while recording this movie
 	// this is also often referred to as a "re-record"

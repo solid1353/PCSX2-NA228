@@ -4,6 +4,7 @@
 #include "Recording/InputRecording.h"
 #include "Recording/InputRecordingControls.h"
 #include "Recording/InputRecordingFile.h"
+#include "Recording/NetplayRecording.h"
 #include "Recording/Utilities/InputRecordingLogger.h"
 #include "DebugTools/Debug.h"
 #include "Host.h"
@@ -525,6 +526,187 @@ TEST_F(InputRecordingResolutionTest, DesktopCaptureKeepsCustomAndExplicitResolut
 	const GSVector2i explicit_size = m_renderer.GetCaptureResolution(GSVector2i(1280, 720), false);
 	EXPECT_EQ(explicit_size.x, 1280);
 	EXPECT_EQ(explicit_size.y, 720);
+}
+
+namespace
+{
+	// Hold the actual sync stream before its first checkpoint. Enqueue must work
+	// independently of this lock, even when the writer has no room left.
+	class SyncGate
+	{
+	public:
+		explicit SyncGate(std::FILE* file) : m_file(file)
+		{
+#ifdef _WIN32
+			_lock_file(m_file);
+#else
+			flockfile(m_file);
+#endif
+		}
+
+		~SyncGate()
+		{
+#ifdef _WIN32
+			_unlock_file(m_file);
+#else
+			funlockfile(m_file);
+#endif
+		}
+
+	private:
+		std::FILE* const m_file;
+	};
+
+	class NetplayRecordingTest : public InputRecordingFileTest
+	{
+	protected:
+		using Inputs = NetplayRecording::Inputs;
+		using Check = NetplayRecording::Check;
+
+		std::unique_ptr<InputRecordingFile> OpenMovie()
+		{
+			auto movie = std::make_unique<InputRecordingFile>();
+			if (!movie->openNew(m_path, true))
+				return {};
+			movie->setAuthor("Live players");
+			movie->setGameName("Game identity");
+			return movie;
+		}
+
+		static Inputs Pair(u32 frame)
+		{
+			Inputs pair;
+			for (u32 port = 0; port < pair.size(); ++port)
+				for (u32 i = 0; i < pair[port].size(); ++i)
+					pair[port][i] = static_cast<u8>(frame * 37 + port * 109 + i);
+			return pair;
+		}
+
+		void VerifyMovie(u32 frames)
+		{
+			ASSERT_EQ(FileSystem::GetPathFileSize(m_path.c_str()), 570 + 36 * frames);
+			InputRecordingFile saved;
+			ASSERT_TRUE(saved.openExisting(m_path));
+			EXPECT_TRUE(saved.fromSaveState());
+			EXPECT_STREQ(saved.getAuthor(), "Live players");
+			EXPECT_STREQ(saved.getGameName(), "Game identity");
+			ASSERT_EQ(saved.getTotalFrames(), frames);
+			for (u32 f = 0; f < frames; ++f)
+			{
+				for (u32 port = 0; port < 2; ++port)
+				{
+					const auto data = saved.readPadData(f, port, 0);
+					ASSERT_TRUE(data);
+					EXPECT_EQ(data->ToArray(), Pair(f)[port]);
+				}
+			}
+		}
+	};
+} // namespace
+
+TEST_F(NetplayRecordingTest, BlockedCheckpointKeepsAdvancingAndDrainsCorrectedBatchAndTail)
+{
+	const std::string sync = m_path + ".sync";
+	auto checks = FileSystem::OpenManagedCFile(sync.c_str(), "wb");
+	auto* gate = checks.get();
+	auto writer = std::make_unique<NetplayRecording>();
+	ASSERT_TRUE(writer->Start(OpenMovie(), std::move(checks)));
+	{
+		SyncGate lock(gate);
+		ASSERT_TRUE(writer->Enqueue(0, {}, Check{0, 0x123}));
+		// 180 input pairs (about three seconds) while the writer cannot finish
+		// the first batch. Reuse the producer's pad storage immediately.
+		std::array<Inputs, 8> pairs;
+		for (u32 f = 0; f < 180;)
+		{
+			const bool corrected = f == 116;
+			const u32 count = corrected ? 8 : 1;
+			for (u32 i = 0; i < count; ++i)
+				pairs[i] = Pair(f + i);
+			std::optional<Check> check;
+			if (corrected)
+				check = Check{120, 0xfedcba9876543210ULL};
+			ASSERT_TRUE(writer->Enqueue(f, std::span(pairs).first(count), check));
+			pairs = {};
+			f += count;
+		}
+	}
+	const auto report = writer->Stop();
+	EXPECT_EQ(report.error, nullptr);
+	EXPECT_FALSE(report.overflow);
+	EXPECT_EQ(report.peak, 174u);
+	EXPECT_EQ(report.frames, 180u);
+	EXPECT_EQ(report.checks, 2u);
+	VerifyMovie(180);
+	EXPECT_EQ(FileSystem::ReadFileToString(sync.c_str()), "0 0000000000000123\n120 fedcba9876543210\n");
+}
+
+TEST_F(NetplayRecordingTest, FullQueueStopsAtTheLastWholeConfirmation)
+{
+	const std::string sync = m_path + ".sync";
+	auto checks = FileSystem::OpenManagedCFile(sync.c_str(), "wb");
+	auto* gate = checks.get();
+	auto writer = std::make_unique<NetplayRecording>();
+	ASSERT_TRUE(writer->Start(OpenMovie(), std::move(checks)));
+	constexpr u32 frames = NetplayRecording::CAPACITY - 1;
+	std::string expected = "0 0000000000000000\n";
+	{
+		SyncGate lock(gate);
+		ASSERT_TRUE(writer->Enqueue(0, {}, Check{0, 0}));
+		for (u32 f = 0; f < frames; ++f)
+		{
+			const Inputs pair = Pair(f);
+			std::optional<Check> check;
+			if ((f + 1) % 120 == 0)
+			{
+				check = Check{f + 1, 0xabc};
+				expected += std::to_string(f + 1) + " 0000000000000abc\n";
+			}
+			ASSERT_TRUE(writer->Enqueue(f, {&pair, 1}, check));
+		}
+		const Inputs pair = Pair(frames);
+		EXPECT_FALSE(writer->Enqueue(frames, {&pair, 1}, Check{frames + 1, 0xdef}));
+	}
+	const auto report = writer->Stop();
+	EXPECT_TRUE(report.overflow);
+	EXPECT_EQ(report.error, nullptr);
+	EXPECT_EQ(report.frames, frames);
+	EXPECT_EQ(report.peak, NetplayRecording::CAPACITY);
+	VerifyMovie(frames);
+	EXPECT_EQ(FileSystem::ReadFileToString(sync.c_str()), expected);
+}
+
+TEST_F(NetplayRecordingTest, SyncFailureDoesNotPublishTheLongerPrefixOnClose)
+{
+	const std::string sync = m_path + ".sync";
+	ASSERT_TRUE(FileSystem::WriteStringToFile(sync.c_str(), ""));
+	auto writer = std::make_unique<NetplayRecording>();
+	ASSERT_TRUE(writer->Start(OpenMovie(), FileSystem::OpenManagedCFile(sync.c_str(), "rb")));
+	const Inputs pair = Pair(0);
+	ASSERT_TRUE(writer->Enqueue(0, {&pair, 1}, Check{1, 42}));
+	const auto result = writer->Stop();
+	EXPECT_STREQ(result.error, "sync write or flush");
+	EXPECT_EQ(result.frames, 0u);
+	EXPECT_EQ(result.checks, 0u);
+	InputRecordingFile saved;
+	ASSERT_TRUE(saved.openExisting(m_path));
+	EXPECT_EQ(saved.getTotalFrames(), 0u);
+	EXPECT_EQ(FileSystem::GetPathFileSize(sync.c_str()), 0);
+}
+
+TEST_F(NetplayRecordingTest, RejectsPartialPairsAndHeaderBeyondWrittenData)
+{
+	auto movie = OpenMovie();
+	ASSERT_TRUE(movie && movie->writeHeader());
+	const Inputs pair = Pair(0);
+	const auto data = std::as_bytes(std::span(pair));
+	EXPECT_FALSE(movie->appendFrames(data.first(18)));
+	ASSERT_TRUE(movie->appendFrames(data));
+	ASSERT_TRUE(movie->flush());
+	ASSERT_TRUE(movie->commitFrameCount(1));
+	EXPECT_FALSE(movie->commitFrameCount(2));
+	ASSERT_TRUE(movie->close());
+	VerifyMovie(1);
 }
 
 TEST_F(InputRecordingFileTest, TimingSidecarAccountsForNestedWorkAcrossSends)

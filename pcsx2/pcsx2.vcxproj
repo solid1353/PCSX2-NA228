@@ -300,6 +300,7 @@
     <ClCompile Include="Recording\CaptureScriptRuntime.cpp" />
     <ClCompile Include="Recording\InputRecordingControls.cpp" />
     <ClCompile Include="Recording\InputRecordingFile.cpp" />
+    <ClCompile Include="Recording\NetplayRecording.cpp" />
     <ClCompile Include="Recording\PadData.cpp" />
     <ClCompile Include="Recording\Utilities\InputRecordingLogger.cpp" />
     <ClCompile Include="SIO\Memcard\MemoryCardFile.cpp" />
@@ -763,6 +764,7 @@
     <ClInclude Include="Recording\CaptureScript.h" />
     <ClInclude Include="Recording\InputRecordingControls.h" />
     <ClInclude Include="Recording\InputRecordingFile.h" />
+    <ClInclude Include="Recording\NetplayRecording.h" />
     <ClInclude Include="Recording\InputRecordingTypes.h" />
     <ClInclude Include="Recording\PadData.h" />
     <ClInclude Include="Recording\Utilities\InputRecordingLogger.h" />

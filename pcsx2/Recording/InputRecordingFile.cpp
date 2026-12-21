@@ -51,10 +51,36 @@ const char* InputRecordingFile::getGameName() const noexcept
 	return m_header.m_gameName;
 }
 
-void InputRecordingFile::flush() noexcept
+bool InputRecordingFile::flush() noexcept
 {
-	if (m_recordingFile != nullptr)
-		fflush(m_recordingFile);
+	return m_recordingFile && std::fflush(m_recordingFile) == 0 && !std::ferror(m_recordingFile);
+}
+
+bool InputRecordingFile::appendFrames(std::span<const std::byte> bytes) noexcept
+{
+	return m_writable && bytes.size() % s_inputBytesPerFrame == 0 &&
+		std::fwrite(bytes.data(), 1, bytes.size(), m_recordingFile) == bytes.size() && !std::ferror(m_recordingFile);
+}
+
+bool InputRecordingFile::commitFrameCount(u32 frames) noexcept
+{
+	if (!m_writable || FileSystem::FTell64(m_recordingFile) != static_cast<s64>(getRecordingBlockSeekPoint(frames)))
+		return false;
+
+	const auto update = [this](u32 count) {
+		return std::fseek(m_recordingFile, s_seekpointTotalFrames, SEEK_SET) == 0 &&
+			std::fwrite(&count, sizeof(count), 1, m_recordingFile) == 1 && flush();
+	};
+	if (!update(frames) || FileSystem::FSeek64(m_recordingFile, 0, SEEK_END) != 0)
+	{
+		// Best effort on a short write. The caller treats this as a permanent
+		// recording failure even if we can restore the previous checkpoint.
+		std::clearerr(m_recordingFile);
+		update(m_totalFrames);
+		return false;
+	}
+	m_totalFrames = frames;
+	return true;
 }
 
 bool InputRecordingFile::close() noexcept
