@@ -1757,6 +1757,7 @@ namespace Netplay
 			std::lock_guard lock(s_room_mutex);
 			s_room.ping_ms = ping_ms;
 			s_room.input_delay = s_config.timing.delay;
+			s_room.rollback_cap = s_config.timing.cap;
 			s_room.stage = Stage::Starting;
 			s_room.status = "Starting the game...";
 		}
@@ -1803,6 +1804,7 @@ namespace Netplay
 			std::lock_guard lock(s_room_mutex);
 			s_room.ping_ms = s_start_ping_ms;
 			s_room.input_delay = s_config.timing.delay;
+			s_room.rollback_cap = s_config.timing.cap;
 			s_room.stage = Stage::Starting;
 			s_room.status = "Starting the game...";
 		}
@@ -3335,6 +3337,8 @@ namespace Netplay
 			s_end_reported.store(true, std::memory_order_release);
 		std::string status = fmt::format("stage={}\nping={}\ndelay={}\nroute={}\nreason={}\n", STAGES[static_cast<size_t>(room.stage)],
 			ping_ms, room.input_delay, room.connected ? (room.relayed ? "relay" : "direct") : "", room.end_code);
+		if (room.rollback_cap)
+			status += fmt::format("cap={}\n", room.rollback_cap);
 		if (stats)
 		{
 			status += fmt::format("frame={}\nspeed={:.0f}\nwaited={:.0f}\nwaits={}\nlongest_wait={:.1f}\nlate={}\nlongest_late={:.1f}\n",

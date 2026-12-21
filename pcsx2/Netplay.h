@@ -176,9 +176,10 @@ namespace Netplay
 		// What the session is doing, for the room window.
 		std::string status;
 		Stage stage = Stage::Matching;
-		// The round trip the host measured and the input delay both PCs use, once known.
+		// The host's measured round trip and the live room's timing, once known.
 		u32 ping_ms = 0;
 		u32 input_delay = 0;
+		u32 rollback_cap = 0; // Zero until this peer reports the live timing.
 		// Once the two PCs reach each other: whether they talk through the relay rather than directly.
 		bool connected = false;
 		bool relayed = false;
@@ -193,7 +194,7 @@ namespace Netplay
 	/// The session's room, for the UI; safe from any thread.
 	RoomState GetRoomState();
 
-	/// The session's status, for PINE: key=value lines giving the stage, the ping, the input delay, the route, once
+	/// The session's status, for PINE: key=value lines giving the stage, ping, input delay, rollback limit, route, once
 	/// the session has ended why, and during a match the frame it plays, the last second's speed, the time it waited
 	/// for the other PC, how often frames waited noticeably or ran late on this one, and the longest of each. A status
 	/// that says why counts as reporting it. In a game outside netplay, it gives the frame agents' input counts by.

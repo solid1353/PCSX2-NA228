@@ -30,6 +30,11 @@ Memory reads, screenshots, status and the netplay opcodes remain available.
 [Agent input](#agent-input-opcodes) reaches the console through the session's
 own input handling.
 
+The `0x80` status reply includes `cap=<frames>` once the live room reports
+its input delay. This is the configured maximum rollback depth for the match,
+including when both peers use the default. It stays fixed even during periods
+with no corrections. Other sessions omit this field.
+
 During a connected live match, `0x88` takes `u8 1, u16 lag_ms, u16 jitter_ms`
 and replies `u8 1`. Each new incoming packet waits for `lag_ms` plus a random
 delay from zero through `jitter_ms`. Queued packets keep their arrival times.
