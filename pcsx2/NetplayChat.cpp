@@ -63,7 +63,8 @@ namespace NetplayChat
 	};
 	static Conversation s_chat;
 	static std::atomic<bool> s_enabled{false}, s_open{false};
-	static std::atomic<std::shared_ptr<const View>> s_view;
+	static std::mutex s_view_mutex;
+	static std::shared_ptr<const View> s_view;
 
 	struct Datagram
 	{
@@ -123,7 +124,18 @@ namespace NetplayChat
 
 	std::shared_ptr<const View> GetView()
 	{
-		return s_view.load(std::memory_order_acquire);
+		std::lock_guard lock(s_view_mutex);
+		return s_view;
+	}
+
+	static void SetView(std::shared_ptr<const View> view)
+	{
+		std::shared_ptr<const View> old;
+		{
+			std::lock_guard lock(s_view_mutex);
+			old = std::move(s_view);
+			s_view = std::move(view);
+		}
 	}
 
 	static void Publish()
@@ -131,7 +143,7 @@ namespace NetplayChat
 		auto& c = s_chat;
 		if (!Open() && !c.preview)
 		{
-			s_view.store(nullptr);
+			SetView(nullptr);
 			return;
 		}
 		auto view = std::make_shared<View>();
@@ -154,7 +166,7 @@ namespace NetplayChat
 			view->preview_start = c.preview;
 			view->lines.push_back(c.history.back());
 		}
-		s_view.store(std::move(view), std::memory_order_release);
+		SetView(std::move(view));
 	}
 
 	void Start(bool host, const NA228Detection::PlayerNames& players)
@@ -184,7 +196,7 @@ namespace NetplayChat
 		s_enabled.store(false);
 		s_open.store(false);
 		InputManager::ResetChatBindings();
-		s_view.store(nullptr);
+		SetView(nullptr);
 		s_chat = {};
 		Host::RemoveKeyedOSDMessage(OSD_KEY);
 		std::lock_guard lock(s_mutex);
