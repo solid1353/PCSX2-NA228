@@ -30,6 +30,7 @@ public:
 	bool RestorePosition(u32 frame);
 	// Only immediately after a successful restore, with both threads drained.
 	void InvalidateAfter(u32 frame);
+	void ResetAllTags();
 	bool ProveRestore(u32 frame);
 	void ReportProof(u32 frames) const;
 	void ReportMetrics() const;

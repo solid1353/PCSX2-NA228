@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "RollbackCore.h"
+#include "RollbackPerfBench.h"
 
 #include "common/Console.h"
 #include "fmt/format.h"
@@ -110,6 +111,8 @@ bool RollbackCore::DecideCapture()
 		const auto elapsed = m_snapshots.Capture(m_frame, keep_from);
 		if (!elapsed)
 			return false;
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.in_correction)
+			bench.trial.rerun_caps++;
 		Record(m_frame, Action::Capture, previous, *elapsed);
 		if (*elapsed)
 		{
@@ -164,7 +167,10 @@ bool RollbackCore::Run(RunMode mode)
 	if (!m_execute(m_frame, entry.inputs, mode, check))
 		return false;
 	const auto end = Timer::GetCurrentValue();
-	if (!FinishFrame(check, end > start ? end - start : 0, mode))
+	const Timer::Value exec_ticks = end > start ? end - start : 0;
+	if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && mode == RunMode::Repeated)
+		bench.trial.rerun_exec += exec_ticks;
+	if (!FinishFrame(check, exec_ticks, mode))
 		return false;
 	if (mode == RunMode::Repeated)
 		m_repeated++;
@@ -204,6 +210,11 @@ bool RollbackCore::RestoreBoundary(u32 boundary, bool positioning)
 		const auto end = Timer::GetCurrentValue();
 		m_last_exec = end > start ? end - start : 0;
 		m_last_mode = RunMode::Reconstruct;
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && !positioning)
+		{
+			bench.trial.reconstruct += m_last_exec;
+			bench.trial.reconstructed++;
+		}
 		if (positioning)
 			m_reposition_reconstruct.Record(*anchor, m_last_exec);
 		else
@@ -230,18 +241,35 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs, const BetweenJob
 		m_first = *m_dirty;
 		Depth& depth = m_depths[m_end - m_first - 1];
 		const auto start = Timer::GetCurrentValue();
+		auto& bench = RollbackPerfBench::Get();
+		const bool bench_corr = bench.enabled && bench.trial.active;
+		if (bench_corr)
+			bench.in_correction = true;
 		if (!RestoreBoundary(m_first, false))
+		{
+			if (bench_corr)
+				bench.in_correction = false;
 			return false;
+		}
 		m_dirty.reset();
 		if (between_jobs)
 			between_jobs();
 		while (m_frame < m_end)
 		{
 			if (!Run(RunMode::Repeated))
+			{
+				if (bench_corr)
+					bench.in_correction = false;
 				return false;
+			}
 			depth.repeated++;
 			if (between_jobs && m_frame < m_end)
 				between_jobs();
+		}
+		if (bench_corr)
+		{
+			bench.trial.corr_total = Timer::GetCurrentValue() - start;
+			bench.in_correction = false;
 		}
 		depth.timing.Add(m_first, start);
 	}

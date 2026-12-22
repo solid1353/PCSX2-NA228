@@ -21,6 +21,7 @@
 #include "R3000A.h"
 #include "R5900.h"
 #include "RollbackCore.h"
+#include "RollbackPerfBench.h"
 #include "RollbackRAM.h"
 #include "StateDigest.h"
 #include "Vif_Dynarec.h"
@@ -399,6 +400,7 @@ namespace Netplay
 		bool rejected = false;
 	};
 	static std::unique_ptr<RollbackReplay> s_rollback;
+	static bool s_rollback_window_active = false;
 
 	// At most one periodic check can be speculative at a time. Never use a
 	// confirmed block-history slot as scratch during a normal or repeated frame.
@@ -2261,6 +2263,7 @@ namespace Netplay
 		s_terminal_pending = false;
 		s_snapshots.reset();
 		s_rollback.reset();
+		s_rollback_window_active = false;
 		s_state_digest.reset();
 	}
 
@@ -2488,6 +2491,7 @@ namespace Netplay
 				s_replay_frames, replay.trials, replay.wrong, replay.corrected, replay.core.Restored(), replay.core.Repeated(),
 				replay.full, static_cast<int>(replay.rejected), replay.changed);
 		}
+		RollbackPerfBench::Get().Close();
 		if (s_config.video && !StopReplayVideo())
 		{
 			End("video_failed", "could not finalize the MP4");
@@ -2537,7 +2541,8 @@ namespace Netplay
 
 		// During the exercise, only frame zero arrives here via the ordinary VSync.
 		// All later checks are sampled at the corrected VSync and published by Confirm.
-		if ((!s_rollback || s_frame == 0) && s_frame % CHECK_INTERVAL == 0)
+		const bool rollback_active = s_rollback && (RollbackPerfBench::Get().windows.empty() || s_rollback_window_active);
+		if ((!rollback_active || s_frame == 0) && s_frame % CHECK_INTERVAL == 0)
 		{
 			CheckReplayVSync(s_frame, MemoryChecksum(s_local_blocks[0]));
 			if (!IsActive())
@@ -3837,8 +3842,9 @@ namespace Netplay
 		}
 		if (IsActive() && s_config.test_restore && s_digest_file)
 			s_snapshots = std::make_unique<RollbackSnapshots>();
-		if (IsActive() && s_config.rollback_cap && s_digest_file)
+		if (IsActive() && s_config.rollback_cap && (s_digest_file || RollbackPerfBench::Get().enabled))
 			s_rollback = std::make_unique<RollbackReplay>();
+		s_rollback_window_active = s_rollback && RollbackPerfBench::Get().windows.empty();
 		if (!IsActive() || s_config.held_pad.size() != std::tuple_size_v<Input>)
 			return;
 		// For a test: what a controller the player touched while the match connected leaves in pad 1.
@@ -4053,7 +4059,7 @@ namespace Netplay
 		return inputs;
 	}
 
-	static bool RunRollbackTrial(u32 frame)
+	static bool RunRollbackTrial(u32 frame, bool warmup = false, u32 window_idx = 0)
 	{
 		RollbackReplay& replay = *s_rollback;
 		RollbackCore& core = replay.core;
@@ -4061,6 +4067,9 @@ namespace Netplay
 			return false;
 		const u32 depth = std::min(1 + frame % s_config.rollback_cap, s_replay_frames - frame);
 		const u32 end = frame + depth;
+		auto& bench = RollbackPerfBench::Get();
+		if (bench.enabled)
+			bench.trial.Reset(frame, depth, warmup, window_idx);
 		std::array<Inputs, RollbackCore::CAPACITY> real;
 		real[0] = s_pending_inputs;
 		const u32 host_frame = g_FrameCount;
@@ -4084,7 +4093,7 @@ namespace Netplay
 			replay.rejected = true;
 		}
 		BlockHashes blocks;
-		const u64 wrong_ram = MemoryChecksum(blocks);
+		const u64 wrong_ram = bench.no_audit ? 0 : MemoryChecksum(blocks);
 		// Supply the corrections backwards to exercise the earliest-dirty selection.
 		for (u32 i = depth; i != 0; i--)
 		{
@@ -4096,13 +4105,18 @@ namespace Netplay
 		// Only the first input becomes permanent. Advance must finish the whole
 		// corrected interval before we can examine its endpoint or move back to n+1.
 		const u64 repeated = core.Repeated();
+		const u32 restored_before = core.Restored();
 		if (!core.Confirm(frame + 1) || !core.Advance(std::nullopt) || core.Frame() != end ||
-			core.Repeated() - repeated != depth || core.Restored() != frame + 1)
+			core.Repeated() - repeated != depth || core.Restored() - restored_before != 1)
 			return false;
-		replay.changed += MemoryChecksum(blocks) != wrong_ram;
-		WriteDigest(frame, end);
+		if (!bench.no_audit)
+			replay.changed += MemoryChecksum(blocks) != wrong_ram;
+		if (s_digest_file && !bench.skip_digest)
+			WriteDigest(frame, end);
 		if (!core.ReturnToConfirmed() || core.Frame() != frame + 1)
 			return false;
+		if (bench.enabled && bench.trial.active)
+			bench.FlushTrial();
 
 		g_FrameCount = host_frame + 1;
 		s_applied_inputs = real[0];
@@ -4155,7 +4169,40 @@ namespace Netplay
 			}
 			return true;
 		}
-		if (!s_rollback || frame == 0)
+		auto& bench = RollbackPerfBench::Get();
+		const bool windowed_bench = s_rollback && !bench.windows.empty();
+		RollbackPerfBench::State::WindowCheck wc{};
+		if (windowed_bench)
+		{
+			wc = bench.CheckFrame(frame);
+			if (!wc.active && s_rollback_window_active)
+			{
+				if (bench.enabled && bench.trial.active)
+					bench.FlushTrial();
+				s_rollback_window_active = false;
+			}
+			if (wc.past_all && frame % CHECK_INTERVAL == 0)
+			{
+				s_rollback->core.ReportMetrics();
+				bench.Close();
+				Console.WriteLnFmt("Netplay: replay sync checks matched={}", s_replay_checks_matched);
+				ReportMTVUGuards();
+				Console.WriteLn("Netplay bench: done");
+				End("replay_over", TRANSLATE_NOOP("Netplay", "the replay is over"));
+				VMManager::SetPaused(true);
+				return true;
+			}
+			if (wc.active && !s_rollback_window_active)
+			{
+				SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
+				s_rollback->core.ResetAtFrame(frame);
+				s_rollback->trials = frame;
+				s_rollback_window_active = true;
+			}
+		}
+
+		const bool do_rollback = s_rollback && (!windowed_bench || s_rollback_window_active);
+		if (!do_rollback || frame == 0)
 			SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 		if (s_snapshots && !s_snapshots->ProveRestore(frame))
 		{
@@ -4163,12 +4210,12 @@ namespace Netplay
 			VMManager::SetPaused(true);
 			return true;
 		}
-		if (s_digest_file)
+		if (s_digest_file && !bench.skip_digest)
 			WriteDigest(frame);
 
-		if (s_rollback)
+		if (do_rollback)
 		{
-			if (!RunRollbackTrial(frame))
+			if (!RunRollbackTrial(frame, wc.warmup, wc.idx))
 			{
 				EndAtVSync("rollback_failed", TRANSLATE_NOOP("Netplay", "rollback trial failed at VSync {}"), frame);
 				VMManager::SetPaused(true);

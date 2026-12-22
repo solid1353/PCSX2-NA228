@@ -38,6 +38,16 @@ public:
 	};
 
 	RollbackCore(Execute execute, PublishCheck publish, u32 capacity = CAPACITY);
+	void ResetAtFrame(u32 frame)
+	{
+		m_snapshots.ResetAllTags();
+		m_frame = frame;
+		m_confirmed = frame;
+		m_requested = frame;
+		m_dirty.reset();
+		m_decided = false;
+		m_running = false;
+	}
 	Correction Correct(u32 frame, const Inputs& inputs);
 	bool HasChangedInput(u32 frame, const Inputs& inputs) const;
 	// Inputs strictly before boundary are final. Checks waiting on a correction

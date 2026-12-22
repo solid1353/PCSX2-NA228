@@ -7,6 +7,7 @@
 #include "Achievements.h"
 #include "Recording/CaptureScript.h"
 #include "RollbackSnapshot.h"
+#include "RollbackPerfBench.h"
 #include "vtlb.h"
 
 #include "common/Console.h"
@@ -145,6 +146,7 @@ namespace RollbackRAM
 		if (!tracking)
 			return;
 		const auto start = Common::Timer::GetCurrentValue();
+		u32 resolved = 0;
 		u8* next = virtual_writes;
 		u8* const end = virtual_writes + VTLB_VMAP_ITEMS;
 		while (next < end)
@@ -156,10 +158,28 @@ namespace RollbackRAM
 			do
 			{
 				Resolve(static_cast<u32>(next - virtual_writes));
+				resolved++;
 				next++;
 			} while (next < end && *next);
 		}
-		s_stats.fold.Add(frame, start);
+		const auto dt = s_stats.fold.Add(frame, start);
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active)
+		{
+			if (bench.phase == RollbackPerfBench::Phase::Restore)
+			{
+				bench.trial.restore_ee_fold += dt;
+				bench.trial.fold_dirty_vpages += resolved;
+			}
+			else if (bench.phase == RollbackPerfBench::Phase::RerunCap)
+			{
+				bench.trial.rerun_cap_ee_fold += dt;
+				bench.trial.fold_dirty_vpages += resolved;
+			}
+			else if (bench.phase == RollbackPerfBench::Phase::NormalCap)
+			{
+				bench.trial.norm_cap_ee_fold += dt;
+			}
+		}
 	}
 
 	void PrepareCapture(u32 frame, u32 slot)
@@ -170,6 +190,7 @@ namespace RollbackRAM
 
 	void Capture(u8* saved)
 	{
+		const auto start = Common::Timer::GetCurrentValue();
 		const u8 bit = static_cast<u8>(1u << s_capture_slot);
 		const u8* const previous = s_bases[s_capture_slot];
 		const u32 pages = Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE;
@@ -218,6 +239,19 @@ namespace RollbackRAM
 		s_capture_stats.copied += copied;
 		s_capture_stats.skipped += pages - copied;
 		s_capture_stats.runs += runs;
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active)
+		{
+			const u64 dt = Common::Timer::GetCurrentValue() - start;
+			if (bench.phase == RollbackPerfBench::Phase::RerunCap)
+			{
+				bench.trial.rerun_cap_ee_ram += dt;
+				bench.trial.cap_ee_copied += copied;
+			}
+			else if (bench.phase == RollbackPerfBench::Phase::NormalCap)
+			{
+				bench.trial.norm_cap_ee_ram += dt;
+			}
+		}
 	}
 
 	bool FinishCapture(u32 frame, bool good)
@@ -228,7 +262,9 @@ namespace RollbackRAM
 			const u8* const saved = s_bases[s_capture_slot];
 			const auto start = Common::Timer::GetCurrentValue();
 			good = std::memcmp(saved, eeMem->Main, Ps2MemSize::ExposedRam) == 0;
-			s_capture_stats.audit.Add(frame, start);
+			const auto adt = s_capture_stats.audit.Add(frame, start);
+			if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.phase == RollbackPerfBench::Phase::RerunCap)
+				bench.trial.rerun_cap_audit += adt;
 			s_capture_stats.audited++;
 			s_capture_stats.audited_pages += Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE;
 			if (!good)
@@ -256,6 +292,10 @@ namespace RollbackRAM
 
 	void Restore(const u8* saved)
 	{
+		const auto start = Common::Timer::GetCurrentValue();
+		u64 audit_ticks = 0;
+		u32 local_marked = 0;
+		u32 local_changed = 0;
 		const bool known = tracking && (s_known & s_target);
 		const u32 pages = Ps2MemSize::ExposedRam / VTLB_PAGE_SIZE;
 		s_stats.restores++;
@@ -271,6 +311,7 @@ namespace RollbackRAM
 			{
 				if (s_audit)
 				{
+					const auto a0 = Common::Timer::GetCurrentValue();
 					s_stats.audited_pages++;
 					if (std::memcmp(dest, saved + offset, VTLB_PAGE_SIZE) != 0)
 					{
@@ -278,14 +319,17 @@ namespace RollbackRAM
 						if (s_stats.missed == 1)
 							Console.ErrorFmt("Netplay EE tracker: unmarked difference frame={} page={} offset=0x{:08x}", s_frame, p, offset);
 					}
+					audit_ticks += Common::Timer::GetCurrentValue() - a0;
 				}
 				continue;
 			}
 
 			s_stats.marked += marked;
+			local_marked += marked;
 			if (std::memcmp(dest, saved + offset, VTLB_PAGE_SIZE) != 0)
 			{
 				s_stats.changed++;
+				local_changed++;
 				mmap_PrepareRamRestore(offset);
 				std::memcpy(dest, saved + offset, VTLB_PAGE_SIZE);
 				// This write matters to every surviving snapshot other than the target.
@@ -295,6 +339,14 @@ namespace RollbackRAM
 		}
 		if (tracking)
 			s_known |= s_target;
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.phase == RollbackPerfBench::Phase::Restore)
+		{
+			const u64 dt = Common::Timer::GetCurrentValue() - start;
+			bench.trial.restore_ee_audit += audit_ticks;
+			bench.trial.restore_ee_ram += (dt > audit_ticks ? dt - audit_ticks : 0);
+			bench.trial.res_ee_marked += local_marked;
+			bench.trial.res_ee_changed += local_changed;
+		}
 		if (s_stats.missed)
 			Report();
 	}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GSTextureCache.h"
+#include "RollbackPerfBench.h"
 #include "GSTextureReplacements.h"
 #include "GSRendererHW.h"
 #include "GS/GSState.h"
@@ -77,6 +78,8 @@ void GSTextureCache::ReadbackAll()
 
 void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
 {
+	const auto t0_bench = Common::Timer::GetCurrentValue();
+	u32 copied_targets = 0;
 	if (m_rollback_slots.size() <= slot_index)
 		m_rollback_slots.resize(slot_index + 1);
 
@@ -158,6 +161,7 @@ void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
 				entry.texture_invalidated = false;
 				const GSVector4i full_rect(0, 0, t->m_texture->GetWidth(), t->m_texture->GetHeight());
 				g_gs_device->CopyRect(t->m_texture, copy, full_rect, 0, 0);
+				copied_targets++;
 			}
 
 			slot.targets.push_back(std::move(entry));
@@ -168,10 +172,23 @@ void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
 		g_gs_device->Recycle(leftover);
 
 	slot.valid = true;
+	const auto phase = RollbackPerfBench::gs_phase;
+	if (phase == RollbackPerfBench::Phase::RerunCap)
+	{
+		auto& bench = RollbackPerfBench::Get();
+		bench.trial.gs_rerun_cap_targets.fetch_add(Common::Timer::GetCurrentValue() - t0_bench, std::memory_order_relaxed);
+		bench.trial.cap_gs_targets.fetch_add(copied_targets, std::memory_order_relaxed);
+	}
+	else if (phase == RollbackPerfBench::Phase::NormalCap)
+	{
+		RollbackPerfBench::Get().trial.norm_cap_gs_targets.fetch_add(Common::Timer::GetCurrentValue() - t0_bench, std::memory_order_relaxed);
+	}
 }
 
 void GSTextureCache::RestoreRollbackTargets(u32 slot_index)
 {
+	const auto t0_bench = Common::Timer::GetCurrentValue();
+	u32 restored_targets = 0;
 	InvalidateTemporaryZ();
 
 	// Remove any cached sources backed by targets so restored/deleted targets
@@ -290,6 +307,7 @@ void GSTextureCache::RestoreRollbackTargets(u32 slot_index)
 		{
 			const GSVector4i full_rect(0, 0, entry.texture->GetWidth(), entry.texture->GetHeight());
 			g_gs_device->CopyRect(entry.texture, t->m_texture, full_rect, 0, 0);
+			restored_targets++;
 		}
 
 		restored[entry.type].push_back(t);
@@ -301,6 +319,12 @@ void GSTextureCache::RestoreRollbackTargets(u32 slot_index)
 			delete leftover;
 		for (auto it = restored[type].rbegin(); it != restored[type].rend(); ++it)
 			m_dst[type].push_front(*it);
+	}
+	if (RollbackPerfBench::gs_phase == RollbackPerfBench::Phase::Restore)
+	{
+		auto& bench = RollbackPerfBench::Get();
+		bench.trial.gs_restore_targets.fetch_add(Common::Timer::GetCurrentValue() - t0_bench, std::memory_order_relaxed);
+		bench.trial.res_gs_targets.fetch_add(restored_targets, std::memory_order_relaxed);
 	}
 }
 

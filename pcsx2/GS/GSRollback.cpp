@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GS/Renderers/Common/GSRenderer.h"
+#include "RollbackPerfBench.h"
 #include "RollbackState.h"
 
 #include <cstring>
@@ -44,9 +45,19 @@ void GSState::TransferRollbackState(RollbackState& state)
 
 	state.Begin("gs_vram");
 	if (!state.Restoring())
+	{
+		const auto t0 = Common::Timer::GetCurrentValue();
 		state.Add(m_mem.m_vm8, GSLocalMemory::m_vmsize);
+		const auto phase = RollbackPerfBench::gs_phase;
+		if (phase == RollbackPerfBench::Phase::RerunCap)
+			RollbackPerfBench::Get().trial.gs_rerun_cap_vram.fetch_add(Common::Timer::GetCurrentValue() - t0, std::memory_order_relaxed);
+		else if (phase == RollbackPerfBench::Phase::NormalCap)
+			RollbackPerfBench::Get().trial.norm_cap_gs_vram.fetch_add(Common::Timer::GetCurrentValue() - t0, std::memory_order_relaxed);
+	}
 	else if (const u8* saved = state.Take(GSLocalMemory::m_vmsize))
 	{
+		const auto t0 = Common::Timer::GetCurrentValue();
+		u32 changed_pages = 0;
 		// A 64x32 PSMCT32 upload covers exactly one page, regardless of the formats of
 		// textures currently using that memory. Leave all unrelated GPU targets alone.
 		GIFRegBITBLTBUF blit = {};
@@ -58,9 +69,16 @@ void GSState::TransferRollbackState(RollbackState& state)
 			u8* live = m_mem.m_vm8 + offset;
 			if (std::memcmp(live, saved + offset, GS_PAGE_SIZE) == 0)
 				continue;
+			changed_pages++;
 			blit.DBP = page * GS_BLOCKS_PER_PAGE;
 			InvalidateVideoMem(blit, GSVector4i(0, 0, 64, 32));
 			std::memcpy(live, saved + offset, GS_PAGE_SIZE);
+		}
+		if (RollbackPerfBench::gs_phase == RollbackPerfBench::Phase::Restore)
+		{
+			auto& bench = RollbackPerfBench::Get();
+			bench.trial.gs_restore_vram.fetch_add(Common::Timer::GetCurrentValue() - t0, std::memory_order_relaxed);
+			bench.trial.res_gs_vram_changed.fetch_add(changed_pages, std::memory_order_relaxed);
 		}
 	}
 	m_mem.m_clut.TransferRollbackState(state);

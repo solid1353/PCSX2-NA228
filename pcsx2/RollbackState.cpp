@@ -23,6 +23,7 @@
 #include "R3000A.h"
 #include "R5900.h"
 #include "RollbackRAM.h"
+#include "RollbackPerfBench.h"
 #include "Sif.h"
 #include "SIO/Memcard/MemoryCardProtocol.h"
 #include "SIO/Multitap/MultitapProtocol.h"
@@ -151,6 +152,8 @@ static void RestoreIopRam(u8* ram, const u8* saved, u32 size)
 		iopRecClearRollback(saved, ranges);
 	for (size_t i = 0; i < count; i++)
 		std::memcpy(ram + dirty[i], saved + dirty[i], page);
+	if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.phase == RollbackPerfBench::Phase::Restore)
+		bench.trial.res_iop_changed += static_cast<u32>(count);
 }
 #endif
 
@@ -162,7 +165,23 @@ static void TransferRAM(RollbackState& state, bool ee)
 	if (!state.Restoring())
 	{
 		if (!ee || state.Digest())
-			state.Add(ram, size);
+		{
+			if (!ee && !state.Digest())
+			{
+				const auto t0 = Common::Timer::GetCurrentValue();
+				state.Add(ram, size);
+				if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active)
+				{
+					const u64 dt = Common::Timer::GetCurrentValue() - t0;
+					if (bench.phase == RollbackPerfBench::Phase::RerunCap)
+						bench.trial.rerun_cap_iop_ram += dt;
+					else if (bench.phase == RollbackPerfBench::Phase::NormalCap)
+						bench.trial.norm_cap_iop_ram += dt;
+				}
+			}
+			else
+				state.Add(ram, size);
+		}
 		else if (u8* saved = state.Take(size))
 			RollbackRAM::Capture(saved);
 		return;
@@ -173,9 +192,15 @@ static void TransferRAM(RollbackState& state, bool ee)
 		return;
 	if (ee)
 		return RollbackRAM::Restore(saved);
+	const auto t0 = Common::Timer::GetCurrentValue();
 #ifdef _M_X86
 	if (psxCpu == &psxRec)
-		return RestoreIopRam(ram, saved, size);
+	{
+		RestoreIopRam(ram, saved, size);
+		if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.phase == RollbackPerfBench::Phase::Restore)
+			bench.trial.restore_iop_ram += Common::Timer::GetCurrentValue() - t0;
+		return;
+	}
 #endif
 	constexpr u32 page = 4096;
 	for (u32 offset = 0; offset < size; offset += page)
@@ -184,6 +209,8 @@ static void TransferRAM(RollbackState& state, bool ee)
 			continue;
 		std::memcpy(ram + offset, saved + offset, page);
 	}
+	if (auto& bench = RollbackPerfBench::Get(); bench.enabled && bench.trial.active && bench.phase == RollbackPerfBench::Phase::Restore)
+		bench.trial.restore_iop_ram += Common::Timer::GetCurrentValue() - t0;
 }
 
 static void TransferTLB(RollbackState& state)
@@ -322,7 +349,49 @@ void TransferConsole(RollbackState& state)
 		state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
 		state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
 	}
-	state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
+	if (!state.Digest())
+	{
+		auto& bench = RollbackPerfBench::Get();
+		if (bench.enabled && bench.trial.active && bench.count_diffs && state.Restoring())
+		{
+			// Measure how many 4 KiB SPU2 pages actually changed (only in diff-counting diagnostic runs).
+			const u8* saved_spu = state.Take(sizeof(_spu2mem));
+			if (saved_spu)
+			{
+				const u8* live = reinterpret_cast<const u8*>(_spu2mem);
+				u32 diff_pages = 0;
+				for (u32 off = 0; off < sizeof(_spu2mem); off += 4096)
+				{
+					if (std::memcmp(live + off, saved_spu + off, 4096) != 0)
+						diff_pages++;
+				}
+				if (bench.phase == RollbackPerfBench::Phase::Restore)
+					bench.trial.res_spu2_changed += diff_pages;
+				const auto t0 = Common::Timer::GetCurrentValue();
+				std::memcpy(_spu2mem, saved_spu, sizeof(_spu2mem));
+				const u64 dt = Common::Timer::GetCurrentValue() - t0;
+				if (bench.phase == RollbackPerfBench::Phase::Restore)
+					bench.trial.restore_spu2_ram += dt;
+			}
+		}
+		else
+		{
+			const auto t0 = Common::Timer::GetCurrentValue();
+			state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
+			if (bench.enabled && bench.trial.active)
+			{
+				const u64 dt = Common::Timer::GetCurrentValue() - t0;
+				if (bench.phase == RollbackPerfBench::Phase::Restore)
+					bench.trial.restore_spu2_ram += dt;
+				else if (bench.phase == RollbackPerfBench::Phase::RerunCap)
+					bench.trial.rerun_cap_spu2_ram += dt;
+				else if (bench.phase == RollbackPerfBench::Phase::NormalCap)
+					bench.trial.norm_cap_spu2_ram += dt;
+			}
+		}
+	}
+	else
+		state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
 	state.Part("spu2_regs", spu2regs, sizeof(spu2regs));
 
 	// Both recompilers decode into .code and write it before interpreter fallbacks.
