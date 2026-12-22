@@ -111,7 +111,7 @@ namespace Netplay
 	// Every packet starts with magic, version, delay, input count and type.
 	// Start and StartAck carry app mode in the count byte.
 	static constexpr u32 MAGIC = 0x4e32414e; // "NA2N"
-	static constexpr u8 VERSION = 8;
+	static constexpr u8 VERSION = PROTOCOL_VERSION;
 	static constexpr size_t COMMON_SIZE = 8;
 	// A Start: the common part, the match timing and ping, the players' names, and the host's P1 control slot.
 	static constexpr size_t START_SIZE =
@@ -138,6 +138,10 @@ namespace Netplay
 		// A connection-local ID followed by UTF-8 (Chat) or just the ID (ChatAck).
 		Chat = 5,
 		ChatAck = 6,
+		// Sent in a short burst only on intentional local departure (End("stopped", ...)).
+		Leave = 7,
+		// Post-boot synchronization before frame 0; byte 6 is 1 once the sender has seen the peer's Ready.
+		Ready = 8,
 	};
 
 	static constexpr size_t INPUT_HEADER_SIZE = 36;
@@ -185,6 +189,10 @@ namespace Netplay
 	// The host discards warmup probes and reports the median of the subsequent initial round trips.
 	static constexpr double PING_MS = 50.0;
 	static constexpr double START_RESEND_MS = 100.0;
+	static constexpr double READY_RESEND_MS = 50.0;
+	static constexpr double READY_OSD_REFRESH_MS = 2000.0;
+	static constexpr u32 LEAVE_BURST_COUNT = 3;
+	static constexpr double LEAVE_BURST_INTERVAL_MS = 5.0;
 	static constexpr double LIVE_PING_MS = 1000.0;
 	// How often a replay reports the speed it runs at, about a second.
 	static constexpr u32 REPLAY_SPEED_FRAMES = 60;
@@ -300,6 +308,8 @@ namespace Netplay
 	static std::optional<u64> s_start_value;
 	static bool s_start_acknowledged = false;
 	static bool s_heard_from_peer = false;
+	static bool s_peer_left = false;
+	static ReadyBarrier s_ready_barrier;
 	// The VSync about to run, counted from power-on, and its copy for PINE.
 	static u32 s_frame = 0;
 	static std::atomic<u32> s_playing_frame{0};
@@ -1386,6 +1396,28 @@ namespace Netplay
 		SendPacket(packet.data(), packet.size());
 	}
 
+	// Sends a short burst of Leave packets on intentional local departure so the peer ends promptly.
+	static void SendLeaveBurst()
+	{
+		if (!IsLiveMatch() || !s_agent || !s_connected.load(std::memory_order_acquire))
+			return;
+		std::array<u8, COMMON_SIZE> packet = {};
+		WriteCommon(packet.data(), PacketType::Leave);
+		for (u32 i = 0; i < LEAVE_BURST_COUNT; ++i)
+		{
+			SendPacket(packet.data(), packet.size());
+			if (i + 1 < LEAVE_BURST_COUNT)
+				std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(LEAVE_BURST_INTERVAL_MS)));
+		}
+	}
+
+	static void SendReady(bool peer_seen)
+	{
+		std::array<u8, COMMON_SIZE> packet = {};
+		WriteCommon(packet.data(), PacketType::Ready, peer_seen ? 1u : 0u);
+		SendPacket(packet.data(), packet.size());
+	}
+
 	// Answers a Ping with its timer value and how long it waited here, which the round trip leaves out.
 	static void SendPong(u64 sent, Common::Timer::Value arrived)
 	{
@@ -1495,7 +1527,26 @@ namespace Netplay
 			case PacketType::Input:
 				if (s_phase != Phase::Playing)
 					break;
+				s_ready_barrier.OnPeerInput();
 				HandleInputs(packet, size, arrived);
+				break;
+			case PacketType::Leave:
+				if (s_peer_left || !IsActive())
+					break;
+				s_peer_left = true;
+				if (s_phase == Phase::Lobby)
+				{
+					SetSessionError("left", "the other player left");
+					s_stop_session.store(true, std::memory_order_release);
+				}
+				else
+				{
+					EndSession("left", "the other player left", TRANSLATE_SV("Netplay", "The other player left."));
+				}
+				break;
+			case PacketType::Ready:
+				if (s_ready_barrier.OnPeerReady(packet[6] != 0))
+					SendReady(true);
 				break;
 			case PacketType::Ping:
 				SendPong(value, arrived);
@@ -3276,6 +3327,8 @@ namespace Netplay
 		s_start_value.reset();
 		s_start_acknowledged = false;
 		s_heard_from_peer = false;
+		s_peer_left = false;
+		s_ready_barrier.Reset();
 		s_frame = 0;
 		s_playing_frame.store(0, std::memory_order_release);
 		s_remote_until = 0;
@@ -3585,12 +3638,16 @@ namespace Netplay
 			std::lock_guard lock(s_stats_mutex);
 			s_stats_live = false;
 		}
+		if (ShouldSendLeaveOnEnd(code))
+			SendLeaveBurst();
 		CloseConnection();
 
 		// The log keeps the reason in English, as na app pcsx2 reads it; the player reads it in PCSX2's language.
 		Console.Error(fmt::format("Netplay ended: {}.", reason));
-		Host::AddKeyedOSDMessage(
-			"Netplay", fmt::format(TRANSLATE_FS("Netplay", "Netplay ended: {}."), on_screen), Host::OSD_ERROR_DURATION);
+		const std::string osd = (code == "left") ?
+			std::string(on_screen) :
+			fmt::format(TRANSLATE_FS("Netplay", "Netplay ended: {}."), on_screen);
+		Host::AddKeyedOSDMessage("Netplay", osd, Host::OSD_ERROR_DURATION);
 	}
 
 	void BeforeInputPoll()
@@ -3777,8 +3834,6 @@ namespace Netplay
 			if (Host::RunByNA228App() && !s_config.record_path.empty() &&
 				Host::GetBaseBoolSettingValue("Netplay", "EnableMetrics", true))
 				s_live->metrics.emplace();
-			if (s_recording)
-				NetplayTiming::Start(s_config.record_path, s_config.host, s_config.timing.delay, s_config.timing.cap);
 		}
 		if (IsActive() && s_config.test_restore && s_digest_file)
 			s_snapshots = std::make_unique<RollbackSnapshots>();
@@ -3793,6 +3848,63 @@ namespace Netplay
 		Console.WriteLn("Netplay: for this test, pad 1 holds a controller's input as the console starts.");
 	}
 
+	static void WaitForPeerReady()
+	{
+		s_ready_barrier.MarkLocalReady();
+		// Drain any Ready packet that arrived while this PC finished loading.
+		Receive(0.0);
+		if (!IsActive())
+			return;
+
+		const Common::Timer::Value barrier_start = Common::Timer::GetCurrentValue();
+		Common::Timer::Value waiting_since = barrier_start;
+		Common::Timer::Value last_send = 0;
+		Common::Timer::Value last_osd = 0;
+
+		if (!s_ready_barrier.Cleared())
+		{
+			{
+				std::lock_guard lock(s_room_mutex);
+				s_room.status = "Waiting for the other player to finish loading...";
+			}
+			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Waiting for the other player to finish loading…"),
+				Host::OSD_INFO_DURATION);
+			last_osd = barrier_start;
+		}
+
+		while (IsActive() && !s_ready_barrier.Cleared())
+		{
+			const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+			if (last_send == 0 || MillisecondsSince(last_send) >= READY_RESEND_MS)
+			{
+				SendReady(false);
+				last_send = now;
+			}
+			if (last_osd != 0 && MillisecondsSince(last_osd) >= READY_OSD_REFRESH_MS)
+			{
+				Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Waiting for the other player to finish loading…"),
+					Host::OSD_INFO_DURATION);
+				last_osd = now;
+			}
+			Receive(5.0);
+			if (!IsActive() || s_ready_barrier.Cleared())
+				break;
+			if (!KeepWaiting(Common::Timer::GetCurrentValue(), waiting_since, PREMATCH_TIMEOUT_MS))
+				return;
+		}
+
+		if (!IsActive())
+			return;
+
+		if (!s_ready_barrier.peer_acked_local)
+			SendReady(true);
+
+		Console.WriteLnFmt("Netplay: both players ready (waited {:.0f} ms).", MillisecondsSince(barrier_start));
+		VMManager::ResetFrameLimiter();
+		if (s_recording)
+			NetplayTiming::Start(s_config.record_path, s_config.host, s_config.timing.delay, s_config.timing.cap);
+	}
+
 	void BeforeExecute()
 	{
 		// A pad keeps whatever the player's controller gave it while no game ran, as PCSX2 reads controllers then too,
@@ -3802,6 +3914,8 @@ namespace Netplay
 		{
 			s_applied_inputs = {NEUTRAL_INPUT, NEUTRAL_INPUT};
 			SetBothPads(NEUTRAL_INPUT, NEUTRAL_INPUT);
+			if (IsLiveMatch() && s_phase == Phase::Playing && s_live && !s_ready_barrier.Cleared())
+				WaitForPeerReady();
 		}
 	}
 

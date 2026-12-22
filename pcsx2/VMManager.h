@@ -234,6 +234,9 @@ namespace VMManager
 	/// Returns true if the target speed is being synchronized with the host's refresh rate.
 	bool IsTargetSpeedAdjustedToHost();
 
+	/// Resets the speed limiter's baseline to now (e.g. after a post-boot synchronization barrier).
+	void ResetFrameLimiter();
+
 	/// Moves the speed limiter's schedule later by `milliseconds`, which it then doesn't rush the next frames to make
 	/// up: netplay settles a PC that runs steadily ahead of the other in step with it so.
 	void DelayFrameLimiter(double milliseconds);

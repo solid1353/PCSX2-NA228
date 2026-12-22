@@ -27,6 +27,14 @@ namespace Netplay
 {
 	// The matchmaking server.
 	inline constexpr const char* MATCHMAKING_URL = "https://matchmaking.na228.com";
+	// Peer-to-peer wire protocol version.
+	inline constexpr u8 PROTOCOL_VERSION = 9;
+
+	/// Whether an intentional local end code should notify the peer with Leave packets.
+	constexpr bool ShouldSendLeaveOnEnd(std::string_view code)
+	{
+		return code == "stopped";
+	}
 
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
 	bool IsRoomCode(std::string_view code);
@@ -98,6 +106,45 @@ namespace Netplay
 				active = false;
 			}
 			return active;
+		}
+	};
+
+	struct ReadyBarrier
+	{
+		bool local_ready = false;
+		bool peer_ready = false;
+		bool peer_acked_local = false;
+
+		void Reset()
+		{
+			local_ready = false;
+			peer_ready = false;
+			peer_acked_local = false;
+		}
+
+		void MarkLocalReady()
+		{
+			local_ready = true;
+		}
+
+		// Returns true when this peer should immediately send Ready(ack=1) back.
+		bool OnPeerReady(bool peer_saw_us)
+		{
+			peer_ready = true;
+			if (peer_saw_us)
+				peer_acked_local = true;
+			return local_ready && !peer_saw_us;
+		}
+
+		void OnPeerInput()
+		{
+			peer_ready = true;
+			peer_acked_local = true;
+		}
+
+		bool Cleared() const
+		{
+			return local_ready && peer_ready;
 		}
 	};
 

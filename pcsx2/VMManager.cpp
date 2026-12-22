@@ -193,7 +193,6 @@ namespace VMManager
 	static void ReloadPINE();
 
 	static float GetTargetSpeedForLimiterMode(LimiterModeType mode);
-	static void ResetFrameLimiter();
 
 	static void SetTimerResolutionIncreased(bool enabled);
 	static void SetHardwareDependentDefaultSettings(SettingsInterface& si);
@@ -3742,6 +3741,8 @@ void VMManager::Execute()
 	CheckCPUImplementations();
 
 	Netplay::BeforeExecute();
+	if (GetState() != VMState::Running)
+		return;
 
 	// A netplay session left the CPU loop at a frame boundary: its hook runs before the CPU goes on.
 	if (eeFrameBoundary == FrameBoundary::Reached)

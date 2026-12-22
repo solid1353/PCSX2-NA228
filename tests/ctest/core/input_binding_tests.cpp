@@ -724,3 +724,77 @@ TEST(PadAppDefaults, ResolvesAppDeadzoneForBothPadsAndPreservesGenericMode)
 	EXPECT_FLOAT_EQ(Pad::GetNA228AppSettingDefaultFloat(settings, "Pad1", *deadzone_si, false), deadzone_si->FloatDefaultValue());
 	EXPECT_FLOAT_EQ(settings.GetFloatValue("Pad1", "Deadzone", 0.0f), 0.25f);
 }
+
+TEST(NetplayProtocolV9, VersionAndIntentionalLeavePolicy)
+{
+	EXPECT_EQ(Netplay::PROTOCOL_VERSION, 9u);
+	EXPECT_TRUE(Netplay::ShouldSendLeaveOnEnd("stopped"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("left"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("desync"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("connection_broke"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("stopped_responding"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("setup_failed"));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd(""));
+}
+
+TEST(NetplayReadyBarrier, AsymmetricLoadLostAckStrayReadyAndFrameZeroInput)
+{
+	// Case 1: Peer A finishes loading first; Peer B receives Ready(0) before local ready,
+	// then finishes loading and sends Ready(1).
+	Netplay::ReadyBarrier a;
+	Netplay::ReadyBarrier b;
+
+	a.MarkLocalReady();
+	EXPECT_FALSE(a.Cleared());
+
+	// B is still loading: receiving A's Ready(0) records peer_ready without acking yet.
+	EXPECT_FALSE(b.OnPeerReady(false));
+	EXPECT_TRUE(b.peer_ready);
+	EXPECT_FALSE(b.Cleared());
+
+	// B finishes loading: clears immediately and sees !peer_acked_local so it sends Ready(1).
+	b.MarkLocalReady();
+	EXPECT_TRUE(b.Cleared());
+	EXPECT_FALSE(b.peer_acked_local);
+
+	// Case 2: Suppose B's Ready(1) is lost and A retransmits Ready(0) after B entered frame 0.
+	// B answers the stray Ready(0) with Ready(1).
+	EXPECT_TRUE(b.OnPeerReady(false));
+
+	// A receives B's Ready(1) -> clears and does NOT reply (no ack loop).
+	EXPECT_FALSE(a.OnPeerReady(true));
+	EXPECT_TRUE(a.Cleared());
+	EXPECT_TRUE(a.peer_acked_local);
+
+	// Case 3: Duplicate Ready(1) arriving after clearing does not trigger a reply.
+	EXPECT_FALSE(a.OnPeerReady(true));
+	EXPECT_FALSE(b.OnPeerReady(true));
+
+	// Case 4: Frame-0 Input satisfies peer readiness even if all Ready replies were lost.
+	a.Reset();
+	EXPECT_FALSE(a.Cleared());
+	a.MarkLocalReady();
+	EXPECT_FALSE(a.Cleared());
+	a.OnPeerInput();
+	EXPECT_TRUE(a.Cleared());
+	EXPECT_TRUE(a.peer_acked_local);
+}
+
+TEST(NetplayReadyBarrier, SimultaneousReadyCompletesWithoutReplyLoop)
+{
+	Netplay::ReadyBarrier a;
+	Netplay::ReadyBarrier b;
+
+	a.MarkLocalReady();
+	b.MarkLocalReady();
+
+	// Both receive each other's Ready(0) -> both send Ready(1) and clear.
+	EXPECT_TRUE(a.OnPeerReady(false));
+	EXPECT_TRUE(b.OnPeerReady(false));
+	EXPECT_TRUE(a.Cleared());
+	EXPECT_TRUE(b.Cleared());
+
+	// Receiving each other's Ready(1) does not trigger further sends.
+	EXPECT_FALSE(a.OnPeerReady(true));
+	EXPECT_FALSE(b.OnPeerReady(true));
+}
