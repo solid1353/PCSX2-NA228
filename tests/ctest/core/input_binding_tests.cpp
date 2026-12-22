@@ -735,6 +735,14 @@ TEST(NetplayProtocolV9, VersionAndIntentionalLeavePolicy)
 	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("stopped_responding"));
 	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd("setup_failed"));
 	EXPECT_FALSE(Netplay::ShouldSendLeaveOnEnd(""));
+
+	// EndSession sets s_ended before sending Leave; burst eligibility depends on
+	// IsLiveMatchSession() + connected + intentional "stopped", not IsActive().
+	EXPECT_TRUE(Netplay::ShouldSendLeaveBurst("stopped", true, true));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveBurst("stopped", false, true));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveBurst("stopped", true, false));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveBurst("desync", true, true));
+	EXPECT_FALSE(Netplay::ShouldSendLeaveBurst("left", true, true));
 }
 
 TEST(NetplayReadyBarrier, AsymmetricLoadLostAckStrayReadyAndFrameZeroInput)

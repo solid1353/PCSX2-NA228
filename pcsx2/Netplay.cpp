@@ -1397,9 +1397,9 @@ namespace Netplay
 	}
 
 	// Sends a short burst of Leave packets on intentional local departure so the peer ends promptly.
-	static void SendLeaveBurst()
+	static void SendLeaveBurst(std::string_view code)
 	{
-		if (!IsLiveMatch() || !s_agent || !s_connected.load(std::memory_order_acquire))
+		if (!ShouldSendLeaveBurst(code, IsLiveMatchSession(), s_agent != nullptr && s_connected.load(std::memory_order_acquire)))
 			return;
 		std::array<u8, COMMON_SIZE> packet = {};
 		WriteCommon(packet.data(), PacketType::Leave);
@@ -3605,6 +3605,8 @@ namespace Netplay
 		// A cancellation can race the session thread opening the recording before boot.
 		if (!s_live && s_session.joinable())
 			JoinSessionThread();
+		// Notify the peer immediately before draining local recording, VU1, or GS queues.
+		SendLeaveBurst(code);
 		StopRecording();
 		if (s_live)
 		{
@@ -3638,8 +3640,6 @@ namespace Netplay
 			std::lock_guard lock(s_stats_mutex);
 			s_stats_live = false;
 		}
-		if (ShouldSendLeaveOnEnd(code))
-			SendLeaveBurst();
 		CloseConnection();
 
 		// The log keeps the reason in English, as na app pcsx2 reads it; the player reads it in PCSX2's language.

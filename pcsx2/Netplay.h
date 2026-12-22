@@ -36,6 +36,12 @@ namespace Netplay
 		return code == "stopped";
 	}
 
+	/// Whether EndSession should transmit a Leave burst (independent of s_ended, which is already set).
+	constexpr bool ShouldSendLeaveBurst(std::string_view code, bool is_live_match_session, bool connected)
+	{
+		return ShouldSendLeaveOnEnd(code) && is_live_match_session && connected;
+	}
+
 	/// Whether this is a room code the matchmaking server can give: six of its letters and digits, in capitals.
 	bool IsRoomCode(std::string_view code);
 
