@@ -290,6 +290,7 @@ struct Selectors
 	}
 };
 
+#ifdef _WIN32
 // VS, PS, blend, depth, mask, topology, RT, DS
 static constexpr Pipeline D3D12_DRAWS[] = {
 	{0, 0, 0, 0, 7, 2, 1, 0}, {0, 1, 0, 0, 7, 2, 1, 0}, {1, 2, 1, 1, 15, 2, 1, 1},
@@ -414,6 +415,7 @@ static constexpr Pipeline D3D12_DRAWS[] = {
 	{5, 36, 0, 0, 8, 2, 1, 1}, {2, 67, 4, 0, 15, 2, 1, 0}, {2, 21, 1, 0, 15, 2, 1, 0},
 	{6, 36, 0, 0, 8, 2, 1, 0}, {5, 168, 9, 0, 15, 2, 1, 0}, {5, 36, 0, 0, 15, 2, 1, 1},
 };
+#endif
 
 #ifdef ENABLE_VULKAN
 // VS, PS, blend, depth, mask, topology, RT, DS, wide line, feedback
@@ -561,6 +563,7 @@ static constexpr Pipeline VULKAN_DRAWS[] = {
 };
 #endif
 
+#ifdef _WIN32
 // VS, PS
 static constexpr Program D3D11_DRAWS[] = {
 	{0, NONE}, {NONE, 0}, {NONE, 36}, {7, NONE}, {NONE, 1}, {5, NONE},
@@ -607,6 +610,7 @@ static constexpr Program D3D11_DRAWS[] = {
 	{NONE, 179}, {NONE, 228}, {NONE, 229}, {NONE, 231}, {NONE, 240}, {NONE, 230},
 	{NONE, 238}, {NONE, 235}, {NONE, 239},
 };
+#endif
 
 #ifdef ENABLE_OPENGL
 // VS, PS

@@ -12,13 +12,17 @@
 #ifdef ENABLE_VULKAN
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #endif
+#ifdef _WIN32
 #include "GS/Renderers/DX11/GSDevice11.h"
 #include "GS/Renderers/DX12/GSDevice12.h"
+#endif
 
 namespace
 {
 	// These are indices into the native selector arrays, never raw driver data.
+#ifdef _WIN32
 	constexpr u16 NONE = 0xffff;
+#endif
 	struct Program
 	{
 		u16 vs, ps;
@@ -52,7 +56,7 @@ namespace
 	}
 
 	template <typename Selector>
-	bool MakePipeline(Selector& p, const Pipeline& draw, const Selectors& data, const GSDevice::FeatureSupport& features)
+	[[maybe_unused]] bool MakePipeline(Selector& p, const Pipeline& draw, const Selectors& data, const GSDevice::FeatureSupport& features)
 	{
 		if (draw.vs >= data.vs.size() || draw.ps >= data.ps.size() || draw.blend >= data.bs.size() ||
 			draw.depth >= data.dss.size() || draw.mask > 15 || draw.topology >= 3)
@@ -141,6 +145,7 @@ void GSDevice::PrecompileNA228()
 	g_gs_device->m_warmup = Warmup::Done;
 }
 
+#ifdef _WIN32
 void GSDevice12::PrecompileTFX()
 {
 	Run(GetRenderAPI(), D3D12_DRAWS, [this](const Pipeline& draw, const Selectors& data) {
@@ -150,6 +155,7 @@ void GSDevice12::PrecompileTFX()
 		return Prepared(GetTFXPipeline(p) != nullptr);
 	});
 }
+#endif
 
 #ifdef ENABLE_VULKAN
 void GSDeviceVK::PrecompileTFX()
@@ -170,6 +176,7 @@ void GSDeviceVK::PrecompileTFX()
 }
 #endif
 
+#ifdef _WIN32
 void GSDevice11::PrecompileTFX()
 {
 	Run(GetRenderAPI(), D3D11_DRAWS, [this](const Program& draw, const Selectors& data) {
@@ -183,6 +190,7 @@ void GSDevice11::PrecompileTFX()
 		return Result::Unsupported;
 	});
 }
+#endif
 
 #ifdef ENABLE_OPENGL
 void GSDeviceOGL::PrecompileTFX()

@@ -13,9 +13,7 @@
 #include "Elfheader.h"
 #include "FW.h"
 #include "GS.h"
-#ifdef _WIN32
 #include "GS/Renderers/Common/GSDevice.h"
-#endif
 #include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "GSDumpReplayer.h"
 #include "GameDatabase.h"
@@ -1834,7 +1832,6 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		return VMBootResult::StartupFailure;
 	}
 
-#ifdef _WIN32
 	// Boot only. A renderer switch during play must never block on a warmup.
 	if (na228_disc && !Netplay::IsMakingStateSession() && !Netplay::IsVideoSession() &&
 		!EmuConfig.GS.DisableShaderCache && EmuConfig.GS.Renderer != GSRendererType::SW &&
@@ -1843,7 +1840,6 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		MTGS::RunOnGSThread(&GSDevice::PrecompileNA228);
 		MTGS::WaitGS(false);
 	}
-#endif
 
 	ScopedGuard close_gs = []() {
 		if (!s_gs_open_on_initialize)
