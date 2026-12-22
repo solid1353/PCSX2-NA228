@@ -1330,8 +1330,16 @@ __ri void ImGuiManager::DrawNetplayOverlay(float& position_y, float scale, float
 		TinyString::from_format(TRANSLATE_FS("Netplay", "Netplay: ping {:.0f} ms, delay {}, {}"), stats->ping_ms, stats->input_delay,
 			stats->relayed ? TRANSLATE_SV("Netplay", "relayed") : TRANSLATE_SV("Netplay", "direct"));
 	draw_line(summary, IM_COL32(117, 255, 241, 255));
-	draw_line(TinyString::from_format(TRANSLATE_FS("Netplay", "Waiting for the other player: {:.1f} ms a frame"), stats->wait_ms),
-		stats->wait_ms >= STUTTER_WAIT_MS ? IM_COL32(255, 160, 0, 255) : white_color);
+	if (stats->local_slowdown)
+	{
+		draw_line(TinyString::from_format(TRANSLATE_FS("Netplay", "This PC is running slowly · {:.0f}%"), stats->speed_percent),
+			IM_COL32(255, 160, 0, 255));
+	}
+	else
+	{
+		draw_line(TinyString::from_format(TRANSLATE_FS("Netplay", "Waiting for the other player: {:.1f} ms a frame"), stats->wait_ms),
+			stats->wait_ms >= STUTTER_WAIT_MS ? IM_COL32(255, 160, 0, 255) : white_color);
+	}
 }
 
 // This is an OSD layer only. Giving ImGui keyboard focus would also capture

@@ -182,8 +182,7 @@ namespace Netplay
 	// The game list may hold the disc reader while it scans.
 	static constexpr double DISC_LOCK_WAIT_MS = 60000.0;
 
-	// The host reports the 90th percentile of the initial round trips to both PCs.
-	static constexpr u32 PING_SAMPLES = 20;
+	// The host discards warmup probes and reports the median of the subsequent initial round trips.
 	static constexpr double PING_MS = 50.0;
 	static constexpr double START_RESEND_MS = 100.0;
 	static constexpr double LIVE_PING_MS = 1000.0;
@@ -295,7 +294,8 @@ namespace Netplay
 	static std::atomic<bool> s_end_reported{false};
 	// This PC's identity line, set before matchmaking starts.
 	static std::string s_identity;
-	static std::vector<double> s_round_trips;
+	static PreMatchPingEstimator s_prematch_ping;
+	static LocalSlowdownTracker s_local_slowdown;
 	// A zero Start value is valid (zero ping, zero delay and the default cap).
 	static std::optional<u64> s_start_value;
 	static bool s_start_acknowledged = false;
@@ -1303,6 +1303,50 @@ namespace Netplay
 		SendPacket(packet.data(), packet.size());
 	}
 
+	void PreMatchPingEstimator::Reset()
+	{
+		sent_count = 0;
+		pending_probes.clear();
+		samples.clear();
+	}
+
+	void PreMatchPingEstimator::RecordSent(u64 probe_id)
+	{
+		if (sent_count >= WARMUP_PROBES)
+			pending_probes.insert(probe_id);
+		++sent_count;
+	}
+
+	bool PreMatchPingEstimator::RecordPong(u64 probe_id, double round_trip_ms)
+	{
+		if (samples.size() >= SAMPLE_COUNT)
+			return false;
+		if (pending_probes.erase(probe_id) == 0)
+			return false;
+		samples.push_back(round_trip_ms);
+		return true;
+	}
+
+	PreMatchPingEstimator::Summary PreMatchPingEstimator::Summarize() const
+	{
+		if (samples.empty())
+			return {};
+		std::vector<double> sorted = samples;
+		std::sort(sorted.begin(), sorted.end());
+		const size_t n = sorted.size();
+		const double median = (n % 2 == 0) ? 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) : sorted[n / 2];
+		const size_t p90_idx = (n * 9 / 10 > 0) ? (n * 9 / 10 - 1) : 0;
+		const double p90 = sorted[p90_idx];
+		return {median, p90, static_cast<u32>(std::lround(median))};
+	}
+
+	std::string FormatMatchStartOSDMessage(bool chat_enabled, std::string_view chat_shortcut)
+	{
+		if (chat_enabled && !chat_shortcut.empty())
+			return fmt::format(TRANSLATE_FS("Netplay", "Netplay: the match starts. Press {} to chat."), chat_shortcut);
+		return TRANSLATE_STR("Netplay", "Netplay: the match starts.");
+	}
+
 	u64 LiveTiming::SelectStart(u32 ping_ms)
 	{
 		if (!fixed)
@@ -1463,8 +1507,8 @@ namespace Netplay
 						Common::Timer::ConvertValueToMilliseconds(arrived - value) - Read32(&packet[COMMON_SIZE + 8]) / 1000.0);
 					if (s_phase == Phase::Lobby)
 					{
-						if (s_config.host && s_round_trips.size() < PING_SAMPLES && arrived >= value)
-							s_round_trips.push_back(round_trip);
+						if (s_config.host && arrived >= value)
+							s_prematch_ping.RecordPong(value, round_trip);
 					}
 					else
 					{
@@ -1753,9 +1797,10 @@ namespace Netplay
 	static bool AgreeAsHost()
 	{
 		SetStatus(Stage::Measuring, "Measuring the ping...");
+		s_prematch_ping.Reset();
 		Common::Timer::Value start = Common::Timer::GetCurrentValue();
 		Common::Timer::Value last_ping = 0;
-		while (s_round_trips.size() < PING_SAMPLES)
+		while (!s_prematch_ping.Complete())
 		{
 			if (Stopping())
 				return false;
@@ -1767,16 +1812,16 @@ namespace Netplay
 			if (last_ping == 0 || MillisecondsSince(last_ping) >= PING_MS)
 			{
 				last_ping = Common::Timer::GetCurrentValue();
+				s_prematch_ping.RecordSent(last_ping);
 				SendLobbyPacket(PacketType::Ping, last_ping);
 			}
 			Receive(5.0);
 		}
 
-		std::vector<double> round_trips = s_round_trips;
-		std::sort(round_trips.begin(), round_trips.end());
-		const double round_trip = round_trips[round_trips.size() * 9 / 10 - 1];
-		const u32 ping_ms = static_cast<u32>(std::lround(round_trip));
-		s_start_value = s_config.timing.SelectStart(ping_ms);
+		const PreMatchPingEstimator::Summary summary = s_prematch_ping.Summarize();
+		Console.WriteLnFmt("Netplay: pre-match ping median {:.1f} ms, p90 {:.1f} ms ({} samples, {} warmup discarded).",
+			summary.median_ms, summary.p90_ms, s_prematch_ping.samples.size(), PreMatchPingEstimator::WARMUP_PROBES);
+		s_start_value = s_config.timing.SelectStart(summary.ping_ms);
 		PublishStartTiming();
 
 		start = Common::Timer::GetCurrentValue();
@@ -1990,6 +2035,9 @@ namespace Netplay
 				s_window_waits++;
 		}
 
+		const float avg_wait_ms = frames != 0 ? (total_wait_ms / static_cast<float>(frames)) : 0.0f;
+		const bool local_slowdown = s_local_slowdown.Update(speed, avg_wait_ms);
+
 		float ping_ms;
 		{
 			std::lock_guard lock(s_stats_mutex);
@@ -1999,6 +2047,7 @@ namespace Netplay
 			s_stats.late_frames += s_window_late;
 			s_stats.longest_late_ms = std::max(s_stats.longest_late_ms, s_window_longest_late_ms);
 			s_stats.speed_percent = speed;
+			s_stats.local_slowdown = local_slowdown;
 			s_stats.rollback_depth = std::exchange(s_live->window_max_depth, 0u);
 			ping_ms = s_stats.ping_ms;
 		}
@@ -2633,29 +2682,35 @@ namespace Netplay
 		return IsActive();
 	}
 
+	static void BeginLiveMatch(Common::Timer::Value& started)
+	{
+		started = Common::Timer::GetCurrentValue();
+		Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
+			s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
+		NetplayChat::Start(s_config.host, s_player_names);
+		Console.WriteLn("Netplay: the match starts.");
+		const bool chat_enabled = NetplayChat::Enabled();
+		const std::string chat_shortcut = chat_enabled ? InputManager::GetActiveChatShortcut(false) : std::string();
+		Host::AddKeyedOSDMessage("Netplay", FormatMatchStartOSDMessage(chat_enabled, chat_shortcut), Host::OSD_INFO_DURATION);
+		{
+			std::lock_guard lock(s_room_mutex);
+			s_room.stage = Stage::Playing;
+		}
+		const RoomState room = GetRoomState();
+		s_live_ping_ms = room.ping_ms;
+		s_local_slowdown.Reset();
+		{
+			std::lock_guard lock(s_stats_mutex);
+			s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
+			s_stats_live = true;
+		}
+		UpdateRoute();
+	}
+
 	static void PlayFrame()
 	{
 		if (s_frame == 0)
-		{
-			s_live->started = Common::Timer::GetCurrentValue();
-			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
-				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
-			NetplayChat::Start(s_config.host, s_player_names);
-			Console.WriteLn("Netplay: the match starts.");
-			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
-			{
-				std::lock_guard lock(s_room_mutex);
-				s_room.stage = Stage::Playing;
-			}
-			const RoomState room = GetRoomState();
-			s_live_ping_ms = room.ping_ms;
-			{
-				std::lock_guard lock(s_stats_mutex);
-				s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
-				s_stats_live = true;
-			}
-			UpdateRoute();
-		}
+			BeginLiveMatch(s_live->started);
 		if (s_last_live_ping == 0 || Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - s_last_live_ping) >= LIVE_PING_MS)
 		{
 			s_last_live_ping = Common::Timer::GetCurrentValue();
@@ -2930,24 +2985,7 @@ namespace Netplay
 		}
 		if (frame == 0)
 		{
-			live.started = Common::Timer::GetCurrentValue();
-			Console.WriteLnFmt("Netplay rollback: start delay={} cap={} lag_ms={:.2f} jitter_ms={:.2f}",
-				s_config.timing.delay, s_config.timing.cap, s_config.lag_ms, s_config.jitter_ms);
-			NetplayChat::Start(s_config.host, s_player_names);
-			Console.WriteLn("Netplay: the match starts.");
-			Host::AddKeyedOSDMessage("Netplay", TRANSLATE_STR("Netplay", "Netplay: the match starts."), Host::OSD_INFO_DURATION);
-			{
-				std::lock_guard lock(s_room_mutex);
-				s_room.stage = Stage::Playing;
-			}
-			const RoomState room = GetRoomState();
-			s_live_ping_ms = room.ping_ms;
-			{
-				std::lock_guard lock(s_stats_mutex);
-				s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
-				s_stats_live = true;
-			}
-			UpdateRoute();
+			BeginLiveMatch(live.started);
 			QueueLiveCheck(0, *check);
 		}
 		else if (!live.core.FinishFrame(check, live.exec_ticks))
@@ -3233,7 +3271,8 @@ namespace Netplay
 		}
 		s_end_reported.store(false, std::memory_order_release);
 		s_identity = {};
-		s_round_trips = {};
+		s_prematch_ping.Reset();
+		s_local_slowdown.Reset();
 		s_start_value.reset();
 		s_start_acknowledged = false;
 		s_heard_from_peer = false;

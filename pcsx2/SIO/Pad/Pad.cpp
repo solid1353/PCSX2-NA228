@@ -28,6 +28,7 @@
 #include "fmt/format.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 //Map of actively pressed keys so that chords work
@@ -267,6 +268,46 @@ bool Pad::MapNA228AppKeyboard(SettingsInterface& si, const SettingsInterface& la
 	for (const auto& [binding, inputs] : keyboard)
 		si.SetStringList(section.c_str(), binding.c_str(), inputs);
 	return true;
+}
+
+bool Pad::GetNA228AppSettingDefaultBool(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode)
+{
+	if (!app_mode)
+		return si.BooleanDefaultValue();
+	const std::string defaults_section = fmt::format("NA228/{}Defaults", section);
+	return defaults_si.GetBoolValue(defaults_section.c_str(), si.name, si.BooleanDefaultValue());
+}
+
+s32 Pad::GetNA228AppSettingDefaultInt(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode)
+{
+	if (!app_mode)
+		return si.IntegerDefaultValue();
+	const std::string defaults_section = fmt::format("NA228/{}Defaults", section);
+	if (!defaults_si.ContainsValue(defaults_section.c_str(), si.name))
+		return si.IntegerDefaultValue();
+	const s32 value = defaults_si.GetIntValue(defaults_section.c_str(), si.name, si.IntegerDefaultValue());
+	return std::clamp(value, si.IntegerMinValue(), si.IntegerMaxValue());
+}
+
+float Pad::GetNA228AppSettingDefaultFloat(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode)
+{
+	if (!app_mode)
+		return si.FloatDefaultValue();
+	const std::string defaults_section = fmt::format("NA228/{}Defaults", section);
+	if (!defaults_si.ContainsValue(defaults_section.c_str(), si.name))
+		return si.FloatDefaultValue();
+	const float value = defaults_si.GetFloatValue(defaults_section.c_str(), si.name, si.FloatDefaultValue());
+	if (!std::isfinite(value))
+		return si.FloatDefaultValue();
+	return std::clamp(value, si.FloatMinValue(), si.FloatMaxValue());
+}
+
+std::string Pad::GetNA228AppSettingDefaultString(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode)
+{
+	if (!app_mode)
+		return std::string(si.StringDefaultValue());
+	const std::string defaults_section = fmt::format("NA228/{}Defaults", section);
+	return defaults_si.GetStringValue(defaults_section.c_str(), si.name, si.StringDefaultValue());
 }
 
 void Pad::SetDefaultHotkeyConfig(SettingsInterface& si)

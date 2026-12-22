@@ -192,6 +192,7 @@ namespace
 	struct ChatBinding
 	{
 		std::shared_ptr<InputBinding> binding;
+		std::string chord;
 		NetplayChat::Action action;
 	};
 	struct HeldKey
@@ -1053,6 +1054,44 @@ std::vector<std::string> InputManager::GetHotkeyBindings(SettingsInterface& si, 
 	return bindings;
 }
 
+std::string InputManager::GetActiveChatShortcut(bool use_icons)
+{
+	std::string raw;
+	{
+		std::unique_lock lock(s_binding_map_write_lock);
+		const auto find_action = [](NetplayChat::Action action) -> std::string {
+			for (const ChatBinding& chat : s_chat_bindings)
+			{
+				if (chat.action == action && !chat.chord.empty())
+					return chat.chord;
+			}
+			return {};
+		};
+		raw = find_action(NetplayChat::Action::Open);
+		if (raw.empty())
+			raw = find_action(NetplayChat::Action::Toggle);
+	}
+
+	if (raw.empty())
+		return {};
+
+	SmallString pretty{std::string_view(raw)};
+	PrettifyInputBinding(pretty, use_icons);
+	std::string result(pretty.view());
+	if (!use_icons)
+	{
+		constexpr std::string_view prefix = "Keyboard ";
+		for (size_t pos = 0; (pos = result.find(prefix, pos)) != std::string::npos;)
+		{
+			if (pos == 0 || (pos >= 3 && std::string_view(result).substr(pos - 3, 3) == " + "))
+				result.erase(pos, prefix.size());
+			else
+				pos += prefix.size();
+		}
+	}
+	return result;
+}
+
 std::string InputManager::GetHotkeyConfigSection(const HotkeyInfo& hotkey)
 {
 	// Run by the NA2.28 app, every hotkey stays in the one [Hotkeys] section its settings file has.
@@ -1076,7 +1115,7 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 		for (const std::string& chord : GetHotkeyBindings(si, *info))
 		{
 			if (auto binding = ParseBinding(chord, InputButtonEventHandler{info->handler}))
-				s_chat_bindings.push_back({std::move(binding), static_cast<NetplayChat::Action>(info - s_chat_hotkeys)});
+				s_chat_bindings.push_back({std::move(binding), chord, static_cast<NetplayChat::Action>(info - s_chat_hotkeys)});
 		}
 	}
 

@@ -781,6 +781,9 @@ void ControllerCustomSettingsWidget::createSettingWidgets(const char* translatio
 
 void ControllerCustomSettingsWidget::restoreDefaults()
 {
+	const bool app_mode = Host::RunByNA228App() && m_config_prefix.empty();
+	const SettingsInterface* defaults_si = app_mode ? Host::Internal::GetBaseSettingsLayer() : nullptr;
+
 	for (const SettingInfo& si : m_settings)
 	{
 		const QString key(QString::fromStdString(si.name));
@@ -791,7 +794,7 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QCheckBox* widget = findChild<QCheckBox*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setChecked(si.BooleanDefaultValue());
+					widget->setChecked(defaults_si ? Pad::GetNA228AppSettingDefaultBool(*defaults_si, m_config_section, si, true) : si.BooleanDefaultValue());
 			}
 			break;
 
@@ -799,7 +802,7 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QSpinBox* widget = findChild<QSpinBox*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setValue(si.IntegerDefaultValue());
+					widget->setValue(defaults_si ? Pad::GetNA228AppSettingDefaultInt(*defaults_si, m_config_section, si, true) : si.IntegerDefaultValue());
 			}
 			break;
 
@@ -807,7 +810,10 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QComboBox* widget = findChild<QComboBox*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setCurrentIndex(si.IntegerDefaultValue() - si.IntegerMinValue());
+				{
+					const s32 default_value = defaults_si ? Pad::GetNA228AppSettingDefaultInt(*defaults_si, m_config_section, si, true) : si.IntegerDefaultValue();
+					widget->setCurrentIndex(default_value - si.IntegerMinValue());
+				}
 			}
 			break;
 
@@ -815,7 +821,10 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QDoubleSpinBox* widget = findChild<QDoubleSpinBox*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setValue(si.FloatDefaultValue() * si.multiplier);
+				{
+					const float default_value = defaults_si ? Pad::GetNA228AppSettingDefaultFloat(*defaults_si, m_config_section, si, true) : si.FloatDefaultValue();
+					widget->setValue(default_value * si.multiplier);
+				}
 			}
 			break;
 
@@ -823,7 +832,7 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QLineEdit* widget = findChild<QLineEdit*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setText(QString::fromUtf8(si.StringDefaultValue()));
+					widget->setText(QString::fromStdString(defaults_si ? Pad::GetNA228AppSettingDefaultString(*defaults_si, m_config_section, si, true) : std::string(si.StringDefaultValue())));
 			}
 			break;
 
@@ -832,7 +841,7 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 				QComboBox* widget = findChild<QComboBox*>(QString::fromStdString(si.name));
 				if (widget)
 				{
-					const QString default_value(QString::fromUtf8(si.StringDefaultValue()));
+					const QString default_value(QString::fromStdString(defaults_si ? Pad::GetNA228AppSettingDefaultString(*defaults_si, m_config_section, si, true) : std::string(si.StringDefaultValue())));
 					int index = widget->findData(default_value);
 					if (index < 0)
 						index = widget->findText(default_value);
@@ -846,7 +855,7 @@ void ControllerCustomSettingsWidget::restoreDefaults()
 			{
 				QLineEdit* widget = findChild<QLineEdit*>(QString::fromStdString(si.name));
 				if (widget)
-					widget->setText(QString::fromUtf8(si.StringDefaultValue()));
+					widget->setText(QString::fromStdString(defaults_si ? Pad::GetNA228AppSettingDefaultString(*defaults_si, m_config_section, si, true) : std::string(si.StringDefaultValue())));
 			}
 			break;
 		}

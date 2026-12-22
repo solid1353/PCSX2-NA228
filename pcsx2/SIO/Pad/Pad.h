@@ -58,6 +58,13 @@ namespace Pad
 	// pad `port` in `si`, as automatic mapping maps a device: the pad's other bindings go. False without that layout.
 	bool MapNA228AppKeyboard(SettingsInterface& si, const SettingsInterface& layout_si, u32 port);
 
+	// Resolves a pad setting's default from [NA228/<section>Defaults] in `defaults_si` when `app_mode` is true,
+	// falling back to `si`'s generic default otherwise or when absent.
+	bool GetNA228AppSettingDefaultBool(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode);
+	s32 GetNA228AppSettingDefaultInt(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode);
+	float GetNA228AppSettingDefaultFloat(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode);
+	std::string GetNA228AppSettingDefaultString(const SettingsInterface& defaults_si, std::string_view section, const SettingInfo& si, bool app_mode);
+
 	// Returns a list of input profiles available.
 	std::vector<std::string> GetInputProfileNames();
 	std::string GetConfigSection(u32 pad_index);

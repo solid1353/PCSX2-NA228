@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 struct Pcsx2Config;
@@ -44,6 +45,63 @@ namespace Netplay
 		u64 SelectStart(u32 ping_ms);
 		static std::optional<LiveTiming> ParseRoomTiming(std::string_view value);
 	};
+
+	struct PreMatchPingEstimator
+	{
+		static constexpr u32 WARMUP_PROBES = 3;
+		static constexpr u32 SAMPLE_COUNT = 20;
+
+		struct Summary
+		{
+			double median_ms = 0.0;
+			double p90_ms = 0.0;
+			u32 ping_ms = 0;
+		};
+
+		u32 sent_count = 0;
+		std::unordered_set<u64> pending_probes;
+		std::vector<double> samples;
+
+		void Reset();
+		void RecordSent(u64 probe_id);
+		bool RecordPong(u64 probe_id, double round_trip_ms);
+		bool Complete() const { return samples.size() >= SAMPLE_COUNT; }
+		Summary Summarize() const;
+	};
+
+	struct LocalSlowdownTracker
+	{
+		static constexpr float SPEED_THRESHOLD_PERCENT = 95.0f;
+		static constexpr float MAX_REMOTE_WAIT_MS = 2.0f;
+		static constexpr u32 REQUIRED_SECONDS = 3;
+
+		u32 consecutive_slow_seconds = 0;
+		bool active = false;
+
+		void Reset()
+		{
+			consecutive_slow_seconds = 0;
+			active = false;
+		}
+
+		bool Update(float speed_percent, float avg_wait_ms)
+		{
+			if (speed_percent < SPEED_THRESHOLD_PERCENT && avg_wait_ms < MAX_REMOTE_WAIT_MS)
+			{
+				if (consecutive_slow_seconds < REQUIRED_SECONDS)
+					++consecutive_slow_seconds;
+				active = (consecutive_slow_seconds >= REQUIRED_SECONDS);
+			}
+			else
+			{
+				consecutive_slow_seconds = 0;
+				active = false;
+			}
+			return active;
+		}
+	};
+
+	std::string FormatMatchStartOSDMessage(bool chat_enabled, std::string_view chat_shortcut);
 
 	struct ReplayVideo
 	{
@@ -239,6 +297,8 @@ namespace Netplay
 		float longest_late_ms = 0.0f;
 		// The last full second's speed, as a share of full speed: both PCs run at the slower one's.
 		float speed_percent = 100.0f;
+		// True once this PC has run below 95% for several consecutive seconds while waiting minimally on the peer.
+		bool local_slowdown = false;
 	};
 
 	/// The connection while a match plays, for the connection overlay; nothing otherwise. Safe from any thread.

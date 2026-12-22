@@ -323,7 +323,23 @@ std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::stri
 
 std::optional<std::string> InputManager::ConvertHostKeyboardCodeToString(u32 code)
 {
-	return std::nullopt;
+	switch (code)
+	{
+		case 16:
+			return "Shift";
+		case 8:
+			return "Backspace";
+		case 13:
+			return "Return";
+		case 69:
+			return "E";
+		case 18:
+			return "Alt";
+		case 87:
+			return "W";
+		default:
+			return std::nullopt;
+	}
 }
 
 const char* InputManager::ConvertHostKeyboardCodeToIcon(u32 code)

@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "Host.h"
 #include "Input/InputManager.h"
+#include "Netplay.h"
 #include "NetplayChat.h"
 #include "LayeredSettingsInterface.h"
 #include "SIO/Pad/Pad.h"
@@ -595,4 +596,131 @@ TEST_F(MatchChatTest, DisabledAndDisconnectedChatLeaveNormalBindingsAlone)
 	EXPECT_FALSE(NetplayChat::Enabled());
 	EXPECT_FALSE(NetplayChat::Open());
 	EXPECT_FALSE(NetplayChat::GetView());
+}
+
+TEST_F(MatchChatTest, ActiveChatShortcutPrefersOpenFallsBackToToggleAndFormatsToast)
+{
+	EXPECT_EQ(InputManager::GetActiveChatShortcut(false), "E");
+	EXPECT_EQ(Netplay::FormatMatchStartOSDMessage(true, InputManager::GetActiveChatShortcut(false)),
+		"Netplay: the match starts. Press E to chat.");
+	EXPECT_EQ(Netplay::FormatMatchStartOSDMessage(false, InputManager::GetActiveChatShortcut(false)),
+		"Netplay: the match starts.");
+
+	// Unbind OpenChat -> falls back to ToggleChat chord.
+	m_settings.SetStringValue("Hotkeys/Netplay", "NetplayOpenChat", "");
+	InputManager::ReloadBindings(m_layered_settings, m_settings, m_settings, false, false);
+	EXPECT_EQ(InputManager::GetActiveChatShortcut(false), "Alt + E");
+	EXPECT_EQ(Netplay::FormatMatchStartOSDMessage(true, InputManager::GetActiveChatShortcut(false)),
+		"Netplay: the match starts. Press Alt + E to chat.");
+
+	// Unbind both -> empty shortcut, toast omits hint.
+	m_settings.SetStringValue("Hotkeys/Netplay", "NetplayToggleChat", "");
+	InputManager::ReloadBindings(m_layered_settings, m_settings, m_settings, false, false);
+	EXPECT_TRUE(InputManager::GetActiveChatShortcut(false).empty());
+	EXPECT_EQ(Netplay::FormatMatchStartOSDMessage(true, InputManager::GetActiveChatShortcut(false)),
+		"Netplay: the match starts.");
+}
+
+TEST(NetplayPreMatchPing, DiscardsWarmupDeduplicatesAndUsesMedian)
+{
+	Netplay::PreMatchPingEstimator est;
+
+	// First 3 probes are warmup.
+	est.RecordSent(100);
+	est.RecordSent(200);
+	est.RecordSent(300);
+	EXPECT_FALSE(est.RecordPong(100, 500.0));
+
+	// Send 20 measured probes.
+	for (u64 id = 1001; id <= 1020; ++id)
+		est.RecordSent(id);
+
+	// Late warmup replies and unknown probe IDs are ignored.
+	EXPECT_FALSE(est.RecordPong(200, 450.0));
+	EXPECT_FALSE(est.RecordPong(300, 400.0));
+	EXPECT_FALSE(est.RecordPong(9999, 10.0));
+
+	// Duplicate reply for the same probe is counted only once.
+	EXPECT_TRUE(est.RecordPong(1001, 30.0));
+	EXPECT_FALSE(est.RecordPong(1001, 30.0));
+
+	// Deliver remaining 19 distinct replies including 2 high outliers.
+	const double rtts[19] = {
+		31.0, 32.0, 33.0, 34.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0,
+		31.0, 32.0, 33.0, 34.0, 32.0, 33.0, 32.0, 120.0, 150.0
+	};
+	for (size_t i = 0; i < 19; ++i)
+		EXPECT_TRUE(est.RecordPong(1002 + i, rtts[i]));
+
+	EXPECT_TRUE(est.Complete());
+	EXPECT_EQ(est.samples.size(), Netplay::PreMatchPingEstimator::SAMPLE_COUNT);
+
+	// Extra replies after completion are ignored.
+	est.RecordSent(1021);
+	EXPECT_FALSE(est.RecordPong(1021, 10.0));
+
+	const auto summary = est.Summarize();
+	// Sorted 20 samples: 30,30,31,31,31,32,32,32,32,32, 33,33,33,33,34,34,34,35,120,150
+	// Median = (32 + 33) / 2 = 32.5 -> ping_ms = 33, p90 = sorted[17] = 35.0.
+	EXPECT_DOUBLE_EQ(summary.median_ms, 32.5);
+	EXPECT_DOUBLE_EQ(summary.p90_ms, 35.0);
+	EXPECT_EQ(summary.ping_ms, 33u);
+
+	est.Reset();
+	EXPECT_FALSE(est.Complete());
+	EXPECT_TRUE(est.samples.empty());
+}
+
+TEST(NetplayLocalSlowdown, TriggersAfterSustainedSlowdownAndRecovers)
+{
+	Netplay::LocalSlowdownTracker tracker;
+
+	// Slow because of remote wait -> never triggers local slowdown.
+	for (int i = 0; i < 5; ++i)
+		EXPECT_FALSE(tracker.Update(80.0f, 3.5f));
+
+	// Local slowdown (<95% with minimal remote wait) triggers on 3rd consecutive second.
+	EXPECT_FALSE(tracker.Update(88.0f, 0.5f));
+	EXPECT_FALSE(tracker.Update(86.0f, 0.4f));
+	EXPECT_TRUE(tracker.Update(85.0f, 0.3f));
+	EXPECT_TRUE(tracker.Update(90.0f, 1.0f));
+
+	// Recovery clears immediately and resets streak.
+	EXPECT_FALSE(tracker.Update(96.0f, 0.5f));
+	EXPECT_FALSE(tracker.Update(85.0f, 0.2f));
+	EXPECT_FALSE(tracker.Update(85.0f, 0.2f));
+	EXPECT_TRUE(tracker.Update(85.0f, 0.2f));
+
+	// Reset between matches clears state.
+	tracker.Reset();
+	EXPECT_FALSE(tracker.active);
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+}
+
+TEST(PadAppDefaults, ResolvesAppDeadzoneForBothPadsAndPreservesGenericMode)
+{
+	const auto* ci = Pad::GetControllerInfo(Pad::ControllerType::DualShock2);
+	ASSERT_NE(ci, nullptr);
+	const SettingInfo* deadzone_si = nullptr;
+	const SettingInfo* button_dz_si = nullptr;
+	for (const SettingInfo& si : ci->settings)
+	{
+		if (std::string_view(si.name) == "Deadzone")
+			deadzone_si = &si;
+		else if (std::string_view(si.name) == "ButtonDeadzone")
+			button_dz_si = &si;
+	}
+	ASSERT_NE(deadzone_si, nullptr);
+	ASSERT_NE(button_dz_si, nullptr);
+
+	MemorySettingsInterface settings;
+	settings.SetFloatValue("NA228/Pad1Defaults", "Deadzone", 0.15f);
+	settings.SetFloatValue("NA228/Pad2Defaults", "Deadzone", 0.15f);
+	settings.SetFloatValue("Pad1", "Deadzone", 0.25f);
+
+	EXPECT_FLOAT_EQ(Pad::GetNA228AppSettingDefaultFloat(settings, "Pad1", *deadzone_si, true), 0.15f);
+	EXPECT_FLOAT_EQ(Pad::GetNA228AppSettingDefaultFloat(settings, "Pad2", *deadzone_si, true), 0.15f);
+	EXPECT_FLOAT_EQ(Pad::GetNA228AppSettingDefaultFloat(settings, "Pad1", *button_dz_si, true), button_dz_si->FloatDefaultValue());
+	EXPECT_FLOAT_EQ(Pad::GetNA228AppSettingDefaultFloat(settings, "Pad1", *deadzone_si, false), deadzone_si->FloatDefaultValue());
+	EXPECT_FLOAT_EQ(settings.GetFloatValue("Pad1", "Deadzone", 0.0f), 0.25f);
 }

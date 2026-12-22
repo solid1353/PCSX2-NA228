@@ -241,6 +241,9 @@ namespace InputManager
 	bool IsHotkeyConfigSection(std::string_view section);
 	std::vector<std::string> GetHotkeyBindings(SettingsInterface& si, const HotkeyInfo& hotkey);
 
+	/// Returns the active formatted binding for NetplayOpenChat, falling back to NetplayToggleChat, or empty if unbound.
+	std::string GetActiveChatShortcut(bool use_icons = false);
+
 	/// Run by the NA2.28 app, binds its hotkeys to the inputs a new settings file or Restore Defaults gives them, and
 	/// no other.
 	void SetNA228AppHotkeyDefaults(SettingsInterface& si);
