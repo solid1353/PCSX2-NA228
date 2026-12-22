@@ -11,6 +11,7 @@
 #include "IopDma.h"
 #include "IopHw.h"
 #include "R3000A.h"
+#include "RollbackRAM.h"
 #include "RollbackState.h"
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
@@ -96,6 +97,7 @@ __forceinline void spu2M_Write(u32 addr, s16 value)
 			SPU2::ConLog("* SPU2: PcmCache Block Clear at 0x%x (cacheIdx=0x%x)\n", addr, cacheIdx);
 	}
 	*GetMemPtr(addr) = value;
+	RollbackRAM::MarkSpu2Word(addr);
 }
 
 // writes an unsigned value to the SPU2 ram
@@ -1227,6 +1229,7 @@ static void RegWrite_Core(u16 value)
 					GetMemPtr(0x2000 + (thiscore.Index << 10))[i] = 0;
 					GetMemPtr(0x2200 + (thiscore.Index << 10))[i] = 0;
 				}
+				RollbackRAM::MarkSpu2Bytes((0x2000 + (thiscore.Index << 10)) * sizeof(s16), 0x400 * sizeof(s16));
 			}
 			break;
 

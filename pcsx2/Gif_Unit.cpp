@@ -8,7 +8,27 @@
 #include "MTVU.h"
 #include "Netplay.h"
 
+#include <atomic>
+
 Gif_Unit gifUnit;
+
+static std::atomic<bool> s_warned_unknown_reg6e{false};
+
+void Gif_ResetUnknownRegWarnings()
+{
+	s_warned_unknown_reg6e.store(false, std::memory_order_relaxed);
+}
+
+static void WarnUnknownGifReg(u32 reg)
+{
+	if (reg == 0x6e)
+	{
+		if (!s_warned_unknown_reg6e.exchange(true, std::memory_order_relaxed))
+			DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x] (suppressing further 0x6e warnings)", reg);
+		return;
+	}
+	DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x]", reg);
+}
 
 // Returns true on stalling SIGNAL
 bool Gif_HandlerAD(u8* pMem)
@@ -146,7 +166,7 @@ void Gif_HandlerAD_MTVU(u8* pMem)
 	}
 	else if (reg >= 0x63 && reg != 0x7f)
 	{
-		DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x]", reg);
+		WarnUnknownGifReg(reg);
 	}
 }
 
@@ -186,7 +206,7 @@ bool Gif_HandlerAD_Debug(u8* pMem)
 	}
 	else if (reg >= 0x63 && reg != 0x7f)
 	{
-		DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x]", reg);
+		WarnUnknownGifReg(reg);
 	}
 	return 0;
 }

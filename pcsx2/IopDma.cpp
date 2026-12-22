@@ -11,6 +11,7 @@
 
 #include "Sif.h"
 #include "DEV9/DEV9.h"
+#include "RollbackRAM.h"
 
 using namespace R3000A;
 
@@ -138,6 +139,7 @@ void psxDma6(u32 madr, u32 bcr, u32 chcr)
 		}
 		mem++;
 		*mem = 0xffffff;
+		RollbackRAM::InvalidateIop();
 	}
 	else
 	{
@@ -163,6 +165,8 @@ void psxDma8(u32 madr, u32 bcr, u32 chcr)
 		case 0x01000200: //dev9 to cpu transfer
 			PSXDMA_LOG("*** DMA 8 - DEV9 dev9mem *** %lx addr = %lx size = %lx", chcr, madr, bcr);
 			DEV9readDMA8Mem((u32*)iopPhysMem(madr), size);
+			if (size > 0)
+				RollbackRAM::MarkIopBytes(madr, static_cast<size_t>(size));
 			break;
 
 		default:

@@ -3,6 +3,7 @@
 
 #include "SPU2/defs.h"
 #include "GS/GSVector.h"
+#include "RollbackRAM.h"
 
 #include "common/Console.h"
 
@@ -145,6 +146,13 @@ StereoOut32 V_Core::DoReverb(StereoOut32 Input)
 		_spu2mem[diff_dst] = clamp_mix(diff);
 		_spu2mem[apf1_dst] = clamp_mix(apf1);
 		_spu2mem[apf2_dst] = clamp_mix(apf2);
+		if (RollbackRAM::tracking)
+		{
+			RollbackRAM::MarkSpu2Word(same_dst);
+			RollbackRAM::MarkSpu2Word(diff_dst);
+			RollbackRAM::MarkSpu2Word(apf1_dst);
+			RollbackRAM::MarkSpu2Word(apf2_dst);
+		}
 	}
 
 	out = clamp_mix(out);

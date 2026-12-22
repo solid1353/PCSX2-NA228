@@ -2508,6 +2508,7 @@ void GSRendererHW::SwSpriteRender()
 	constexpr bool invalidate_local_mem_before_fb_read = false;
 	if (invalidate_local_mem_before_fb_read && (alpha_blending_enabled || fb_mask_enabled))
 		g_texture_cache->InvalidateLocalMem(dpo, m_r);
+	MarkVramPages(dpo, GSVector4i(dx, dy, dx + w, dy + h));
 
 	for (int y = 0; y < h; y++, ++sy, ++dy)
 	{
@@ -10404,45 +10405,60 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 
 		if (format == GSLocalMemory::PSM_FMT_32)
 		{
-			const GSVector4i vcolor = GSVector4i(vert_color & ~drawing_mask);
-			const u32 iterations_per_page = (pages_wide * pixels_per_page) / 4;
+			const u32 color32 = vert_color & ~drawing_mask;
+			const GSVector4i vcolor = GSVector4i(color32);
+			const u32 vecs_per_page = pixels_per_page / 4;
 			const GSVector4i mask = GSVector4i(drawing_mask);
 			pxAssert((off.bp() & (GS_BLOCKS_PER_PAGE - 1)) == 0);
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw)
 			{
-				current_page &= (GS_MAX_PAGES - 1);
-				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
-				GSVector4i* const ptr_end = ptr + iterations_per_page;
-				if (drawing_mask)
+				for (u32 px = 0; px < pages_wide; px++)
 				{
-					while (ptr != ptr_end)
+					const u32 pg = (current_page + px) & (GS_MAX_PAGES - 1);
+					if (TrySkipSolidVramPage(pg, drawing_mask, color32))
+						continue;
+					GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + pg * GS_PAGE_SIZE);
+					GSVector4i* const ptr_end = ptr + vecs_per_page;
+					if (drawing_mask)
 					{
-						*ptr = (*ptr & mask) | vcolor;
-						ptr++;
+						while (ptr != ptr_end)
+						{
+							*ptr = (*ptr & mask) | vcolor;
+							ptr++;
+						}
 					}
-				}
-				else
-				{
-					while (ptr != ptr_end)
-						*(ptr++) = vcolor;
+					else
+					{
+						while (ptr != ptr_end)
+							*(ptr++) = vcolor;
+					}
+					MarkVramPageSolid(pg, drawing_mask, color32);
 				}
 			}
 		}
 		else if (format == GSLocalMemory::PSM_FMT_24)
 		{
-			const GSVector4i mask = GSVector4i::xff000000() | GSVector4i(drawing_mask);
-			const GSVector4i vcolor = GSVector4i((vert_color & 0x00ffffffu) & ~drawing_mask);
-			const u32 iterations_per_page = (pages_wide * pixels_per_page) / 4;
+			const u32 mask32 = 0xff000000u | drawing_mask;
+			const u32 color32 = (vert_color & 0x00ffffffu) & ~drawing_mask;
+			const GSVector4i mask = GSVector4i(mask32);
+			const GSVector4i vcolor = GSVector4i(color32);
+			const u32 vecs_per_page = pixels_per_page / 4;
 			pxAssert((off.bp() & (GS_BLOCKS_PER_PAGE - 1)) == 0);
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw)
 			{
-				current_page &= (GS_MAX_PAGES - 1);
-				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
-				GSVector4i* const ptr_end = ptr + iterations_per_page;
-				while (ptr != ptr_end)
+				for (u32 px = 0; px < pages_wide; px++)
 				{
-					*ptr = (*ptr & mask) | vcolor;
-					ptr++;
+					const u32 pg = (current_page + px) & (GS_MAX_PAGES - 1);
+					if (TrySkipSolidVramPage(pg, mask32, color32))
+						continue;
+					GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + pg * GS_PAGE_SIZE);
+					GSVector4i* const ptr_end = ptr + vecs_per_page;
+					while (ptr != ptr_end)
+					{
+						*ptr = (*ptr & mask) | vcolor;
+						ptr++;
+					}
+					MarkVramPageSolid(pg, mask32, color32);
 				}
 			}
 		}
@@ -10452,31 +10468,42 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			                            ((vert_color >> 6) & 0x7E0) | ((vert_color >> 3) & 0x1F);
 			const u16 converted_mask = ((drawing_mask >> 16) & 0x8000) | ((drawing_mask >> 9) & 0x7C00) |
 			                           ((drawing_mask >> 6) & 0x7E0) | ((drawing_mask >> 3) & 0x1F);
+			const u32 color32 = static_cast<u32>(converted_color) | (static_cast<u32>(converted_color) << 16);
 			const GSVector4i vcolor = GSVector4i::broadcast16(converted_color);
 			const GSVector4i mask = GSVector4i::broadcast16(converted_mask);
-			const u32 iterations_per_page = (pages_wide * pixels_per_page) / 8;
+			const u32 vecs_per_page = pixels_per_page / 8;
 			pxAssert((off.bp() & (GS_BLOCKS_PER_PAGE - 1)) == 0);
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw)
 			{
-				current_page &= (GS_MAX_PAGES - 1);
-				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
-				GSVector4i* const ptr_end = ptr + iterations_per_page;
-				if (converted_mask)
+				for (u32 px = 0; px < pages_wide; px++)
 				{
-					while (ptr != ptr_end)
+					const u32 pg = (current_page + px) & (GS_MAX_PAGES - 1);
+					if (!converted_mask && TrySkipSolidVramPage(pg, 0, color32))
+						continue;
+					GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + pg * GS_PAGE_SIZE);
+					GSVector4i* const ptr_end = ptr + vecs_per_page;
+					if (converted_mask)
 					{
-						*ptr = (*ptr & mask) | vcolor;
-						ptr++;
+						while (ptr != ptr_end)
+						{
+							*ptr = (*ptr & mask) | vcolor;
+							ptr++;
+						}
+						MarkVramPage(pg);
 					}
-				}
-				else
-				{
-					while (ptr != ptr_end)
-						*(ptr++) = vcolor;
+					else
+					{
+						while (ptr != ptr_end)
+							*(ptr++) = vcolor;
+						MarkVramPageSolid(pg, 0, color32);
+					}
 				}
 			}
 		}
 	}
+
+	if (top < bottom)
+		MarkVramPages(off, GSVector4i(left, top, right, bottom));
 
 	if (format == GSLocalMemory::PSM_FMT_32)
 	{

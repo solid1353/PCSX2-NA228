@@ -6,6 +6,7 @@
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
 #include "SPU2/interpolate_table.h"
+#include "RollbackRAM.h"
 
 #include "common/Assertions.h"
 
@@ -365,6 +366,7 @@ static __forceinline void spu2M_WriteFast(u32 addr, s16 value)
 	pxAssume(addr < SPU2_DYN_MEMLINE);
 #endif
 	*GetMemPtr(addr) = value;
+	RollbackRAM::MarkSpu2Word(addr);
 }
 
 

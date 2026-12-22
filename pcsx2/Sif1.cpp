@@ -7,6 +7,7 @@
 #include "Common.h"
 #include "Sif.h"
 #include "IopHw.h"
+#include "RollbackRAM.h"
 #include "RollbackState.h"
 
 _sif sif1;
@@ -65,6 +66,8 @@ static __fi bool WriteFifoToIOP()
 	SIF_LOG("Sif 1 IOP doing transfer %04X to %08X", readSize, HW_DMA10_MADR);
 
 	sif1.fifo.read((u32*)iopPhysMem(hw_dma10.madr), readSize);
+	if (readSize > 0)
+		RollbackRAM::MarkIopBytes(hw_dma10.madr, static_cast<size_t>(readSize) * 4);
 	psxCpu->Clear(hw_dma10.madr, readSize);
 	hw_dma10.madr += readSize << 2;
 	sif1.iop.cycles += readSize >> 2;		// fixme: should be >> 4

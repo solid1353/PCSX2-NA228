@@ -496,6 +496,7 @@ protected:
 	struct RollbackSlot
 	{
 		std::vector<RollbackTargetEntry> targets;
+		std::vector<GSTexture*> pooled_textures;
 		bool valid = false;
 	};
 

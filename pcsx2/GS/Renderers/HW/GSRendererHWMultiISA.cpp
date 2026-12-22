@@ -73,6 +73,7 @@ bool GSRendererHWFunctions::SwPrimRender(GSRendererHW& hw, bool invalidate_tc, b
 	data.frame = g_perfmon.GetFrame();
 
 	gd.vm = hw.m_mem.m_vm8;
+	hw.InvalidateVram();
 
 	gd.fbo = context->offset.fb;
 	gd.zbo = context->offset.zb;

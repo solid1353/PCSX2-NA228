@@ -496,7 +496,17 @@ public:
 	void ResetHandlers();
 	// On the GS queue, between frames. Finish software raster work without flushing pending draws.
 	virtual void FinishRasterWork() {}
-	void TransferRollbackState(RollbackState& state);
+	void StartVramTracking(bool audit);
+	void StopVramTracking();
+	void InvalidateVram();
+	void MarkVramPage(u32 page);
+	bool TrySkipSolidVramPage(u32 page, u32 mask, u32 value) const;
+	void MarkVramPageSolid(u32 page, u32 mask, u32 value);
+	void MarkVramPages(const GSOffset& off, const GSVector4i& r);
+	void MarkVramBlit(const GIFRegBITBLTBUF& blit, const GSVector4i& r);
+	bool VramVerified() const;
+	void ReportVramMetrics() const;
+	void TransferRollbackState(RollbackState& state, u32 slot_index = 0, u32 frame = 0);
 	void ResetPCRTC();
 
 	GSVideoMode GetVideoMode();
@@ -564,6 +574,39 @@ public:
 	bool SpriteDrawWithoutGaps();
 	void CalculatePrimitiveCoversWithoutGaps();
 	GIFRegTEX0 GetTex0Layer(u32 lod);
+
+private:
+	alignas(64) u8 m_vram_dirty_slots[GS_MAX_PAGES] = {};
+	alignas(64) u8 m_vram_solid_valid[GS_MAX_PAGES] = {};
+	u32 m_vram_solid_value[GS_MAX_PAGES] = {};
+	bool m_vram_tracking = false;
+	bool m_vram_audit = false;
+	u8 m_vram_known = 0;
+	std::array<const u8*, 8> m_vram_bases = {};
+	struct
+	{
+		u32 captures = 0;
+		u32 seeded = 0;
+		u32 incremental = 0;
+		u32 fallback = 0;
+		u32 audited = 0;
+		u32 missed = 0;
+		u64 pages = 0;
+		u64 copied = 0;
+		u64 skipped = 0;
+	} m_vram_capture_stats;
+	struct
+	{
+		u32 restores = 0;
+		u32 audited = 0;
+		u32 unknown = 0;
+		u32 fallback = 0;
+		u64 pages = 0;
+		u64 audited_pages = 0;
+		u64 marked = 0;
+		u64 changed = 0;
+		u64 missed = 0;
+	} m_vram_stats;
 };
 
 // We put this in the header because of Multi-ISA.

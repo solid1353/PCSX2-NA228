@@ -8,6 +8,7 @@
 #include "CDVD.h"
 #include "IopHw.h"
 #include "IopDma.h"
+#include "RollbackRAM.h"
 
 #include "common/Threading.h"
 
@@ -1071,6 +1072,7 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr)
 
 			cdsize = (bcr & 0xffff) * 4;
 			memcpy(iopPhysMem(madr), cdr.pTransfer, cdsize);
+			RollbackRAM::MarkIopBytes(madr, cdsize);
 			psxCpu->Clear(madr, cdsize / 4);
 			cdr.pTransfer += cdsize;
 

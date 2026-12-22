@@ -70,7 +70,15 @@ RollbackSnapshots::RollbackSnapshots(u32 capacity)
 		if (m_mtvu)
 			slot.vu1.data = std::make_unique_for_overwrite<u8[]>(m_vu1_capacity);
 	}
-	RollbackRAM::Start(!Netplay::IsLiveMatch());
+	const bool audit = !Netplay::IsLiveMatch();
+	RollbackRAM::Start(audit);
+	if (MTGS::IsOpen())
+	{
+		MTGS::RunOnGSThread([audit]() {
+			if (g_gs_renderer)
+				g_gs_renderer->StartVramTracking(audit);
+		});
+	}
 }
 
 RollbackSnapshots::~RollbackSnapshots()
@@ -85,7 +93,10 @@ RollbackSnapshots::~RollbackSnapshots()
 		MTGS::WaitGS(false);
 		MTGS::RunOnGSThread([]() {
 			if (g_gs_renderer)
+			{
+				g_gs_renderer->StopVramTracking();
 				g_gs_renderer->ClearRollbackTargets();
+			}
 		});
 		MTGS::WaitGS(false);
 	}
@@ -184,11 +195,12 @@ std::optional<Common::Timer::Value> RollbackSnapshots::Capture(u32 frame, u32 ke
 		const auto start_gs = Timer::GetCurrentValue();
 		Image& gs = slot.gs;
 		RollbackState state(RollbackState::Mode::Capture, {gs.data.get(), m_gs_capacity});
-		g_gs_renderer->TransferRollbackState(state);
+		g_gs_renderer->TransferRollbackState(state, slot_index, frame);
 		if (state.Good())
 			g_gs_renderer->CaptureRollbackTargets(slot_index);
-		m_graphics_error |= !state.Good();
-		gs.frame = state.Good() ? std::optional<u32>(frame) : std::nullopt;
+		const bool ok = state.Good() && g_gs_renderer->VramVerified();
+		m_graphics_error |= !ok;
+		gs.frame = ok ? std::optional<u32>(frame) : std::nullopt;
 		gs.size = state.Size();
 		gs.high_water = std::max(gs.high_water, gs.size);
 		m_capture_gs.Add(frame, start_gs);
@@ -281,12 +293,16 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 			g_gs_renderer->FinishRasterWork();
 			reg.Change(reinterpret_cast<u8*>(&g_gs_renderer->m_regs->BGCOLOR));
 			if (frame == 0)
+			{
+				g_gs_renderer->MarkVramPage(GS_MAX_PAGES - 1);
 				vram.Change(g_gs_renderer->m_mem.m_vm8 + VM_SIZE - 1);
+			}
 		});
 		if (frame == 0)
 		{
 			mmap_PrepareRamRestore(0);
 			RollbackRAM::Mark(eeMem->Main, 1);
+			RollbackRAM::MarkIopBytes(0, 1);
 			ee.Change(eeMem->Main);
 			iop.Change(iopMem->Main);
 		}
@@ -306,12 +322,12 @@ bool RollbackSnapshots::Restore(u32 frame, Evidence* proof, bool positioning)
 	MTGS::RunOnGSThread([this, &slot, slot_index, &gs_ok, &reg, &vram, proof, frame, positioning]() {
 		const auto start_gs = Timer::GetCurrentValue();
 		RollbackState state(RollbackState::Mode::Restore, {slot.gs.data.get(), slot.gs.size});
-		g_gs_renderer->TransferRollbackState(state);
+		g_gs_renderer->TransferRollbackState(state, slot_index, frame);
 		if (state.Good())
 			g_gs_renderer->RestoreRollbackTargets(slot_index);
 		if (!positioning)
 			m_restore_gs.Add(frame, start_gs);
-		gs_ok = state.Good() && state.Size() == slot.gs.size;
+		gs_ok = state.Good() && state.Size() == slot.gs.size && g_gs_renderer->VramVerified();
 		if (proof)
 			proof->gs = reg.Replaced() && (frame != 0 || vram.Replaced());
 	});
@@ -417,6 +433,14 @@ void RollbackSnapshots::ReportMetrics() const
 	if (m_position.count)
 		m_position.Report("replay_reposition");
 	RollbackRAM::Report();
+	if (MTGS::IsOpen())
+	{
+		MTGS::RunOnGSThread([]() {
+			if (g_gs_renderer)
+				g_gs_renderer->ReportVramMetrics();
+		});
+		MTGS::WaitGS(false);
+	}
 }
 
 void RollbackSnapshots::ReportProof(u32 frames) const

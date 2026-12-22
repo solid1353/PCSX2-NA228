@@ -1183,6 +1183,8 @@ static bool vtlb_SetVirtualPage(u32 vaddr, const VTLBVirtual& entry)
 	if (changed && RollbackRAM::tracking)
 		RollbackRAM::BeforeRemap(vaddr >> VTLB_PAGE_BITS);
 	slot = entry;
+	if (changed)
+		RollbackRAM::OnMapChanged();
 	return changed;
 }
 

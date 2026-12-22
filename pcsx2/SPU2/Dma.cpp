@@ -8,6 +8,7 @@
 #include "R3000A.h"
 #include "IopHw.h"
 #include "Config.h"
+#include "RollbackRAM.h"
 
 static constexpr int CYCLES_PER_WORD = 24;
 
@@ -120,7 +121,11 @@ void V_Core::AutoDMAReadBuffer(int mode) //mode: 0= split stereo; 1 = do not spl
 	if (mode)
 	{
 		if (DMAPtr != nullptr)
-			memcpy(GetMemPtr(0x2000 + (Index << 10) + spos), DMAPtr + InputDataProgress, size);
+		{
+			const u32 spu_addr = 0x2000 + (Index << 10) + spos;
+			memcpy(GetMemPtr(spu_addr), DMAPtr + InputDataProgress, size);
+			RollbackRAM::MarkSpu2Bytes(spu_addr * sizeof(s16), size);
+		}
 		MADR += size;
 		InputDataLeft -= 0x200;
 		InputDataProgress += 0x200;
@@ -135,7 +140,11 @@ void V_Core::AutoDMAReadBuffer(int mode) //mode: 0= split stereo; 1 = do not spl
 				spos &= ~0x200;
 
 			if (DMAPtr != nullptr)
-				memcpy(GetMemPtr(0x2000 + (Index << 10) + spos), DMAPtr + InputDataProgress, 0x200);
+			{
+				const u32 spu_addr = 0x2000 + (Index << 10) + spos;
+				memcpy(GetMemPtr(spu_addr), DMAPtr + InputDataProgress, 0x200);
+				RollbackRAM::MarkSpu2Bytes(spu_addr * sizeof(s16), 0x200);
+			}
 			InputDataTransferred += 0x200;
 			InputDataLeft -= 0x100;
 			InputDataProgress += 0x100;
@@ -278,6 +287,7 @@ void V_Core::FinishDMAwrite()
 
 	const u32 buff1size = (buff1end - ActiveTSA);
 	memcpy(GetMemPtr(ActiveTSA), DMAPtr, buff1size * 2);
+	RollbackRAM::MarkSpu2Bytes(ActiveTSA * sizeof(s16), buff1size * 2);
 
 	u32 TDA;
 
@@ -299,6 +309,7 @@ void V_Core::FinishDMAwrite()
 		// Emulation Grayarea: Should addresses wrap around to zero, or wrap around to
 		// 0x2800?  Hard to know for sure (almost no games depend on this)
 		memcpy(GetMemPtr(0), DMAPtr, buff2end * 2);
+		RollbackRAM::MarkSpu2Bytes(0, buff2end * 2);
 		TDA = (buff2end) & 0xfffff;
 
 		// Flag interrupt?  If IRQA occurs between start and dest, flag it.
@@ -372,6 +383,7 @@ void V_Core::FinishDMAread()
 
 	const u32 buff1size = (buff1end - ActiveTSA);
 	memcpy(DMARPtr, GetMemPtr(ActiveTSA), buff1size * 2);
+	RollbackRAM::MarkIop(DMARPtr, buff1size * 2);
 	// Note on TSA's position after our copy finishes:
 	// IRQA should be measured by the end of the writepos+0x20.  But the TDA
 	// should be written back at the precise endpoint of the xfer.
@@ -389,6 +401,7 @@ void V_Core::FinishDMAread()
 		// second branch needs cleared:
 		// It starts at the beginning of memory and moves forward to buff2end
 		memcpy(DMARPtr, GetMemPtr(0), buff2end * 2);
+		RollbackRAM::MarkIop(DMARPtr, buff2end * 2);
 
 		TDA = (buff2end) & 0xfffff;
 

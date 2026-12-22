@@ -1054,6 +1054,7 @@ bool GSRendererSW::GetScanlineGlobalData(SharedData* data)
 	const GS_PRIM_CLASS primclass = m_vt.m_primclass;
 
 	gd.vm = m_mem.m_vm8;
+	InvalidateVram();
 
 	gd.fbo = context->offset.fb;
 	gd.zbo = context->offset.zb;

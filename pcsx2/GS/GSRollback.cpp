@@ -4,6 +4,9 @@
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "RollbackState.h"
 
+#include "common/Console.h"
+
+#include <algorithm>
 #include <cstring>
 
 void DigestGraphics(StateDigest& digest)
@@ -36,15 +39,183 @@ void GSClut::TransferRollbackState(RollbackState& state)
 	}
 }
 
-void GSState::TransferRollbackState(RollbackState& state)
+void GSState::StartVramTracking(bool audit)
+{
+	m_vram_tracking = true;
+	m_vram_audit = audit;
+	m_vram_known = 0;
+	m_vram_bases = {};
+	m_vram_capture_stats = {};
+	m_vram_stats = {};
+	std::memset(m_vram_dirty_slots, 0xff, sizeof(m_vram_dirty_slots));
+	std::memset(m_vram_solid_valid, 0, sizeof(m_vram_solid_valid));
+}
+
+void GSState::StopVramTracking()
+{
+	m_vram_tracking = false;
+	m_vram_audit = false;
+	m_vram_known = 0;
+	m_vram_bases = {};
+	std::memset(m_vram_solid_valid, 0, sizeof(m_vram_solid_valid));
+}
+
+void GSState::InvalidateVram()
+{
+	if (!m_vram_tracking)
+		return;
+	m_vram_stats.unknown++;
+	m_vram_known = 0;
+	std::memset(m_vram_dirty_slots, 0xff, sizeof(m_vram_dirty_slots));
+	std::memset(m_vram_solid_valid, 0, sizeof(m_vram_solid_valid));
+}
+
+void GSState::MarkVramPage(u32 page)
+{
+	if (!m_vram_tracking)
+		return;
+	const u32 p = page & (GS_MAX_PAGES - 1u);
+	m_vram_dirty_slots[p] = 0xff;
+	m_vram_solid_valid[p] = 0;
+}
+
+bool GSState::TrySkipSolidVramPage(u32 page, u32 mask, u32 value) const
+{
+	if (!m_vram_tracking)
+		return false;
+	const u32 p = page & (GS_MAX_PAGES - 1u);
+	return m_vram_solid_valid[p] && (m_vram_solid_value[p] & ~mask) == (value & ~mask);
+}
+
+void GSState::MarkVramPageSolid(u32 page, u32 mask, u32 value)
+{
+	if (!m_vram_tracking)
+		return;
+	const u32 p = page & (GS_MAX_PAGES - 1u);
+	m_vram_dirty_slots[p] = 0xff;
+	if (mask == 0)
+	{
+		m_vram_solid_valid[p] = 1;
+		m_vram_solid_value[p] = value;
+	}
+	else if (m_vram_solid_valid[p])
+	{
+		m_vram_solid_value[p] = (m_vram_solid_value[p] & mask) | (value & ~mask);
+	}
+}
+
+void GSState::MarkVramPages(const GSOffset& off, const GSVector4i& r)
+{
+	if (!m_vram_tracking || r.rempty())
+		return;
+	if (r.left < 0 || r.top < 0)
+	{
+		InvalidateVram();
+		return;
+	}
+	off.loopPages(r, [this](u32 page) {
+		m_vram_dirty_slots[page] = 0xff;
+		m_vram_solid_valid[page] = 0;
+	});
+}
+
+void GSState::MarkVramBlit(const GIFRegBITBLTBUF& blit, const GSVector4i& r)
+{
+	if (!m_vram_tracking || r.rempty())
+		return;
+	MarkVramPages(m_mem.GetOffset(blit.DBP, blit.DBW, blit.DPSM), r);
+}
+
+bool GSState::VramVerified() const
+{
+	return m_vram_stats.missed == 0 && m_vram_capture_stats.missed == 0;
+}
+
+void GSState::ReportVramMetrics() const
+{
+	Console.WriteLnFmt("Netplay GS VRAM tracker: restores={} audited={} pages={} audited_pages={} marked={} changed={} missed={} unknown={} fallback={}",
+		m_vram_stats.restores, m_vram_stats.audited, m_vram_stats.pages, m_vram_stats.audited_pages,
+		m_vram_stats.marked, m_vram_stats.changed, m_vram_stats.missed, m_vram_stats.unknown, m_vram_stats.fallback);
+	Console.WriteLnFmt("Netplay GS VRAM capture: captures={} seeded={} incremental={} fallback={} pages={} copied={} skipped={} audited={} missed={}",
+		m_vram_capture_stats.captures, m_vram_capture_stats.seeded, m_vram_capture_stats.incremental, m_vram_capture_stats.fallback,
+		m_vram_capture_stats.pages, m_vram_capture_stats.copied, m_vram_capture_stats.skipped,
+		m_vram_capture_stats.audited, m_vram_capture_stats.missed);
+}
+
+void GSState::TransferRollbackState(RollbackState& state, u32 slot_index, u32 frame)
 {
 	FinishRasterWork();
 	state.Part("gs_priv", m_regs, sizeof(*m_regs));
 	state.Part("gs_paths", m_path, sizeof(m_path));
 
 	state.Begin("gs_vram");
+	const u8 bit = static_cast<u8>(1u << (slot_index & 7u));
 	if (!state.Restoring())
-		state.Add(m_mem.m_vm8, GSLocalMemory::m_vmsize);
+	{
+		if (state.Digest())
+		{
+			state.Add(m_mem.m_vm8, GSLocalMemory::m_vmsize);
+		}
+		else if (u8* saved = state.Take(GSLocalMemory::m_vmsize))
+		{
+			const u8* const previous = m_vram_bases[slot_index & 7u];
+			u32 copied = 0;
+			if (m_vram_tracking && (m_vram_known & bit) && saved == previous)
+			{
+				m_vram_capture_stats.incremental++;
+				for (u32 p = 0; p < GS_MAX_PAGES;)
+				{
+					if (!(m_vram_dirty_slots[p] & bit))
+					{
+						p++;
+						continue;
+					}
+					const u32 first = p++;
+					while (p < GS_MAX_PAGES && (m_vram_dirty_slots[p] & bit))
+						p++;
+					const u32 offset = first * GS_PAGE_SIZE;
+					std::memcpy(saved + offset, m_mem.m_vm8 + offset, (p - first) * GS_PAGE_SIZE);
+					copied += p - first;
+				}
+			}
+			else
+			{
+				if (m_vram_tracking && !previous)
+					m_vram_capture_stats.seeded++;
+				else
+					m_vram_capture_stats.fallback++;
+				std::memcpy(saved, m_mem.m_vm8, GSLocalMemory::m_vmsize);
+				copied = GS_MAX_PAGES;
+			}
+
+			m_vram_bases[slot_index & 7u] = saved;
+			if (m_vram_tracking)
+			{
+				for (u32 p = 0; p < GS_MAX_PAGES; p++)
+					m_vram_dirty_slots[p] &= ~bit;
+				m_vram_known |= bit;
+			}
+			m_vram_capture_stats.captures++;
+			m_vram_capture_stats.pages += GS_MAX_PAGES;
+			m_vram_capture_stats.copied += copied;
+			m_vram_capture_stats.skipped += GS_MAX_PAGES - copied;
+
+			if (m_vram_audit)
+			{
+				m_vram_capture_stats.audited++;
+				if (std::memcmp(saved, m_mem.m_vm8, GSLocalMemory::m_vmsize) != 0)
+				{
+					m_vram_capture_stats.missed++;
+					m_vram_known &= static_cast<u8>(~bit);
+					const auto mismatch = std::mismatch(saved, saved + GSLocalMemory::m_vmsize, m_mem.m_vm8);
+					const u32 offset = static_cast<u32>(mismatch.first - saved);
+					Console.ErrorFmt("Netplay GS VRAM capture: difference frame={} slot={} page={} offset=0x{:08x}",
+						frame, slot_index, offset / GS_PAGE_SIZE, offset);
+					ReportVramMetrics();
+				}
+			}
+		}
+	}
 	else if (const u8* saved = state.Take(GSLocalMemory::m_vmsize))
 	{
 		// A 64x32 PSMCT32 upload covers exactly one page, regardless of the formats of
@@ -52,16 +223,47 @@ void GSState::TransferRollbackState(RollbackState& state)
 		GIFRegBITBLTBUF blit = {};
 		blit.DBW = 1;
 		blit.DPSM = PSMCT32;
+		const bool known = m_vram_tracking && (m_vram_known & bit);
+		m_vram_stats.restores++;
+		m_vram_stats.fallback += !known;
+		m_vram_stats.audited += m_vram_audit;
+		m_vram_stats.pages += GS_MAX_PAGES;
 		for (u32 page = 0; page < GS_MAX_PAGES; page++)
 		{
+			const bool marked = known && (m_vram_dirty_slots[page] & bit);
 			const u32 offset = page * GS_PAGE_SIZE;
 			u8* live = m_mem.m_vm8 + offset;
-			if (std::memcmp(live, saved + offset, GS_PAGE_SIZE) == 0)
+			if (known && !marked)
+			{
+				if (m_vram_audit)
+				{
+					m_vram_stats.audited_pages++;
+					if (std::memcmp(live, saved + offset, GS_PAGE_SIZE) != 0)
+					{
+						m_vram_stats.missed++;
+						if (m_vram_stats.missed == 1)
+							Console.ErrorFmt("Netplay GS VRAM tracker: unmarked difference frame={} page={} offset=0x{:08x}",
+								frame, page, offset);
+					}
+				}
 				continue;
-			blit.DBP = page * GS_BLOCKS_PER_PAGE;
-			InvalidateVideoMem(blit, GSVector4i(0, 0, 64, 32));
-			std::memcpy(live, saved + offset, GS_PAGE_SIZE);
+			}
+			m_vram_stats.marked += marked;
+			if (std::memcmp(live, saved + offset, GS_PAGE_SIZE) != 0)
+			{
+				m_vram_stats.changed++;
+				blit.DBP = page * GS_BLOCKS_PER_PAGE;
+				InvalidateVideoMem(blit, GSVector4i(0, 0, 64, 32));
+				std::memcpy(live, saved + offset, GS_PAGE_SIZE);
+				m_vram_dirty_slots[page] = 0xff;
+				m_vram_solid_valid[page] = 0;
+			}
+			m_vram_dirty_slots[page] &= ~bit;
 		}
+		if (m_vram_tracking)
+			m_vram_known |= bit;
+		if (m_vram_stats.missed)
+			ReportVramMetrics();
 	}
 	m_mem.m_clut.TransferRollbackState(state);
 

@@ -85,7 +85,6 @@ static void RestoreIopRam(u8* ram, const u8* saved, u32 size)
 	constexpr u32 magic = 0x41e00000;
 	const bool mirrored = size < Ps2MemSize::TotalIopRam;
 	std::array<u32, Ps2MemSize::TotalIopRam / page> dirty;
-	size_t count = 0;
 	std::vector<IopRestoreRange> ranges;
 
 	const auto word = [](const u8* data, u32 offset) {
@@ -105,11 +104,10 @@ static void RestoreIopRam(u8* ram, const u8* saved, u32 size)
 			ranges.push_back({std::max(start, size) - size, end - size});
 	};
 
-	for (u32 offset = 0; offset < size; offset += page)
+	const size_t count = RollbackRAM::CollectRestoreIopPages(saved, dirty.data());
+	for (size_t i = 0; i < count; i++)
 	{
-		if (std::memcmp(ram + offset, saved + offset, page) == 0)
-			continue;
-		dirty[count++] = offset;
+		const u32 offset = dirty[i];
 		const u32 end = offset + page;
 		u32 run = end;
 		for (u32 w = offset; w < end; w += 4)
@@ -161,10 +159,15 @@ static void TransferRAM(RollbackState& state, bool ee)
 	state.Begin(ee ? "ee_ram" : "iop_ram");
 	if (!state.Restoring())
 	{
-		if (!ee || state.Digest())
+		if (state.Digest())
 			state.Add(ram, size);
 		else if (u8* saved = state.Take(size))
-			RollbackRAM::Capture(saved);
+		{
+			if (ee)
+				RollbackRAM::Capture(saved);
+			else
+				RollbackRAM::CaptureIop(saved);
+		}
 		return;
 	}
 
@@ -178,12 +181,10 @@ static void TransferRAM(RollbackState& state, bool ee)
 		return RestoreIopRam(ram, saved, size);
 #endif
 	constexpr u32 page = 4096;
-	for (u32 offset = 0; offset < size; offset += page)
-	{
-		if (std::memcmp(ram + offset, saved + offset, page) == 0)
-			continue;
-		std::memcpy(ram + offset, saved + offset, page);
-	}
+	std::array<u32, Ps2MemSize::TotalIopRam / page> dirty;
+	const size_t count = RollbackRAM::CollectRestoreIopPages(saved, dirty.data());
+	for (size_t i = 0; i < count; i++)
+		std::memcpy(ram + dirty[i], saved + dirty[i], page);
 }
 
 static void TransferTLB(RollbackState& state)
@@ -322,7 +323,18 @@ void TransferConsole(RollbackState& state)
 		state.Part("vu1_data", vuRegs[1].Mem, VU1_MEMSIZE);
 		state.Part("vu1_code", vuRegs[1].Micro, VU1_PROGSIZE);
 	}
-	state.Part("spu2_ram", _spu2mem, sizeof(_spu2mem));
+	state.Begin("spu2_ram");
+	if (!state.Restoring())
+	{
+		if (state.Digest())
+			state.Add(_spu2mem, sizeof(_spu2mem));
+		else if (u8* saved = state.Take(sizeof(_spu2mem)))
+			RollbackRAM::CaptureSpu2(saved);
+	}
+	else if (const u8* saved = state.Take(sizeof(_spu2mem)))
+	{
+		RollbackRAM::RestoreSpu2(saved);
+	}
 	state.Part("spu2_regs", spu2regs, sizeof(spu2regs));
 
 	// Both recompilers decode into .code and write it before interpreter fallbacks.
@@ -536,11 +548,30 @@ void TransferConsole(RollbackState& state)
 	spu2StateIrqDMA(state);
 
 	// Decoded samples can still be in use after their cache entry was invalidated.
-	// Discard the cache keys before putting those active samples back through SBuffer.
+	// RestoreSpu2 already invalidates cache entries for every restored SPU2 page;
+	// also discard the cache key of each voice's active block before putting those
+	// samples back through SBuffer.
 	if (state.Restoring())
 	{
-		for (PcmCacheEntry& entry : pcm_cache_data)
-			entry.Validated = false;
+		if (!RollbackRAM::tracking)
+		{
+			for (PcmCacheEntry& entry : pcm_cache_data)
+				entry.Validated = false;
+		}
+		else
+		{
+			const uptr cache_base = reinterpret_cast<uptr>(pcm_cache_data);
+			const uptr cache_end = cache_base + sizeof(pcm_cache_data);
+			for (const V_Core& core : Cores)
+			{
+				for (const V_Voice& voice : core.Voices)
+				{
+					const uptr ptr = reinterpret_cast<uptr>(voice.SBuffer);
+					if (ptr >= cache_base && ptr < cache_end)
+						pcm_cache_data[(ptr - cache_base) / sizeof(PcmCacheEntry)].Validated = false;
+				}
+			}
+		}
 	}
 	state.Begin("spu2_voice_blocks");
 	for (V_Core& core : Cores)

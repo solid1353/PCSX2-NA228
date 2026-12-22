@@ -20,6 +20,7 @@
 #include "IopHw.h"
 #include "IopDma.h"
 #include "VMManager.h"
+#include "RollbackRAM.h"
 #include "RollbackState.h"
 
 #include "common/BitUtils.h"
@@ -1120,6 +1121,8 @@ static void mechaDecryptBytes(u32 madr, int size)
 	const int doShift = (cdvd.decSet) & 2;
 
 	u8* curval = iopPhysMem(madr);
+	if (size > 0)
+		RollbackRAM::MarkIopBytes(madr, static_cast<size_t>(size));
 	for (int i = 0; i < size; ++i, ++curval)
 	{
 		if (doXor)
@@ -1216,6 +1219,8 @@ int cdvdReadSector()
 	{
 		memcpy(mdest, &cdr.Transfer[0], cdvd.BlockSize);
 	}
+	if (cdvd.BlockSize > 0)
+		RollbackRAM::MarkIopBytes(HW_DMA3_MADR, static_cast<size_t>(cdvd.BlockSize));
 
 	// decrypt sector's bytes
 	if (cdvd.decSet)
@@ -2336,6 +2341,7 @@ static void cdvdWrite04(u8 rt)
 			DevCon.WriteLn("CDGetToc Param[0]=%d, Param[1]=%d", cdvd.NCMDParamBuff[0], cdvd.NCMDParamBuff[1]);
 			//}
 			cdvdGetToc(iopPhysMem(HW_DMA3_MADR));
+			RollbackRAM::MarkIopBytes(HW_DMA3_MADR, 2064);
 			cdvdSetIrq();
 			HW_DMA3_CHCR &= ~0x01000000;
 			psxDmaInterrupt(3);

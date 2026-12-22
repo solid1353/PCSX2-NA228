@@ -17,6 +17,7 @@ extern void Gif_MTGS_Wait(bool isMTVU);
 extern void Gif_FinishIRQ();
 extern bool Gif_HandlerAD(u8* pMem);
 extern void Gif_HandlerAD_MTVU(u8* pMem);
+extern void Gif_ResetUnknownRegWarnings();
 extern void Gif_OnMTVUDeferredFakePacket(u32 count);
 extern void Gif_OnMTVUPath1OnEE();
 extern bool Gif_HandlerAD_Debug(u8* pMem);
@@ -562,6 +563,7 @@ struct Gif_Unit
 		if (!softReset)
 		{
 			lastTranType = GIF_TRANS_INVALID;
+			Gif_ResetUnknownRegWarnings();
 		}
 		//If the VIF has paused waiting for PATH3, recheck it after the reset has occurred (Eragon)
 		if (vif1Regs.stat.VGW)

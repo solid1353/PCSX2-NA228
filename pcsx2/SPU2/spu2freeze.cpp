@@ -4,6 +4,7 @@
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h" // hopefully temporary, until I resolve lClocks depdendency
 #include "IopMem.h"
+#include "RollbackRAM.h"
 
 #include <cstring>
 
@@ -116,6 +117,7 @@ s32 SPU2Savestate::ThawIt(DataBlock& spud)
 	{
 		memcpy(spu2regs, spud.unkregs, sizeof(spud.unkregs));
 		memcpy(_spu2mem, spud.mem, sizeof(spud.mem));
+		RollbackRAM::InvalidateSpu2();
 
 		memcpy(Cores, spud.Cores, sizeof(Cores));
 		memcpy(&Spdif, &spud.Spdif, sizeof(Spdif));

@@ -5,6 +5,7 @@
 #include "USB/qemu-usb/queue.h"
 #include "USB/qemu-usb/USBinternal.h"
 #include "IopMem.h"
+#include "RollbackRAM.h"
 
 #include "common/Console.h"
 
@@ -306,6 +307,7 @@ __fi static int put_dwords(u32 addr, u32* buf, u32 num)
 		return 0;
 
 	std::memcpy(iopMem->Main + addr, buf, num * sizeof(u32));
+	RollbackRAM::MarkIopBytes(addr, num * sizeof(u32));
 	return 1;
 }
 
@@ -316,6 +318,7 @@ __fi static int put_words(u32 addr, u16* buf, u32 num)
 		return 0;
 
 	std::memcpy(iopMem->Main + addr, buf, num * sizeof(u16));
+	RollbackRAM::MarkIopBytes(addr, num * sizeof(u16));
 	return 1;
 }
 
@@ -366,7 +369,10 @@ static int ohci_copy_td(OHCIState* ohci, struct ohci_td* td, uint8_t* buf, u32 l
 		return 1;
 
 	if (write)
+	{
 		std::memcpy(iopMem->Main + ptr, buf, len);
+		RollbackRAM::MarkIopBytes(ptr, len);
+	}
 	else
 		std::memcpy(buf, iopMem->Main + ptr, len);
 
@@ -380,7 +386,10 @@ static int ohci_copy_td(OHCIState* ohci, struct ohci_td* td, uint8_t* buf, u32 l
 		return 1;
 
 	if (write)
+	{
 		std::memcpy(iopMem->Main + ptr, buf, len);
+		RollbackRAM::MarkIopBytes(ptr, len);
+	}
 	else
 		std::memcpy(buf, iopMem->Main + ptr, len);
 
@@ -398,7 +407,10 @@ static int ohci_copy_iso_td(OHCIState* ohci, u32 start_addr, u32 end_addr,
 		return 1;
 
 	if (write)
+	{
 		std::memcpy(iopMem->Main + ptr, buf, len);
+		RollbackRAM::MarkIopBytes(ptr, len);
+	}
 	else
 		std::memcpy(buf, iopMem->Main + ptr, len);
 
@@ -412,7 +424,10 @@ static int ohci_copy_iso_td(OHCIState* ohci, u32 start_addr, u32 end_addr,
 		return 1;
 
 	if (write)
+	{
 		std::memcpy(iopMem->Main + ptr, buf, len);
+		RollbackRAM::MarkIopBytes(ptr, len);
+	}
 	else
 		std::memcpy(buf, iopMem->Main + ptr, len);
 
@@ -1144,6 +1159,7 @@ void ohci_frame_boundary(void* opaque)
 	/* Increment frame number and take care of endianness. */
 	ohci->frame_number = (ohci->frame_number + 1) & 0xffff;
 	hcca->frame = ohci->frame_number;
+	RollbackRAM::MarkIopBytes(ohci->hcca, sizeof(ohci_hcca));
 
 	if (ohci->done_count == 0 && !(ohci->intr_status & OHCI_INTR_WD))
 	{

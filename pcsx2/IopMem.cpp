@@ -8,6 +8,7 @@
 #include "SPU2/spu2.h"
 #include "DEV9/DEV9.h"
 #include "IopHw.h"
+#include "RollbackRAM.h"
 
 uptr *psxMemWLUT = nullptr;
 const uptr *psxMemRLUT = nullptr;
@@ -44,6 +45,7 @@ void iopMemReset()
 	DbgCon.WriteLn("IOP resetting main memory...");
 
 	memset(psxMemWLUT, 0, 0x2000 * sizeof(uptr) * 2); // clears both allocations, RLUT and WLUT
+	RollbackRAM::InvalidateIop();
 
 	// Trick!  We're accessing RLUT here through WLUT, since it's the non-const pointer.
 	// So the ones with a 0x2000 prefixed are RLUT tables.
@@ -284,7 +286,9 @@ void iopMemWrite8(u32 mem, u8 value)
 		u8* p = (u8 *)(psxMemWLUT[mem >> 16]);
 		if (p != NULL && !(psxRegs.CP0.n.Status & 0x10000) )
 		{
-			*(u8  *)(p + (mem & 0xffff)) = value;
+			u8* const dst = p + (mem & 0xffff);
+			*dst = value;
+			RollbackRAM::MarkIop(dst, sizeof(value));
 			psxCpu->Clear(mem&~3, 1);
 		}
 		else
@@ -327,7 +331,9 @@ void iopMemWrite16(u32 mem, u16 value)
 		if (p != NULL && !(psxRegs.CP0.n.Status & 0x10000) )
 		{
 			if( t==0x1D00 ) Console.WriteLn("sw16 [0x%08X]=0x%08X", mem, value);
-			*(u16 *)(p + (mem & 0xffff)) = value;
+			u8* const dst = p + (mem & 0xffff);
+			*(u16 *)dst = value;
+			RollbackRAM::MarkIop(dst, sizeof(value));
 			psxCpu->Clear(mem&~3, 1);
 		}
 		else
@@ -400,7 +406,9 @@ void iopMemWrite32(u32 mem, u32 value)
 		u8* p = (u8 *)(psxMemWLUT[mem >> 16]);
 		if( p != NULL && !(psxRegs.CP0.n.Status & 0x10000) )
 		{
-			*(u32 *)(p + (mem & 0xffff)) = value;
+			u8* const dst = p + (mem & 0xffff);
+			*(u32 *)dst = value;
+			RollbackRAM::MarkIop(dst, sizeof(value));
 			psxCpu->Clear(mem&~3, 1);
 		}
 		else
@@ -521,6 +529,7 @@ bool iopMemSafeWriteBytes(u32 mem, const void* src, u32 size)
 
 		const u32 remaining_in_page = std::min(0x1000 - (mem & 0xfff), static_cast<u32>(sptr_end - sptr));
 		std::memcpy(dst, sptr, remaining_in_page);
+		RollbackRAM::MarkIop(dst, remaining_in_page);
 		sptr += remaining_in_page;
 		mem += remaining_in_page;
 	}

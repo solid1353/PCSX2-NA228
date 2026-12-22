@@ -82,13 +82,19 @@ void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
 
 	RollbackSlot& slot = m_rollback_slots[slot_index];
 	std::vector<GSTexture*> reusable;
-	reusable.reserve(slot.targets.size());
+	reusable.reserve(slot.targets.size() + slot.pooled_textures.size());
 	for (RollbackTargetEntry& old_entry : slot.targets)
 	{
 		if (old_entry.texture)
 			reusable.push_back(old_entry.texture);
 	}
 	slot.targets.clear();
+	for (GSTexture* pooled : slot.pooled_textures)
+	{
+		if (pooled)
+			reusable.push_back(pooled);
+	}
+	slot.pooled_textures.clear();
 	slot.valid = false;
 
 	auto acquire_texture = [&reusable](int type, const GSTexture* src) -> GSTexture* {
@@ -106,7 +112,7 @@ void GSTextureCache::CaptureRollbackTargets(u32 slot_index)
 			}
 		}
 		const GSTexture::Usage usage = depth ? g_gs_device->GetDepthStencilUsage() : GSTexture::FeedbackTarget;
-		return g_gs_device->FetchSurface(usage, w, h, 1, fmt, false, false);
+		return g_gs_device->FetchSurface(usage, w, h, 1, fmt, false, true);
 	};
 
 	for (int type = 0; type < 2; type++)
@@ -310,10 +316,11 @@ void GSTextureCache::InvalidateRollbackTargets(u32 slot_index)
 		return;
 
 	RollbackSlot& slot = m_rollback_slots[slot_index];
+	slot.pooled_textures.reserve(slot.pooled_textures.size() + slot.targets.size());
 	for (RollbackTargetEntry& entry : slot.targets)
 	{
 		if (entry.texture)
-			g_gs_device->Recycle(entry.texture);
+			slot.pooled_textures.push_back(entry.texture);
 	}
 	slot.targets.clear();
 	slot.valid = false;
@@ -329,6 +336,12 @@ void GSTextureCache::ClearRollbackTargets()
 				g_gs_device->Recycle(entry.texture);
 		}
 		slot.targets.clear();
+		for (GSTexture* pooled : slot.pooled_textures)
+		{
+			if (pooled)
+				g_gs_device->Recycle(pooled);
+		}
+		slot.pooled_textures.clear();
 		slot.valid = false;
 	}
 	m_rollback_slots.clear();
@@ -7707,12 +7720,14 @@ void GSTextureCache::Read(Target* t, const GSVector4i& r)
 		case PSMCT24:
 		case PSMZ24:
 			g_gs_renderer->m_mem.WritePixel32(bits, pitch, off, r, write_mask);
+			g_gs_renderer->MarkVramPages(off, r);
 			break;
 		case PSMCT16:
 		case PSMCT16S:
 		case PSMZ16:
 		case PSMZ16S:
 			g_gs_renderer->m_mem.WritePixel16(bits, pitch, off, r);
+			g_gs_renderer->MarkVramPages(off, r);
 			break;
 
 		default:
@@ -7741,6 +7756,7 @@ void GSTextureCache::Read(Source* t, const GSVector4i& r)
 		const GSOffset off = g_gs_renderer->m_mem.GetOffset(t->m_TEX0.TBP0, t->m_TEX0.TBW, t->m_TEX0.PSM);
 		g_gs_renderer->m_mem.WritePixel32(
 			const_cast<u8*>(m_color_download_texture->GetMapPointer()), m_color_download_texture->GetMapPitch(), off, r);
+		g_gs_renderer->MarkVramPages(off, r);
 		m_color_download_texture->Unmap();
 	}
 }

@@ -160,6 +160,7 @@ void GSState::Reset(bool hardware_reset)
 
 	m_env.Reset();
 	m_mem.m_clut.Reset();
+	InvalidateVram();
 
 	PRIM = &m_env.PRIM;
 
@@ -2430,6 +2431,10 @@ void GSState::FlushWrite()
 	const GSLocalMemory::writeImage wi = GSLocalMemory::m_psm[m_env.BITBLTBUF.DPSM].wi;
 
 	wi(m_mem, m_tr.x, m_tr.y, &m_tr.buff[m_tr.start], len, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
+	if (m_env.BITBLTBUF.DPSM != m_tr.m_blit.DPSM)
+		InvalidateVram();
+	else
+		MarkVramBlit(m_tr.m_blit, m_tr.rect);
 
 	m_tr.start += len;
 
@@ -2950,6 +2955,7 @@ void GSState::Write(const u8* mem, int len)
 			InvalidateVideoMem(blit, r);
 
 			psm.wi(m_mem, m_tr.x, m_tr.y, mem, m_tr.total, blit, m_tr.m_pos, m_tr.m_reg);
+			MarkVramBlit(blit, r);
 
 			m_tr.start = m_tr.end = m_tr.total;
 
@@ -3120,6 +3126,7 @@ void GSState::Move()
 	r.top = m_env.TRXPOS.DSAY;
 	r.right = r.left + m_env.TRXREG.RRW;
 	r.bottom = r.top + m_env.TRXREG.RRH;
+	MarkVramPages(dpo, r);
 
 	s_last_transfer_draw_n = s_n;
 	// Store the transfer for preloading new RT's.
@@ -3799,6 +3806,7 @@ int GSState::Defrost(const freezeData* fd)
 	}
 
 	ReadState(m_mem.m_vm8, data, m_mem.m_vmsize);
+	InvalidateVram();
 
 	for (GIFPath& path : m_path)
 	{
