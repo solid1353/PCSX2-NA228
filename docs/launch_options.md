@@ -117,12 +117,10 @@ The desktop app can pass `-netplay-room-timing <minimum>,<cap>` alongside
 Supply one pair without spaces, for example `0,5` (the default). Minimum input
 delay ranges from 0 to 8 frames and the rollback limit from 1 to 8 frames.
 
-The host measures 20 round trips and sends the 90th percentile rounded to
-milliseconds. Both peers round that one-way trip up to a whole frame at
-59.94 Hz. Rollback covers up to `cap - 1` frames of that trip, leaving one
-frame in reserve. The remaining frames become input delay, bounded by the
-minimum and 8. Both peers must agree on the resulting delay and cap before
-boot. Later ping changes do not adjust them.
+Before boot, both peers [agree on the input delay and rollback limit](../pcsx2/Netplay.cpp).
+The delay can exceed the supplied minimum to keep late inputs within the
+rollback window. It stays fixed for the match so ping spikes cannot change
+the timing of a move.
 
 The development overrides `-netplay-delay` and `-netplay-rollback` select
 fixed timing instead (defaults 2 and 5 for omitted values). They cannot be
