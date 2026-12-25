@@ -364,10 +364,9 @@ void VMManager::ResetResumeTimestamp()
 void VMManager::SetState(VMState state)
 {
 	// Some state transitions aren't valid.
-	const VMState old_state = s_state.load(std::memory_order_acquire);
 	pxAssert(state != VMState::Initializing && state != VMState::Shutdown);
 	SetTimerResolutionIncreased(state == VMState::Running);
-	s_state.store(state, std::memory_order_release);
+	const VMState old_state = s_state.exchange(state, std::memory_order_acq_rel);
 
 	if (state != VMState::Stopping && (state == VMState::Paused || old_state == VMState::Paused))
 	{
@@ -416,6 +415,7 @@ void VMManager::SetState(VMState state)
 	else if (state == VMState::Stopping && old_state == VMState::Running)
 	{
 		// If stopping, break execution as soon as possible.
+		AccumulateSessionPlaytime();
 		Cpu->ExitExecution();
 	}
 }
@@ -1987,7 +1987,9 @@ void VMManager::ShutdownImpl(bool save_resume_state, bool restarting)
 {
 	// we'll probably already be stopping (this is how Qt calls shutdown),
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
-	s_state.store(VMState::Stopping, std::memory_order_release);
+	const VMState old_state = s_state.exchange(VMState::Stopping, std::memory_order_acq_rel);
+	if (old_state == VMState::Running)
+		AccumulateSessionPlaytime();
 	ResetFrameAdvanceHotkeyState();
 	PINEServer::AgentControl::OnVMShutdown();
 	PINEServer::ReplayAnalysis::OnVMShutdown();
