@@ -1,17 +1,22 @@
 # Recorded match timings
 
-A live recording has a local `<recording>.timing` file on each peer. It covers
-every new input send, including short ticks and unconfirmed play at shutdown.
+Each peer stores its own [diagnostic files](../pcsx2/NetplayFiles.h). The
+app supplies the same immutable starting state for recording, playback and
+video export. PCSX2 checks it against the replay identity before boot.
+Standalone recordings carry their own state when one is needed.
+
+The timing file covers every new input send, including short ticks and
+unconfirmed play at shutdown.
 No duration threshold selects records. No pad values, names, addresses, room
 codes or pairing identifiers are stored. Match the peers by their recordings
 and compare frame numbers, because their clock origins are unrelated.
 
 ## Match summary
 
-Each peer in an app-launched live match with a recording path writes
-`<recording>.metrics.json` locally when the match ends, including a handled
+Each peer in an app-launched live match with a recording path writes a
+[local summary](../pcsx2/NetplayMetrics.cpp) at the end, including a handled
 disconnect or desync. The app can suppress this file with `EnableMetrics=false`
-in `[Netplay]`. This leaves the separate binary timing file unchanged.
+in `[Netplay]`. This leaves the local binary traces unchanged.
 A forced exit or failure before play starts can leave no summary.
 
 The app reads the following fields from version 1.
@@ -27,13 +32,33 @@ The app reads the following fields from version 1.
   ping contributes at most one reply to `ping_samples`, `ping_median_ms` and
   `ping_peak_ms`. `jitter_ms` is the mean absolute difference between successive
   round trips in reply order. An unavailable measurement is JSON null.
-- `end_reason` distinguishes local shutdown (`stopped`, `left`), loss of the
-  connection (`connection_broke`), timeout (`stopped_responding`), desync
-  (`out_of_sync`), rollback failure (`rollback_failed`) and `other`. A timeout
-  alone does not establish why the peer went silent.
+- A received leave distinguishes a peer departure from a local exit.
+  A timeout alone cannot establish why the peer went silent.
+- A failed check records both hashes and this peer's cycles and block hashes.
+  Compare peers at the same check boundary. The first detected difference
+  can occur after the simulation first diverged.
 - `renderer` and `resolution_scale` describe the final active graphics
   configuration. Optional `cpu` and `gpu` labels identify the processor and
   active graphics device models. Unrecognized labels are omitted.
+
+## Match folder network trace
+
+Use the [trace layout](../pcsx2/NetplayTrace.cpp) and
+[event kinds](../pcsx2/NetplayTrace.h). Sort by tick within one peer's trace.
+The clock matches that peer's timing file. Before play the frame is unset
+(all bits set). A forced exit can leave a partial row and unfinished drop count.
+
+[Packet events](../pcsx2/Netplay.cpp) distinguish transport arrival from
+processing on the emulation thread. Input ranges overlap on retransmission.
+Acknowledgements identify the first missing frame. A gap between arrivals
+alone cannot distinguish loss, a delayed sender or local scheduling.
+Controller activity records timing only, without button or axis information.
+
+Correction costs split restoration (including anchor reconstruction) from
+the rerun, both in microseconds including interleaved jobs. Memory samples
+use KiB in the trace and bytes in the summary. Process memory is sampled
+resident size. Graphics memory tracks texture allocations observed at VSync,
+excluding driver overhead. Peaks can miss allocations between samples.
 
 ## Reading version 1
 

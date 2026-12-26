@@ -266,6 +266,7 @@
     <ClCompile Include="Netplay.cpp" />
     <ClCompile Include="NetplayChat.cpp" />
     <ClCompile Include="NetplayMetrics.cpp" />
+    <ClCompile Include="NetplayTrace.cpp" />
     <ClCompile Include="NetplayTiming.cpp" />
     <ClCompile Include="WaitingRoom.cpp" />
     <ClCompile Include="INISettingsInterface.cpp" />
@@ -733,7 +734,9 @@
     <ClInclude Include="NA228Widescreen.h" />
     <ClInclude Include="Netplay.h" />
     <ClInclude Include="NetplayChat.h" />
+    <ClInclude Include="NetplayFiles.h" />
     <ClInclude Include="NetplayMetrics.h" />
+    <ClInclude Include="NetplayTrace.h" />
     <ClInclude Include="NetplayTiming.h" />
     <ClInclude Include="WaitingRoom.h" />
     <ClInclude Include="INISettingsInterface.h" />

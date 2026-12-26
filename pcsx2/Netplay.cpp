@@ -3,8 +3,10 @@
 
 #include "Netplay.h"
 #include "NetplayChat.h"
+#include "NetplayFiles.h"
 #include "NetplayMetrics.h"
 #include "NetplayTiming.h"
+#include "NetplayTrace.h"
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
 #include "CDVD/CDVDcommon.h"
@@ -51,7 +53,9 @@
 #define XXH_INLINE_ALL 1
 #include <xxhash.h>
 
+#ifndef JUICE_STATIC
 #define JUICE_STATIC
+#endif
 #include <juice/juice.h>
 
 #include <algorithm>
@@ -303,6 +307,7 @@ namespace Netplay
 	// This PC's identity line, set before matchmaking starts.
 	static std::string s_identity;
 	static PreMatchPingEstimator s_prematch_ping;
+	static std::optional<u32> s_previous_rtt_us;
 	static LocalSlowdownTracker s_local_slowdown;
 	// A zero Start value is valid (zero ping, zero delay and the default cap).
 	static std::optional<u64> s_start_value;
@@ -624,12 +629,20 @@ namespace Netplay
 		{
 			// Where this PC stood at the check, which the two PCs' logs compare.
 			const std::array<u64, 2>& cycles = s_check_cycles[(frame / CHECK_INTERVAL) % CHECK_RING_SIZE];
+			if (s_live && s_live->metrics && !s_live->metrics->first_failed_check)
+			{
+				const auto& blocks = s_local_blocks[(frame / CHECK_INTERVAL) % CHECK_RING_SIZE];
+				s_live->metrics->first_failed_check = FailedCheck{frame, local.checksum, remote.checksum,
+					cycles, {blocks.begin(), blocks.end()}};
+			}
 			Console.WriteLnFmt("Netplay: VSync {} began at EE cycle {}, IOP cycle {}.", frame, cycles[0], cycles[1]);
 			LogBlocks(fmt::format("at VSync {}", frame), s_local_blocks[(frame / CHECK_INTERVAL) % CHECK_RING_SIZE]);
 			EndAtVSync("out_of_sync", TRANSLATE_NOOP("Netplay", "the two games went out of sync by VSync {}"), frame);
 			return;
 		}
 
+		if (s_live && s_live->metrics)
+			s_live->metrics->last_matched_frame = frame;
 		s_matching_checks++;
 		if (s_matching_checks == 1 || s_matching_checks % CHECKS_PER_LOG == 0)
 			Console.WriteLn(fmt::format("Netplay: both games identical at VSync {} ({} checks so far).", frame, s_matching_checks));
@@ -638,6 +651,7 @@ namespace Netplay
 	// libjuice's callbacks run on its own thread; they record the connection's state and hand packets over.
 	static void OnJuiceStateChanged(juice_agent_t*, juice_state_t state, void*)
 	{
+		Trace::Event(Trace::Kind::Ice, static_cast<u32>(state));
 		s_connected.store(state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED, std::memory_order_release);
 		if (state == JUICE_STATE_FAILED)
 			s_connection_failed.store(true, std::memory_order_release);
@@ -661,6 +675,32 @@ namespace Netplay
 		s_inbox_changed.notify_all();
 	}
 
+	// Keep the trace to the fixed, public fields of known packet headers. Arrival
+	// is measured on the transport thread before any simulated lag or inbox wait.
+	static void TracePacket(const u8* packet, size_t size, Trace::Kind input, Trace::Kind control)
+	{
+		if (size < COMMON_SIZE || Read32(packet) != MAGIC || packet[4] != VERSION)
+			return;
+		switch (static_cast<PacketType>(packet[7]))
+		{
+			case PacketType::Input:
+				if (size >= INPUT_HEADER_SIZE && packet[6] <= MAX_INPUTS_PER_PACKET &&
+					size == INPUT_HEADER_SIZE + packet[6] * sizeof(Input))
+					Trace::Event(input, Read32(packet + 32), Read32(packet + 12), packet[6], Read32(packet + 8));
+				break;
+			case PacketType::Ping:
+			case PacketType::Pong:
+			case PacketType::Start:
+			case PacketType::StartAck:
+			case PacketType::Leave:
+			case PacketType::Ready:
+				Trace::Event(control, packet[7]);
+				break;
+			default:
+				break;
+		}
+	}
+
 	static void OnJuiceReceived(juice_agent_t*, const char* data, size_t size, void*)
 	{
 		// Keep chat out of gameplay's queue, RNG, wakeups and peer progress accounting.
@@ -675,6 +715,7 @@ namespace Netplay
 				NetplayChat::Enqueue(Read32(packet + COMMON_SIZE), {data + header, size - header});
 			return;
 		}
+		TracePacket(packet, size, Trace::Kind::InputReceived, Trace::Kind::Received);
 		{
 			std::lock_guard lock(s_inbox_mutex);
 			// A simulated lag holds the packet, as if it arrived later: it counts from then for everything, the ping too.
@@ -1051,6 +1092,7 @@ namespace Netplay
 		config.cb_state_changed = OnJuiceStateChanged;
 		config.cb_gathering_done = OnJuiceGatheringDone;
 		config.cb_recv = OnJuiceReceived;
+		config.cb_consent = [](juice_consent_event_t event) { Trace::Event(Trace::Kind::Consent, event); };
 		s_agent = juice_create(&config);
 		if (!s_agent)
 		{
@@ -1241,6 +1283,7 @@ namespace Netplay
 			juice_destroy(s_agent);
 			s_agent = nullptr;
 		}
+		Trace::Stop();
 		s_connected.store(false, std::memory_order_release);
 #ifdef _WIN32
 		RestoreNetplayTimerResolution();
@@ -1253,8 +1296,10 @@ namespace Netplay
 
 	static void SendPacket(const u8* packet, size_t size)
 	{
-		if (s_connected.load(std::memory_order_acquire))
-			juice_send(s_agent, reinterpret_cast<const char*>(packet), size);
+		const bool sent = s_connected.load(std::memory_order_acquire) &&
+			juice_send(s_agent, reinterpret_cast<const char*>(packet), size) == JUICE_ERR_SUCCESS;
+		TracePacket(packet, size, sent ? Trace::Kind::InputSent : Trace::Kind::InputFailed,
+			sent ? Trace::Kind::Sent : Trace::Kind::Failed);
 	}
 
 	static void WriteCommon(u8* packet, PacketType type, u32 count = 0)
@@ -1449,6 +1494,7 @@ namespace Netplay
 			relayed ? "through the relay" : "directly", RouteEnd(local.data()), RouteEnd(remote.data()));
 		if (route != s_logged_route)
 		{
+			Trace::Event(Trace::Kind::Route, relayed ? 2 : 1);
 			s_logged_route = route;
 			Console.WriteLnFmt("Netplay: the two PCs talk {}.", route);
 		}
@@ -1480,6 +1526,7 @@ namespace Netplay
 			s_peer_longest_wait = u32(packet[30]) | (u32(packet[31]) << 8);
 		}
 
+		u32 added = 0;
 		const u32 first = Read32(&packet[12]);
 		for (u32 i = 0; i < count; i++)
 		{
@@ -1491,12 +1538,14 @@ namespace Netplay
 			Slot& slot = s_remote[frame % RING_SIZE];
 			if (slot.tag == frame + 1)
 				continue;
+			++added;
 			slot.tag = frame + 1;
 			std::memcpy(slot.input.data(), &packet[INPUT_HEADER_SIZE + i * sizeof(Input)], sizeof(Input));
 		}
 		while (s_remote[s_remote_until % RING_SIZE].tag == s_remote_until + 1)
 			s_remote_until++;
 
+		Trace::Event(Trace::Kind::Processed, s_remote_until, s_peer_until, s_local_until, added);
 		const u32 check_tag = Read32(&packet[16]);
 		if (check_tag != 0 && check_tag - 1 >= s_compared_until)
 		{
@@ -1556,6 +1605,13 @@ namespace Netplay
 				{
 					const double round_trip = std::max(0.0,
 						Common::Timer::ConvertValueToMilliseconds(arrived - value) - Read32(&packet[COMMON_SIZE + 8]) / 1000.0);
+					if (arrived >= value)
+					{
+						const u32 us = static_cast<u32>(std::min(round_trip * 1000.0 + 0.5, double(UINT32_MAX)));
+						const u32 previous = s_previous_rtt_us.value_or(us);
+						Trace::Event(Trace::Kind::Ping, us, std::max(us, previous) - std::min(us, previous), s_phase == Phase::Lobby);
+						s_previous_rtt_us = us;
+					}
 					if (s_phase == Phase::Lobby)
 					{
 						if (s_config.host && arrived >= value)
@@ -1948,6 +2004,7 @@ namespace Netplay
 #ifdef _WIN32
 		EnableNetplayTimerResolution();
 #endif
+		s_previous_rtt_us.reset();
 		s_phase = Phase::Playing;
 
 		std::lock_guard lock(s_room_mutex);
@@ -1992,6 +2049,7 @@ namespace Netplay
 		if (!live.waiting_since)
 			return 0.0;
 		NetplayTiming::WaitEnd();
+		Trace::Event(Trace::Kind::WaitEnd, s_remote_until);
 		const double elapsed = MillisecondsSince(live.waiting_since);
 		live.waiting_since = 0;
 		live.cap_waits++;
@@ -2041,6 +2099,18 @@ namespace Netplay
 			metrics.confirmed = live.confirmed;
 			metrics.checks = live.checks;
 			metrics.matched = s_matching_checks;
+			metrics.peer_left = s_peer_left;
+			metrics.remote_until = s_remote_until;
+			metrics.peer_ack_until = s_peer_until;
+			metrics.local_until = s_local_until;
+			metrics.predicted = live.predicted;
+			metrics.resolved = live.resolved;
+			metrics.wrong = live.wrong;
+			metrics.corrected = live.corrected;
+			metrics.propagated = live.propagated;
+			metrics.cap_waits = live.cap_waits;
+			metrics.cap_wait_ms = live.cap_wait_ms;
+			metrics.max_cap_wait_ms = live.max_cap_wait_ms;
 			metrics.speed_pct = speed;
 			metrics.resimulated = live.core.Repeated();
 			// Timing is recorded only after the entire correction completed.
@@ -2209,11 +2279,10 @@ namespace Netplay
 			Console.ErrorFmt("Netplay: incomplete recording: could not open {}.", s_config.record_path);
 			return;
 		}
-		// A match from a state carries it, where PCSX2's own input recordings keep theirs: a link to the same file
-		// where the file system allows one, else a copy.
-		if (from_state)
+		const MatchFiles files{s_config.record_path};
+		if (from_state && !files.Pooled())
 		{
-			const std::string carried = s_config.record_path + "_SaveState.p2s";
+			const std::string carried = files.State();
 #ifdef _WIN32
 			const auto native = [](const std::string& path) { return std::filesystem::path(StringUtil::UTF8StringToWideString(path)); };
 #else
@@ -2232,7 +2301,7 @@ namespace Netplay
 		recording->setEmulatorVersion();
 		recording->setAuthor(RecordingAuthor());
 		recording->setGameName(s_identity);
-		auto checks = FileSystem::OpenManagedCFile((s_config.record_path + ".sync").c_str(), "wb");
+		auto checks = FileSystem::OpenManagedCFile(files.Checks().c_str(), "wb");
 		std::unique_ptr<NetplayRecording> writer(new (std::nothrow) NetplayRecording);
 		if (!writer || !writer->Start(std::move(recording), std::move(checks)))
 		{
@@ -2296,8 +2365,16 @@ namespace Netplay
 			SetSessionError("replay_unreadable", "the replay could not be read");
 			return;
 		}
-		if (replay->fromSaveState())
-			s_config.state_path = s_config.replay_path + "_SaveState.p2s";
+		const MatchFiles files{s_config.replay_path};
+		if (replay->fromSaveState() && s_config.state_path.empty())
+		{
+			s_config.state_path = files.State();
+			if (s_config.state_path.empty())
+			{
+				SetSessionError("state_unreadable", "the replay needs its starting state");
+				return;
+			}
+		}
 		s_identity = Identity();
 		if (s_identity.empty())
 			return;
@@ -2328,7 +2405,7 @@ namespace Netplay
 		s_replay_checks.clear();
 		s_replay_check_differed = false;
 		s_replay_checks_matched = 0;
-		if (std::FILE* checks = FileSystem::OpenCFile((s_config.replay_path + ".sync").c_str(), "rb"))
+		if (std::FILE* checks = FileSystem::OpenCFile(files.Checks().c_str(), "rb"))
 		{
 			unsigned frame = 0;
 			unsigned long long checksum = 0;
@@ -2820,6 +2897,7 @@ namespace Netplay
 		{
 			s_live->waiting_since = last_send;
 			NetplayTiming::WaitBegin();
+			Trace::Event(Trace::Kind::WaitBegin, s_remote_until);
 		}
 		while (at_cap())
 		{
@@ -2895,6 +2973,7 @@ namespace Netplay
 				Slot& guess = live.guesses[f % live.guesses.size()];
 				if (guess.tag == f + 1)
 				{
+					Trace::Event(Trace::Kind::Resolved, f, guess.input != held);
 					live.resolved++;
 					live.wrong += guess.input != held;
 					guess = {};
@@ -2975,6 +3054,7 @@ namespace Netplay
 		if (predicted)
 		{
 			live.guesses[frame % live.guesses.size()] = {frame + 1, held};
+			Trace::Event(Trace::Kind::Prediction, frame, s_remote_until);
 			live.predicted++;
 		}
 		const u32 outstanding = frame + 1 - std::min(frame + 1, s_remote_until);
@@ -3024,6 +3104,7 @@ namespace Netplay
 
 	static bool BeginLiveFrameIdle(u32 frame)
 	{
+		Trace::Frame(frame);
 		s_own_input = ToInput(PadData(0, 0));
 		SetBothPads(s_applied_inputs[0], s_applied_inputs[1]);
 		LiveMatch& live = *s_live;
@@ -3199,6 +3280,7 @@ namespace Netplay
 		{
 			live.waiting_since = last_send;
 			NetplayTiming::WaitBegin();
+			Trace::Event(Trace::Kind::WaitBegin, s_remote_until);
 			const Input saved_pad0 = ToInput(PadData(0, 0));
 			PadData(0, 0, s_own_input).OverrideActualController();
 			while (at_cap())
@@ -3246,6 +3328,7 @@ namespace Netplay
 		if (predicted)
 		{
 			live.guesses[frame % live.guesses.size()] = {frame + 1, held};
+			Trace::Event(Trace::Kind::Prediction, frame, s_remote_until);
 			live.predicted++;
 		}
 		const u32 outstanding = frame + 1 - std::min(frame + 1, s_remote_until);
@@ -3323,6 +3406,7 @@ namespace Netplay
 		s_end_reported.store(false, std::memory_order_release);
 		s_identity = {};
 		s_prematch_ping.Reset();
+		s_previous_rtt_us.reset();
 		s_local_slowdown.Reset();
 		s_start_value.reset();
 		s_start_acknowledged = false;
@@ -3408,6 +3492,9 @@ namespace Netplay
 		Console.WriteLn(s_config.room_code.empty() ? std::string("Netplay: opening a room.") :
 													fmt::format("Netplay: joining room {}.", s_config.room_code));
 		s_stop_session.store(false, std::memory_order_release);
+		const MatchFiles files{s_config.record_path};
+		if (files.Pooled())
+			Trace::Start(files.Diagnostic("network.bin"));
 		s_session = std::thread(RunSession);
 	}
 
@@ -3605,6 +3692,7 @@ namespace Netplay
 		// A cancellation can race the session thread opening the recording before boot.
 		if (!s_live && s_session.joinable())
 			JoinSessionThread();
+		Trace::Event(Trace::Kind::Exit, MatchMetrics::ExitCode(code), s_peer_left);
 		// Notify the peer immediately before draining local recording, VU1, or GS queues.
 		SendLeaveBurst(code);
 		StopRecording();
@@ -3619,6 +3707,7 @@ namespace Netplay
 				MTGS::WaitGS(false);
 			}
 			NetplayTiming::Stop();
+			Trace::Stop(s_live->metrics ? &*s_live->metrics : nullptr);
 			ReportLive(true, played_ms, code);
 			if (!s_live->core.GraphicsCaptured())
 				Console.Error("Netplay: a live rollback graphics snapshot did not fit.");
@@ -3653,7 +3742,10 @@ namespace Netplay
 	void BeforeInputPoll()
 	{
 		if (IsActive() && s_phase == Phase::Playing && !s_replay && !s_making_state)
+		{
+			Trace::Frame(s_frame);
 			PadData(0, 0, s_own_input).OverrideActualController();
+		}
 	}
 
 	// Each VSync of a game outside netplay: pad 1 plays the agent's input scheduled for this frame, counted from the

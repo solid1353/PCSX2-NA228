@@ -2698,7 +2698,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -netplay-held <hex>: For tests, pad 1 holds this pad state, 18 bytes as PINE's 0x81 takes them,\n"
 						 "    when the match's console starts.\n");
 	std::fprintf(stderr, "  -netplay-record <file>: Records the match into this PCSX2 input recording, its sync checks in\n"
-						 "    <file>.sync.\n");
+						 "    <file>.sync. For inputs.p2m2, uses checks.sync and a separate -netplay-state on playback.\n");
 	std::fprintf(stderr, "  -netplay-replay <file>: Plays back a recorded match on the game given, as it went, and ends it\n"
 						 "    where a sync check differs.\n");
 	std::fprintf(stderr, "  -netplay-digest <file>: With -netplay-replay, writes a line at every frame boundary: the frame, then a\n"
@@ -2719,8 +2719,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 						 "    Reports MP4 encoders for this size and rate. Requires -surfaceless without a game.\n");
 	std::fprintf(stderr, "  -netplay-video <file.mp4> <width> <height> <30|60> <kbps> <auto|gpu|cpu> [h264|hevc|av1]:\n"
 						 "    Exports -netplay-replay with -surfaceless at 720p, 1080p, 1440p or 2160p.\n");
-	std::fprintf(stderr, "  -netplay-state <file>: With -netplay-host or -netplay-join, starts the match from this savestate,\n"
-						 "    which both PCs load, instead of from power-on.\n");
+	std::fprintf(stderr, "  -netplay-state <file>: Starts a hosted or joined match from this savestate, or supplies the\n"
+						 "    original match state for -netplay-replay (including video export).\n");
 	std::fprintf(stderr, "  -netplay-make-state <script> <file>: Boots the game given as a match boots, plays player 1's input\n"
 						 "    from the script, saves the state to the file at the frame the script says, and quits.\n");
 	std::fprintf(stderr, "  -netplay-players <player 1> <player 2>: For the host, the two players' names, which the game draws in\n"
@@ -3763,10 +3763,10 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 		s_netplay->local_controls = s_na228_controls;
 		if (!s_netplay_state.empty())
 		{
-			if (!s_netplay->replay_path.empty() || !s_netplay->make_state_path.empty())
+			if (!s_netplay->make_state_path.empty())
 			{
 				ReportStartupError(QStringLiteral("Error"),
-					QStringLiteral("-netplay-state goes with -netplay-host or -netplay-join."));
+					QStringLiteral("-netplay-state goes with -netplay-host, -netplay-join or -netplay-replay."));
 				return false;
 			}
 			s_netplay->state_path = s_netplay_state;

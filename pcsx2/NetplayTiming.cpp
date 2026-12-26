@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "NetplayTiming.h"
+#include "NetplayFiles.h"
+#include "NetplayTrace.h"
 #include "MTGS.h"
 
 #include "common/Console.h"
@@ -218,7 +220,7 @@ namespace NetplayTiming
 			header.delay = delay;
 			header.cap_and_host = cap | (host ? 0x80000000u : 0u);
 			recorder->compressor = ZSTD_createCCtx();
-			recorder->file = FileSystem::OpenSharedCFile((recording + ".timing").c_str(), "wb", FileSystem::FileShareMode::DenyWrite);
+			recorder->file = FileSystem::OpenSharedCFile(Netplay::MatchFiles{recording}.Timing().c_str(), "wb", FileSystem::FileShareMode::DenyWrite);
 		}
 		if (!recorder || !recorder->file || !recorder->compressor ||
 			std::fwrite(&recorder->header, sizeof(Header), 1, recorder->file) != 1 || std::fflush(recorder->file) ||
@@ -401,6 +403,7 @@ namespace NetplayTiming
 		ChargeGS(now);
 		s_graphics.end = now;
 		s_recorder->gs.Push(s_graphics);
+		Netplay::Trace::SampleGraphics();
 		s_graphics = {};
 		s_graphics.start = now;
 	}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "RollbackCore.h"
+#include "NetplayTrace.h"
 
 #include "common/Console.h"
 #include "fmt/format.h"
@@ -232,6 +233,7 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs, const BetweenJob
 		const auto start = Timer::GetCurrentValue();
 		if (!RestoreBoundary(m_first, false))
 			return false;
+		const auto restored = Timer::GetCurrentValue();
 		m_dirty.reset();
 		if (between_jobs)
 			between_jobs();
@@ -243,7 +245,11 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs, const BetweenJob
 			if (between_jobs && m_frame < m_end)
 				between_jobs();
 		}
+		const auto finished = Timer::GetCurrentValue();
 		depth.timing.Add(m_first, start);
+		Netplay::Trace::Event(Netplay::Trace::Kind::Correction, m_first, m_end - m_first,
+			static_cast<u32>(Timer::ConvertValueToMilliseconds(restored - start) * 1000.0),
+			static_cast<u32>(Timer::ConvertValueToMilliseconds(finished - restored) * 1000.0));
 	}
 
 	if (!inputs)

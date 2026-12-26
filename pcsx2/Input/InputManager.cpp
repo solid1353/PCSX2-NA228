@@ -8,6 +8,7 @@
 #include "Netplay.h"
 #include "NetplayChat.h"
 #include "NetplayTiming.h"
+#include "NetplayTrace.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "USB/USB.h"
@@ -1698,6 +1699,9 @@ bool InputManager::InvokeEvents(InputBindingKey key, float value, GenericInputBi
 	if (key.source_type != InputSourceType::Keyboard && NetplayChat::Enabled() && ChatEvent(key, value, nullptr))
 		return true;
 
+	if (static_cast<u32>(key.source_type) >= FIRST_EXTERNAL_INPUT_SOURCE)
+		Netplay::Trace::Event(Netplay::Trace::Kind::ControllerActivity);
+
 	// If imgui ate the event, don't fire our handlers.
 	const bool skip_button_handlers = PreprocessEvent(key, value, generic_key, axis_neg_key, axis_pos_key);
 	return ProcessEvent(key, value, skip_button_handlers);
@@ -2198,6 +2202,7 @@ void InputManager::OnInputDeviceConnected(const std::string_view identifier, con
 	if (VMManager::HasValidVM())
 		USB::InputDeviceConnected(identifier);
 
+	Netplay::Trace::Event(Netplay::Trace::Kind::Controller, 1);
 	Host::OnInputDeviceConnected(identifier, device_name, announce);
 }
 
@@ -2206,6 +2211,7 @@ void InputManager::OnInputDeviceDisconnected(const InputBindingKey key, const st
 	if (VMManager::HasValidVM())
 		USB::InputDeviceDisconnected(identifier);
 
+	Netplay::Trace::Event(Netplay::Trace::Kind::Controller, 0);
 	Host::OnInputDeviceDisconnected(key, identifier);
 }
 

@@ -107,6 +107,7 @@ juice_agent_t *agent_create(const juice_config_t *config) {
 	agent->config.cb_candidate = config->cb_candidate;
 	agent->config.cb_gathering_done = config->cb_gathering_done;
 	agent->config.cb_recv = config->cb_recv;
+	agent->config.cb_consent = config->cb_consent;
 	agent->config.user_ptr = config->user_ptr;
 	if (alloc_failed) {
 		JLOG_FATAL("Memory allocation for configuration copy failed");
@@ -1014,6 +1015,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			// Consent freshness expiration
 			if (entry->pair && entry->pair->consent_expiry <= now) {
 				JLOG_INFO("STUN entry %d: Consent expired for candidate pair", i);
+				if (agent->config.cb_consent && entry->pair == agent->selected_pair)
+					agent->config.cb_consent(JUICE_CONSENT_EXPIRED);
 				entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
 				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
 				entry->next_transmission = 0;
@@ -1058,6 +1061,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 				// STUN Binding Indications) are not sent on candidate pairs where consent requests
 				// are sent, in accordance with Section 20.2.3 of [RFC5245].
 				ret = agent_send_stun_binding(agent, entry, STUN_CLASS_REQUEST, 0, NULL, NULL);
+				if (agent->config.cb_consent && entry->pair && entry->pair == agent->selected_pair)
+					agent->config.cb_consent(ret < 0 ? JUICE_CONSENT_SEND_FAILED : JUICE_CONSENT_REQUEST);
 #endif
 				break;
 			}
@@ -1598,6 +1603,8 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 
 			// Update consent timestamp
 			pair->consent_expiry = current_timestamp() + CONSENT_TIMEOUT;
+			if (agent->config.cb_consent && pair == agent->selected_pair)
+				agent->config.cb_consent(JUICE_CONSENT_REFRESH);
 
 			// RFC 8445 7.3.1.5. Updating the Nominated Flag:
 			// [...] once the check is sent and if it generates a successful response, and

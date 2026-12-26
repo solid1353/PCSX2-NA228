@@ -10,6 +10,30 @@ enum class GSRendererType : s8;
 
 namespace Netplay
 {
+	struct MemoryRange
+	{
+		u64 start = 0, peak = 0, end = 0;
+
+		void Add(u64 bytes)
+		{
+			if (!bytes)
+				return;
+			if (!start)
+				start = bytes;
+			if (bytes > peak)
+				peak = bytes;
+			end = bytes;
+		}
+	};
+
+	struct FailedCheck
+	{
+		u32 frame;
+		u64 local, remote;
+		std::array<u64, 2> cycles;
+		std::vector<u64> blocks;
+	};
+
 	// A local, per-match summary for the app. No room, identity, network
 	// addresses, input, player data or diagnostic text goes into this structure.
 	struct MatchMetrics
@@ -21,6 +45,14 @@ namespace Netplay
 		u32 confirmed = 0;
 		u32 checks = 0;
 		u32 matched = 0;
+		std::optional<u32> last_matched_frame;
+		std::optional<FailedCheck> first_failed_check;
+		bool peer_left = false;
+		u32 remote_until = 0, peer_ack_until = 0, local_until = 0;
+		u32 predicted = 0, resolved = 0, wrong = 0, corrected = 0, propagated = 0;
+		u32 cap_waits = 0;
+		double cap_wait_ms = 0, max_cap_wait_ms = 0;
+		MemoryRange process_bytes, graphics_bytes;
 		std::array<u32, RollbackCore::CAPACITY> depth_counts{};
 		u64 resimulated = 0;
 		double speed_pct = 0;
@@ -30,6 +62,7 @@ namespace Netplay
 		std::string cpu;
 		std::string gpu;
 
+		static u32 ExitCode(std::string_view code);
 		void Ping(u64 sent);
 		void Pong(u64 sent, double rtt_ms);
 		void ReadGraphics(); // GS thread, before the final drain

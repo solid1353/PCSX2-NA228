@@ -216,12 +216,11 @@ namespace Netplay
 		// starts, as a controller the player touched while the match connected leaves it.
 		std::vector<u8> held_pad;
 		// Where this PC records the match, when given: both players' inputs, frame by frame, as a PCSX2 input
-		// recording, with the match's sync checks in `<record_path>.sync`, a line each: the frame and its hash.
+		// recording. MatchFiles locates the sync checks and diagnostics.
 		std::string record_path;
 		// A recorded match to play back instead of connecting, when given: on the same build, game and BIOS, its
 		// inputs go into the pads frame by frame as they went in the match, and each sync check must come out as
-		// it did, or the replay ends there. A match that started from a state carries it beside the recording, as
-		// `<replay_path>_SaveState.p2s`, and the replay starts from it too.
+		// it did, or the replay ends there. The app supplies the original state from its shared pool.
 		std::string replay_path;
 		std::optional<ReplayVideo> video;
 		// The savestate the match starts from, when given, in place of booting from power-on: both PCs load the same

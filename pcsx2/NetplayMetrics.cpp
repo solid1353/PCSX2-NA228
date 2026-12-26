@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "NetplayMetrics.h"
+#include "NetplayFiles.h"
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSRenderer.h"
@@ -66,15 +67,21 @@ namespace Netplay
 		}
 	}
 
-	static std::string_view EndReason(std::string_view code)
+	// Append only. Indices are also the numeric reasons in the network trace.
+	static constexpr std::string_view exit_codes[] = {
+		"other", "stopped", "left", "out_of_sync", "connection_broke", "stopped_responding", "rollback_failed",
+		"boot_failed", "setup_failed", "no_route", "never_connected", "room_missing", "room_taken", "server_unreachable",
+		"server_refused", "different_build", "different_game", "different_bios", "different_state", "game_unreadable",
+		"bios_unreadable", "state_unreadable"};
+
+	u32 MatchMetrics::ExitCode(std::string_view code)
 	{
-		for (const std::string_view reason : {"stopped", "left", "out_of_sync", "connection_broke",
-				 "stopped_responding", "rollback_failed"})
+		for (u32 i = 1; i < std::size(exit_codes); ++i)
 		{
-			if (code == reason)
-				return reason;
+			if (code == exit_codes[i])
+				return i;
 		}
-		return "other";
+		return 0;
 	}
 
 	// Only the CPU package brand and the active device's model are candidates.
@@ -137,7 +144,30 @@ namespace Netplay
 			"\"route\":\"{}\",\"end_reason\":\"{}\",\"renderer\":\"{}\",\"resolution_scale\":{}",
 			host, timing.delay, timing.cap, duration_ms, frames, confirmed, checks, matched, fmt::join(depth_counts, ","),
 			resimulated, std::isfinite(speed_pct) ? speed_pct : 0.0, m_rtt.size(), median, peak, jitter, route,
-			EndReason(code), RendererName(renderer), std::isfinite(resolution_scale) && resolution_scale > 0 ? resolution_scale : 1.0f);
+			exit_codes[ExitCode(code)], RendererName(renderer), std::isfinite(resolution_scale) && resolution_scale > 0 ? resolution_scale : 1.0f);
+		result += fmt::format(",\"exit_frame\":{},\"peer_left\":{},\"remote_until\":{},\"peer_ack_until\":{},\"local_until\":{},"
+							  "\"predicted\":{},\"resolved\":{},\"wrong\":{},\"corrected\":{},\"propagated\":{},"
+							  "\"cap_waits\":{},\"cap_wait_ms\":{:.3f},\"max_cap_wait_ms\":{:.3f}",
+			frames, peer_left, remote_until, peer_ack_until, local_until, predicted, resolved, wrong, corrected,
+			propagated, cap_waits, cap_wait_ms, max_cap_wait_ms);
+		const auto memory = [&](const char* name, const MemoryRange& bytes) {
+			if (bytes.start)
+				result += fmt::format(",\"{}\":{{\"start\":{},\"peak\":{},\"end\":{}}}", name, bytes.start, bytes.peak, bytes.end);
+		};
+		memory("process_bytes", process_bytes);
+		memory("graphics_bytes", graphics_bytes);
+		if (last_matched_frame)
+			result += fmt::format(",\"last_matched_frame\":{}", *last_matched_frame);
+		if (first_failed_check)
+		{
+			const FailedCheck& check = *first_failed_check;
+			result += fmt::format(",\"first_failed_check\":{{\"frame\":{},\"local\":\"{:016x}\",\"remote\":\"{:016x}\","
+								  "\"ee_cycle\":{},\"iop_cycle\":{},\"blocks\":[",
+				check.frame, check.local, check.remote, check.cycles[0], check.cycles[1]);
+			for (size_t i = 0; i < check.blocks.size(); ++i)
+				result += fmt::format("{}\"{:016x}\"", i ? "," : "", check.blocks[i]);
+			result += "]}";
+		}
 		if (const auto name = Model(cpu); !name.empty())
 			result += fmt::format(",\"cpu\":\"{}\"", name);
 		if (const auto name = Model(gpu); !name.empty())
@@ -148,7 +178,7 @@ namespace Netplay
 
 	bool MatchMetrics::Write(const std::string& recording, std::string_view code) const
 	{
-		const std::string path = recording + ".metrics.json";
+		const std::string path = MatchFiles{recording}.Metrics();
 		const std::string temporary = path + ".tmp";
 		const std::string data = Serialize(code);
 		std::FILE* fp = FileSystem::OpenCFile(temporary.c_str(), "wbx");

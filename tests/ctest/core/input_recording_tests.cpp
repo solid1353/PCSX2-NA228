@@ -9,7 +9,9 @@
 #include "DebugTools/Debug.h"
 #include "Host.h"
 #include "Netplay.h"
+#include "NetplayFiles.h"
 #include "NetplayMetrics.h"
+#include "NetplayTrace.h"
 #include "NetplayTiming.h"
 #include "VMManager.h"
 #include "CDVD/CDVD.h"
@@ -843,6 +845,82 @@ TEST_F(InputRecordingFileTest, PublishesWholeMatchMetricsBesideTheRecording)
 	EXPECT_FALSE(metrics.Write(m_path, "left"));
 	EXPECT_EQ(FileSystem::ReadFileToString(path.c_str()), json);
 	EXPECT_EQ(FileSystem::ReadFileToString(temporary.c_str()), "busy");
+}
+
+TEST_F(InputRecordingFileTest, MatchFolderSeparatesPooledStateAndDiagnostics)
+{
+	const std::string inputs = (m_directory / "inputs.p2m2").string();
+	const Netplay::MatchFiles files{inputs};
+	ASSERT_TRUE(files.Pooled());
+	EXPECT_TRUE(files.State().empty());
+	EXPECT_EQ(files.Checks(), (m_directory / "checks.sync").string());
+	EXPECT_EQ(Netplay::MatchFiles{m_path}.State(), m_path + "_SaveState.p2s");
+	EXPECT_EQ(Netplay::MatchFiles{m_path}.Checks(), m_path + ".sync");
+
+	const auto diagnostics = m_directory / "diagnostics";
+	ASSERT_TRUE(std::filesystem::create_directory(diagnostics));
+	NetplayTiming::Start(inputs, true, 0, 5);
+	NetplayTiming::Send(0, 0, 0, true);
+	NetplayTiming::Stop();
+	EXPECT_TRUE(std::filesystem::exists(diagnostics / "timing.bin"));
+
+	Netplay::MatchMetrics metrics;
+	metrics.last_matched_frame = 0;
+	metrics.first_failed_check = Netplay::FailedCheck{60, 1, 2, {123, 456}, {0, 0xffffffffffffffffULL}};
+	for (const auto bytes : {100, 200, 125})
+		metrics.graphics_bytes.Add(bytes);
+	ASSERT_TRUE(metrics.Write(inputs, "out_of_sync"));
+	const auto json = FileSystem::ReadFileToString((diagnostics / "metrics.json").string().c_str());
+	ASSERT_TRUE(json);
+	EXPECT_NE(json->find("\"last_matched_frame\":0"), std::string::npos);
+	EXPECT_NE(json->find("\"graphics_bytes\":{\"start\":100,\"peak\":200,\"end\":125}"), std::string::npos);
+	EXPECT_NE(json->find("\"first_failed_check\":{\"frame\":60,\"local\":\"0000000000000001\",\"remote\":\"0000000000000002\","
+		"\"ee_cycle\":123,\"iop_cycle\":456,\"blocks\":[\"0000000000000000\",\"ffffffffffffffff\"]}"), std::string::npos);
+}
+
+TEST_F(InputRecordingFileTest, NetworkTraceDrainsBothProducersAndPreservesPacketRanges)
+{
+	namespace trace = Netplay::Trace;
+	const auto path = (m_directory / "network.bin").string();
+	trace::Start(path);
+	trace::Event(trace::Kind::Route, 2);
+	trace::Frame(37);
+	const auto emit_rows = [](trace::Kind kind) {
+		for (u32 i = 0; i < 1000; ++i)
+			trace::Event(kind, i, 42, 3, 41);
+	};
+	std::thread receiver(emit_rows, trace::Kind::InputReceived);
+	emit_rows(trace::Kind::InputSent);
+	receiver.join();
+	trace::Stop();
+	const auto data = FileSystem::ReadBinaryFile(path.c_str());
+	ASSERT_TRUE(data && data->size() >= 32 * 2002);
+	ASSERT_EQ(data->size() % 32, 0u);
+	EXPECT_EQ(std::memcmp(data->data(), "NA228NET", 8), 0);
+	auto word = [&](size_t row, size_t index) {
+		u32 value;
+		std::memcpy(&value, data->data() + row * 32 + index * 4, sizeof(value));
+		return value;
+	};
+	EXPECT_EQ(word(0, 6) | word(0, 7), 0u);
+	EXPECT_EQ(word(1, 2), ~0u);
+	EXPECT_EQ(word(1, 3), 6u);
+	EXPECT_EQ(word(1, 4), 2u);
+	std::array<u32, 2> counts{};
+	for (size_t row = 2; row < data->size() / 32; ++row)
+	{
+		EXPECT_EQ(word(row, 2), 37u);
+		const u32 kind = word(row, 3);
+		if (kind == 18)
+			continue;
+		ASSERT_TRUE(kind == 1 || kind == 2);
+		EXPECT_EQ(word(row, 4), counts[kind - 1]++);
+		EXPECT_EQ(word(row, 5), 42u);
+		EXPECT_EQ(word(row, 6), 3u);
+		EXPECT_EQ(word(row, 7), 41u);
+	}
+	EXPECT_EQ(counts[0], 1000u);
+	EXPECT_EQ(counts[1], 1000u);
 }
 
 TEST_F(InputRecordingFileTest, TimingSidecarAccountsForNestedWorkAcrossSends)

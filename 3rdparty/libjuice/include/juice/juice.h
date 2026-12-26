@@ -95,6 +95,14 @@ typedef enum juice_ice_tcp_mode {
 	JUICE_ICE_TCP_MODE_ACTIVE,   // ICE-TCP will operate as a client
 } juice_ice_tcp_mode_t;
 
+// Selected candidate pair only. No addresses or STUN payloads leave the agent.
+typedef enum juice_consent_event {
+	JUICE_CONSENT_REQUEST = 1,
+	JUICE_CONSENT_REFRESH,
+	JUICE_CONSENT_EXPIRED,
+	JUICE_CONSENT_SEND_FAILED
+} juice_consent_event_t;
+
 typedef struct juice_config {
 	juice_concurrency_mode_t concurrency_mode;
 
@@ -115,6 +123,7 @@ typedef struct juice_config {
 	juice_cb_recv_t cb_recv;
 
 	void *user_ptr;
+	void (*cb_consent)(juice_consent_event_t event);
 
 } juice_config_t;
 
