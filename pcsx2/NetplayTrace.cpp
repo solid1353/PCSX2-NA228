@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 
 #ifdef _WIN32
@@ -27,6 +28,8 @@
 #include <psapi.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <time.h>
+#include <unistd.h>
 #elif defined(__linux__)
 #include <unistd.h>
 #endif
@@ -73,6 +76,84 @@ namespace Netplay::Trace
 			return 0;
 		}
 
+		struct CPUCounters
+		{
+#ifdef __APPLE__
+			// Mach CPU ticks wrap at 32 bits. Subtract in the same unsigned width.
+			using SystemTicks = u32;
+#else
+			using SystemTicks = u64;
+#endif
+			SystemTicks total = 0, idle = 0;
+			bool system_valid = false;
+			std::optional<u64> process_ns;
+			u32 processors = 0;
+			u64 ticks = 0;
+
+			static CPUCounters Read()
+			{
+				CPUCounters now;
+#ifdef _WIN32
+				now.processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+				FILETIME idle_time, kernel, user, created, exited;
+				// GetSystemTimes includes idle in kernel time and only covers the calling group.
+				if (GetActiveProcessorGroupCount() == 1 && GetSystemTimes(&idle_time, &kernel, &user))
+				{
+					now.total = std::bit_cast<u64>(kernel) + std::bit_cast<u64>(user);
+					now.idle = std::bit_cast<u64>(idle_time);
+					now.system_valid = true;
+				}
+				if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+					now.process_ns = (std::bit_cast<u64>(kernel) + std::bit_cast<u64>(user)) * 100;
+#elif defined(__APPLE__)
+				const long processor_count = sysconf(_SC_NPROCESSORS_ONLN);
+				if (processor_count > 0)
+					now.processors = static_cast<u32>(processor_count);
+				if (const host_t host = mach_host_self())
+				{
+					host_cpu_load_info_data_t info{};
+					mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+					if (host_statistics(host, HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&info), &count) == KERN_SUCCESS)
+					{
+						now.idle = info.cpu_ticks[CPU_STATE_IDLE];
+						now.total = now.idle + info.cpu_ticks[CPU_STATE_USER] + info.cpu_ticks[CPU_STATE_SYSTEM] +
+							info.cpu_ticks[CPU_STATE_NICE];
+						now.system_valid = true;
+					}
+					mach_port_deallocate(mach_task_self(), host);
+				}
+				timespec cpu{};
+				if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0)
+					now.process_ns = static_cast<u64>(cpu.tv_sec) * 1000000000 + static_cast<u64>(cpu.tv_nsec);
+#endif
+				now.ticks = GetCPUTicks();
+				return now;
+			}
+
+			void Encode(const CPUCounters& previous, Row& row) const
+			{
+				if (!previous.ticks || ticks <= previous.ticks || processors != previous.processors)
+					return;
+
+				// Both shares use the preceding sample interval. Zero means unavailable.
+				const auto encode_share = [](u64 used, double capacity) {
+					return 1u + static_cast<u32>(std::min(static_cast<double>(used) / capacity, 1.0) * 1000.0 + 0.5);
+				};
+				if (system_valid && previous.system_valid)
+				{
+					const SystemTicks elapsed = total - previous.total;
+					const SystemTicks idle_delta = idle - previous.idle;
+					if (elapsed && idle_delta <= elapsed)
+						row.c = encode_share(elapsed - idle_delta, static_cast<double>(elapsed));
+				}
+				if (processors && process_ns && previous.process_ns && *process_ns >= *previous.process_ns)
+				{
+					const double seconds = static_cast<double>(ticks - previous.ticks) / static_cast<double>(GetTickFrequency());
+					row.d = encode_share(*process_ns - *previous.process_ns, seconds * 1.0e9 * processors);
+				}
+			}
+		};
+
 		struct Writer
 		{
 			Header header;
@@ -93,7 +174,7 @@ namespace Netplay::Trace
 			std::atomic<u64> drops{0};
 			std::atomic<u32> frame{~0u};
 
-			void Push(const Row& row)
+			bool Push(const Row& row)
 			{
 				u32 pos;
 				for (;;)
@@ -103,13 +184,14 @@ namespace Netplay::Trace
 					if (pos - first >= CAPACITY)
 					{
 						drops.fetch_add(1, std::memory_order_relaxed);
-						return;
+						return false;
 					}
 					if (head.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
 						break;
 				}
 				rows[pos % CAPACITY] = row;
 				ready[pos % CAPACITY].store(true, std::memory_order_release);
+				return true;
 			}
 
 			void Run()
@@ -117,6 +199,7 @@ namespace Netplay::Trace
 				Threading::SetNameOfCurrentThread("Netplay Trace");
 				bool failed = false;
 				bool sampled = false;
+				CPUCounters previous_cpu;
 				for (;;)
 				{
 					std::unique_lock lock(mutex);
@@ -131,8 +214,13 @@ namespace Netplay::Trace
 						sampled = true;
 						const u64 rss = ResidentBytes();
 						process.Add(rss);
-						Push({GetCPUTicks(), current, Kind::Memory, static_cast<u32>(rss >> 10),
-							static_cast<u32>(latest_graphics.load(std::memory_order_relaxed) >> 10), 0, 0});
+						const CPUCounters cpu = CPUCounters::Read();
+						Row row{cpu.ticks, current, Kind::Memory, static_cast<u32>(rss >> 10),
+							static_cast<u32>(latest_graphics.load(std::memory_order_relaxed) >> 10), 0, 0};
+						cpu.Encode(previous_cpu, row);
+						// A dropped row must not shorten the interval reported by the next row.
+						if (Push(row))
+							previous_cpu = cpu;
 					}
 					u32 pos = tail.load(std::memory_order_relaxed);
 					const u32 limit = head.load(std::memory_order_relaxed);
