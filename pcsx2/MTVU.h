@@ -118,7 +118,6 @@ private:
 
 	void Write(u32 val);
 	void Write(const void* src, u32 size);
-	void WriteRegs(VIFregisters* src);
 
 	u32 Get_vuCycles();
 };

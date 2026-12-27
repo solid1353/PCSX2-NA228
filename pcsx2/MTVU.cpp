@@ -7,6 +7,7 @@
 #include "VMManager.h"
 #include "Vif_Dynarec.h"
 
+#include <cstring>
 #include <thread>
 
 VU_Thread vu1Thread;
@@ -340,18 +341,6 @@ __fi void VU_Thread::Write(const void* src, u32 size)
 	m_write_pos += size_u32(size);
 }
 
-__fi void VU_Thread::WriteRegs(VIFregisters* src)
-{
-	VIFregistersMTVU* dest = (VIFregistersMTVU*)GetWritePtr();
-	dest->cycle = src->cycle;
-	dest->mode = src->mode;
-	dest->num = src->num;
-	dest->mask = src->mask;
-	dest->top = src->top;
-	dest->itop = src->itop;
-	m_write_pos += size_u32(sizeof(VIFregistersMTVU));
-}
-
 // Returns Average number of vu Cycles from last 4 runs
 // Used for vu cycle stealing hack
 u32 VU_Thread::Get_vuCycles()
@@ -494,13 +483,27 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size)
 {
 	MTVU_LOG("MTVU - VifUnpack!");
-	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
-	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size));
-	Write(MTVU_VIF_UNPACK);
-	Write(&_vif.tag, vif_copy_size);
-	WriteRegs(&_vifRegs);
-	Write(size);
-	Write(data, size);
+	const u32 vif_copy_size = static_cast<u32>((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	const u32 packet_words = 1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size);
+	ReserveSpace(static_cast<s32>(packet_words));
+
+	u32* dest = GetWritePtr();
+	*dest++ = MTVU_VIF_UNPACK;
+	std::memcpy(dest, &_vif.tag, vif_copy_size);
+	dest += size_u32(vif_copy_size);
+	const VIFregistersMTVU regs{_vifRegs.cycle, _vifRegs.mode, _vifRegs.num, _vifRegs.mask, _vifRegs.itop, _vifRegs.top};
+	std::memcpy(dest, &regs, sizeof(regs));
+	dest += size_u32(sizeof(regs));
+	*dest++ = size;
+
+	// Let the compiler inline the frequent 192-byte unpack plus its lookahead word.
+	constexpr u32 common_size = 192 + sizeof(u32);
+	if (size != common_size)
+		std::memcpy(dest, data, size);
+	else
+		std::memcpy(dest, data, common_size);
+
+	m_write_pos += packet_words;
 	CommitWritePos();
 	KickStart();
 }
