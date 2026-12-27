@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "Input/SDLInputSource.h"
 #include "Input/InputManager.h"
+#include "NetplayTrace.h"
 #include "Host.h"
 
 #include "ImGui/FullscreenUI.h"
@@ -621,8 +622,9 @@ void SDLInputSource::UpdateSettings(SettingsInterface& si, std::unique_lock<std:
 
 bool SDLInputSource::ReloadDevices()
 {
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::SDLReload);
 	// We'll get a device added/removed event here.
-	PollEvents();
+	PumpEvents(true);
 	return false;
 }
 
@@ -792,14 +794,40 @@ void SDLInputSource::ShutdownSubsystem()
 
 void SDLInputSource::PollEvents()
 {
+	PumpEvents(false);
+}
+
+void SDLInputSource::PumpEvents(bool reload)
+{
+	SDL_Event ev;
+	if (!Netplay::Trace::Enabled())
+	{
+		while (SDL_PollEvent(&ev))
+			ProcessSDLEvent(&ev);
+		return;
+	}
+
+	// SDL can spend the entire stall pumping the OS queue and return no event.
+	using Phase = Netplay::Trace::ControllerPhase;
+	Netplay::Trace::ControllerCalls events, empty, dispatch;
 	for (;;)
 	{
-		SDL_Event ev;
-		if (SDL_PollEvent(&ev))
-			ProcessSDLEvent(&ev);
-		else
+		const auto start = Common::Timer::GetCurrentValue();
+		const bool found = SDL_PollEvent(&ev);
+		const auto polled = Common::Timer::GetCurrentValue();
+		if (!found)
+		{
+			empty.Add(polled - start);
 			break;
+		}
+		ProcessSDLEvent(&ev);
+		dispatch.Add(Common::Timer::GetCurrentValue() - polled);
+		events.Add(polled - start);
 	}
+
+	events.Report(reload ? Phase::ReloadPollEvent : Phase::PollEvent);
+	dispatch.Report(reload ? Phase::ReloadDispatch : Phase::Dispatch);
+	empty.Report(reload ? Phase::ReloadPollEmpty : Phase::PollEmpty);
 }
 
 std::vector<std::pair<std::string, std::string>> SDLInputSource::EnumerateDevices()
@@ -1367,6 +1395,7 @@ int SDLInputSource::GetFreePlayerId() const
 
 bool SDLInputSource::OpenDevice(SDL_JoystickID index, bool is_gamepad)
 {
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::OpenDevice);
 	SDL_Gamepad* gamepad;
 	SDL_Joystick* joystick;
 
@@ -1558,6 +1587,7 @@ bool SDLInputSource::CloseDevice(SDL_JoystickID joystick_index)
 	if (it == m_controllers.end())
 		return false;
 
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::CloseDevice);
 	{
 		std::lock_guard lock(m_controllers_key_mutex);
 		InputManager::OnInputDeviceDisconnected(
@@ -1833,6 +1863,7 @@ void SDLInputSource::UpdateMotorState(InputBindingKey large_key, InputBindingKey
 
 void SDLInputSource::SendRumbleUpdate(ControllerData* cd)
 {
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::Vibration);
 	// we'll update before this duration is elapsed
 	static constexpr u32 DURATION = 65535; // SDL_MAX_RUMBLE_DURATION_MS
 

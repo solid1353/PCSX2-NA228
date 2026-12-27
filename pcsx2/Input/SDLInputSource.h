@@ -79,6 +79,7 @@ private:
 	ControllerDataVector::iterator GetControllerDataForPlayerId(int id);
 	int GetFreePlayerId() const;
 
+	void PumpEvents(bool reload);
 	bool OpenDevice(SDL_JoystickID index, bool is_gamepad);
 	bool CloseDevice(SDL_JoystickID joystick_index);
 	bool HandleGamepadAxisEvent(const SDL_GamepadAxisEvent* ev);

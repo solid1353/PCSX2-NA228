@@ -43,6 +43,7 @@
 #include "pcsx2/NA228Detection.h"
 #include "pcsx2/Netplay.h"
 #include "pcsx2/NetplayTiming.h"
+#include "pcsx2/NetplayTrace.h"
 #include "pcsx2/RollbackCore.h"
 #include "pcsx2/VMManager.h"
 
@@ -987,7 +988,12 @@ void EmuThread::reloadInputDevices()
 {
 	if (!isOnEmuThread())
 	{
-		QMetaObject::invokeMethod(this, &EmuThread::reloadInputDevices, Qt::QueuedConnection);
+		// MainWindow forwards WM_DEVICECHANGE here from the UI thread.
+		const auto queued = Netplay::Trace::QueueDeviceChange();
+		QMetaObject::invokeMethod(this, [this, queued]() {
+			Netplay::Trace::DequeueDeviceChange(queued);
+			reloadInputDevices();
+		}, Qt::QueuedConnection);
 		return;
 	}
 

@@ -38,6 +38,13 @@ public:
 	bool VU1Captured() const { return !m_vu1_error; }
 	u32 Capacity() const { return static_cast<u32>(m_slots.size()); }
 
+	// CPU-thread totals only. GS and VU1 captures may still be in flight.
+	struct Costs
+	{
+		Timer::Value cpu_restore, gs_drain, cpu_capture;
+	};
+	Costs GetCosts() const { return {m_restore_cpu.total, m_drain.total, m_capture_cpu.total}; }
+
 	struct Timing
 	{
 		Timer::Value total = 0;

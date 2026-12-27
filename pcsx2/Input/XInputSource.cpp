@@ -3,6 +3,7 @@
 
 #include "Input/XInputSource.h"
 #include "Input/InputManager.h"
+#include "NetplayTrace.h"
 
 #include "common/Assertions.h"
 #include "common/StringUtil.h"
@@ -174,6 +175,7 @@ void XInputSource::UpdateSettings(SettingsInterface& si, std::unique_lock<std::m
 
 bool XInputSource::ReloadDevices()
 {
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::XInputReload);
 	bool changed = false;
 	for (u32 i = 0; i < NUM_CONTROLLERS; i++)
 	{
@@ -626,6 +628,7 @@ void XInputSource::UpdateMotorState(InputBindingKey key, float intensity)
 	else
 		cd.last_vibration.wLeftMotorSpeed = i_intensity;
 
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::Vibration);
 	m_xinput_set_state(key.source_index, &cd.last_vibration);
 }
 
@@ -646,5 +649,6 @@ void XInputSource::UpdateMotorState(InputBindingKey large_key, InputBindingKey s
 
 	cd.last_vibration.wLeftMotorSpeed = static_cast<u16>(large_intensity * 65535.0f);
 	cd.last_vibration.wRightMotorSpeed = static_cast<u16>(small_intensity * 65535.0f);
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::Vibration);
 	m_xinput_set_state(large_key.source_index, &cd.last_vibration);
 }

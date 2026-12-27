@@ -230,26 +230,45 @@ bool RollbackCore::Advance(const std::optional<Inputs>& inputs, const BetweenJob
 		m_end = m_frame;
 		m_first = *m_dirty;
 		Depth& depth = m_depths[m_end - m_first - 1];
+		const bool tracing = Netplay::Trace::Enabled();
+		const auto before = m_snapshots.GetCosts();
+		const auto reconstruction = m_reconstruct.total;
+		const auto active_rerun = m_active_rerun.total;
+		Timer::Value service = 0;
+		const auto service_jobs = [&]() {
+			if (!between_jobs)
+				return;
+			const auto begin = tracing ? Timer::GetCurrentValue() : 0;
+			between_jobs();
+			if (tracing)
+				service += Timer::GetCurrentValue() - begin;
+		};
+
 		const auto start = Timer::GetCurrentValue();
 		if (!RestoreBoundary(m_first, false))
 			return false;
 		const auto restored = Timer::GetCurrentValue();
 		m_dirty.reset();
-		if (between_jobs)
-			between_jobs();
+		service_jobs();
 		while (m_frame < m_end)
 		{
 			if (!Run(RunMode::Repeated))
 				return false;
 			depth.repeated++;
-			if (between_jobs && m_frame < m_end)
-				between_jobs();
+			if (m_frame < m_end)
+				service_jobs();
 		}
 		const auto finished = Timer::GetCurrentValue();
 		depth.timing.Add(m_first, start);
-		Netplay::Trace::Event(Netplay::Trace::Kind::Correction, m_first, m_end - m_first,
-			static_cast<u32>(Timer::ConvertValueToMilliseconds(restored - start) * 1000.0),
-			static_cast<u32>(Timer::ConvertValueToMilliseconds(finished - restored) * 1000.0));
+		if (tracing)
+		{
+			const auto after = m_snapshots.GetCosts();
+			Netplay::Trace::Correction(m_first, m_end - m_first, {
+				restored - start, finished - restored,
+				after.cpu_restore - before.cpu_restore, after.gs_drain - before.gs_drain,
+				m_reconstruct.total - reconstruction, m_active_rerun.total - active_rerun,
+				service, after.cpu_capture - before.cpu_capture});
+		}
 	}
 
 	if (!inputs)

@@ -52,11 +52,20 @@ The clock matches that peer's timing file. Before play the frame is unset
 processing on the emulation thread. Input ranges overlap on retransmission.
 Acknowledgements identify the first missing frame. A gap between arrivals
 alone cannot distinguish loss, a delayed sender or local scheduling.
-Controller activity records timing only, without button or axis information.
 
-Correction costs split restoration (including anchor reconstruction) from
-the rerun, both in microseconds including interleaved jobs. Memory samples
-use KiB in the trace and bytes in the summary. Process memory is sampled
+Controller activity records timing only, without button or axis information.
+Compare notification queue time with backend reload time. An empty
+[SDL poll](../pcsx2/Input/SDLInputSource.cpp) can still spend time processing
+system events. Reload includes its event pump, and dispatch includes device
+opens and closes. Adding these nested costs would count some work twice.
+
+Group [correction costs](../pcsx2/RollbackCore.cpp) by tick, local frame,
+first corrected frame and depth. The detail rows explain parts of the two
+inclusive durations in microseconds. Reconstruction belongs to restoration.
+Time servicing other work between repeated frames belongs to the rerun.
+Skip incomplete groups when comparing phases across depths.
+
+Memory samples use KiB in the trace and bytes in the summary. Process memory is sampled
 resident size. Graphics memory tracks texture allocations observed at VSync,
 excluding driver overhead. Peaks can miss allocations between samples.
 

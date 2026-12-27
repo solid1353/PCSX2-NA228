@@ -10,6 +10,7 @@
 #include "common/HostSys.h"
 #include "common/Threading.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -167,6 +168,12 @@ namespace Netplay::Trace
 		// Exclusive access only at session boundaries, never during a disk write.
 		std::shared_mutex s_lifetime;
 		std::unique_ptr<Writer> s_writer;
+		std::atomic<Common::Timer::Value> s_session_start{0};
+
+		u32 Microseconds(Common::Timer::Value duration)
+		{
+			return static_cast<u32>(std::min(Common::Timer::ConvertValueToMilliseconds(duration) * 1000.0, double(UINT32_MAX)));
+		}
 	} // namespace
 
 	void Start(const std::string& path)
@@ -182,11 +189,13 @@ namespace Netplay::Trace
 		}
 		std::unique_lock lock(s_lifetime);
 		s_writer = std::move(writer);
+		s_session_start.store(Common::Timer::GetCurrentValue(), std::memory_order_relaxed);
 	}
 
 	void Stop(MatchMetrics* metrics)
 	{
 		std::unique_lock lock(s_lifetime);
+		s_session_start.store(0, std::memory_order_relaxed);
 		auto writer = std::move(s_writer);
 		lock.unlock();
 		if (!writer)
@@ -220,6 +229,68 @@ namespace Netplay::Trace
 		std::shared_lock lock(s_lifetime, std::try_to_lock);
 		if (lock && s_writer)
 			s_writer->Push({GetCPUTicks(), s_writer->frame.load(std::memory_order_relaxed), kind, a, b, c, d});
+	}
+
+	bool Enabled()
+	{
+		return s_session_start.load(std::memory_order_relaxed) != 0;
+	}
+
+	Common::Timer::Value QueueDeviceChange()
+	{
+		if (!Enabled())
+			return 0;
+		Event(Kind::ControllerCost, static_cast<u32>(ControllerPhase::Notification), 1);
+		return Common::Timer::GetCurrentValue();
+	}
+
+	void DequeueDeviceChange(Common::Timer::Value queued)
+	{
+		// A queued notification may outlive its match.
+		const auto start = s_session_start.load(std::memory_order_relaxed);
+		if (start && queued >= start)
+		{
+			const u32 us = Microseconds(Common::Timer::GetCurrentValue() - queued);
+			Event(Kind::ControllerCost, static_cast<u32>(ControllerPhase::QueueLatency), 1, us, us);
+		}
+	}
+
+	void ControllerCalls::Report(ControllerPhase phase) const
+	{
+		if (count)
+			Event(Kind::ControllerCost, static_cast<u32>(phase), count, Microseconds(total), Microseconds(longest));
+	}
+
+	ControllerScope::ControllerScope(ControllerPhase phase)
+		: m_phase(phase), m_start(Enabled() ? Common::Timer::GetCurrentValue() : 0)
+	{
+	}
+
+	ControllerScope::~ControllerScope()
+	{
+		if (m_start)
+		{
+			const u32 us = Microseconds(Common::Timer::GetCurrentValue() - m_start);
+			Event(Kind::ControllerCost, static_cast<u32>(m_phase), 1, us, us);
+		}
+	}
+
+	void Correction(u32 first, u32 depth, const CorrectionCosts& costs)
+	{
+		std::shared_lock lock(s_lifetime, std::try_to_lock);
+		if (!lock || !s_writer)
+			return;
+
+		// Keep the same send frame and tick even if another producer interleaves rows.
+		const u64 ticks = GetCPUTicks();
+		const u32 frame = s_writer->frame.load(std::memory_order_relaxed);
+		const auto push = [&](Kind kind, Common::Timer::Value c, Common::Timer::Value d) {
+			s_writer->Push({ticks, frame, kind, first, depth, Microseconds(c), Microseconds(d)});
+		};
+		push(Kind::Correction, costs.restore, costs.rerun);
+		push(Kind::RestoreCost, costs.cpu_restore, costs.gs_drain);
+		push(Kind::ExecutionCost, costs.reconstruction, costs.active_rerun);
+		push(Kind::ServiceCost, costs.service, costs.cpu_capture);
 	}
 
 	void SampleGraphics()

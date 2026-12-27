@@ -923,6 +923,68 @@ TEST_F(InputRecordingFileTest, NetworkTraceDrainsBothProducersAndPreservesPacket
 	EXPECT_EQ(counts[1], 1000u);
 }
 
+TEST_F(InputRecordingFileTest, NetworkTraceGroupsControllerCallsAndCorrectionCosts)
+{
+	namespace trace = Netplay::Trace;
+	using Timer = Common::Timer;
+	const auto path = (m_directory / "network.bin").string();
+	EXPECT_FALSE(trace::Enabled());
+	EXPECT_EQ(trace::QueueDeviceChange(), 0u);
+	trace::Start(path);
+	EXPECT_TRUE(trace::Enabled());
+	trace::Frame(37);
+	trace::DequeueDeviceChange(0);
+	trace::DequeueDeviceChange(trace::QueueDeviceChange());
+	const auto ms = Timer::ConvertMillisecondsToValue(1);
+	trace::ControllerCalls events;
+	events.Report(trace::ControllerPhase::Dispatch);
+	events.Add(ms);
+	events.Add(2 * ms);
+	events.Report(trace::ControllerPhase::PollEvent);
+	trace::ControllerCalls empty;
+	empty.Add(0);
+	empty.Report(trace::ControllerPhase::ReloadPollEmpty);
+	trace::Correction(32, 3, {10 * ms, 20 * ms, ms, 2 * ms, 3 * ms, 4 * ms, 5 * ms, 6 * ms});
+	trace::Stop();
+	EXPECT_FALSE(trace::Enabled());
+
+	const auto data = FileSystem::ReadBinaryFile(path.c_str());
+	ASSERT_TRUE(data && data->size() >= 32 * 9);
+	ASSERT_EQ(data->size() % 32, 0u);
+	// Kind, phase or first frame, count or depth, and the two microsecond fields.
+	constexpr u32 expected[][5] = {
+		{21, 1, 1, 0, 0}, {21, 2, 1, 0, 0}, {21, 6, 2, 3000, 2000}, {21, 9, 1, 0, 0},
+		{10, 32, 3, 10000, 20000}, {22, 32, 3, 1000, 2000}, {23, 32, 3, 3000, 4000}, {24, 32, 3, 5000, 6000}};
+	size_t index = 0;
+	u64 correction_tick = 0;
+	for (size_t offset = 32; offset < data->size(); offset += 32)
+	{
+		std::array<u32, 8> row;
+		std::memcpy(row.data(), data->data() + offset, 32);
+		if (row[3] == 18)
+			continue;
+		ASSERT_LT(index, std::size(expected));
+		SCOPED_TRACE(index);
+		const u64 tick = row[0] | (u64(row[1]) << 32);
+		if (row[3] == 10)
+			correction_tick = tick;
+		if (row[3] >= 22)
+			EXPECT_EQ(tick, correction_tick);
+		EXPECT_EQ(row[2], 37u);
+		for (size_t i = 0; i < 3; ++i)
+			EXPECT_EQ(row[i + 3], expected[index][i]);
+		if (index == 1) // Actual queue latency varies.
+			EXPECT_EQ(row[6], row[7]);
+		else
+		{
+			EXPECT_NEAR(row[6], expected[index][3], 1);
+			EXPECT_NEAR(row[7], expected[index][4], 1);
+		}
+		++index;
+	}
+	EXPECT_EQ(index, std::size(expected));
+}
+
 TEST_F(InputRecordingFileTest, TimingSidecarAccountsForNestedWorkAcrossSends)
 {
 	namespace timing = NetplayTiming;

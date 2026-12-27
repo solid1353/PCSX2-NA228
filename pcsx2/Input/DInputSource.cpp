@@ -5,6 +5,7 @@
 
 #include "Input/DInputSource.h"
 #include "Input/InputManager.h"
+#include "NetplayTrace.h"
 #include "common/Assertions.h"
 #include "common/Console.h"
 #include "common/StringUtil.h"
@@ -110,6 +111,7 @@ static BOOL CALLBACK EnumCallback(LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef)
 
 bool DInputSource::ReloadDevices()
 {
+	const Netplay::Trace::ControllerScope timing(Netplay::Trace::ControllerPhase::DInputReload);
 	// detect any removals
 	PollEvents();
 
