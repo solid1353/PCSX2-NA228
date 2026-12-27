@@ -137,12 +137,20 @@ public:
 	{
 	}
 
-	void Update();
+	__forceinline void Update()
+	{
+		if (Enable)
+			UpdateEnabled();
+	}
+
 	void RegSet(u16 src); // used to set the volume from a register source
 
 #ifdef PCSX2_DEVBUILD
 	void DebugDump(FILE* dump, const char* title, const char* nameLR);
 #endif
+
+private:
+	void UpdateEnabled();
 };
 
 struct V_VolumeSlideLR
