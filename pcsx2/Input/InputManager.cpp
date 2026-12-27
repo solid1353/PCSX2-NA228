@@ -2612,15 +2612,16 @@ void InputManager::UpdateInputSourceState(SettingsInterface& si, std::unique_loc
 {
 	if (!s_input_sources[static_cast<u32>(type)])
 	{
+		// Binding display needs the source object even when its driver is disabled.
 		std::unique_ptr<InputSource> source = std::make_unique<T>();
-		if (!source->Initialize(si, settings_lock))
+		if (IsInputSourceEnabled(si, type) && !source->Initialize(si, settings_lock))
 			Console.Error("(InputManager) Source '%s' failed to initialize.", InputSourceToString(type));
 
 		s_input_sources[static_cast<u32>(type)] = std::move(source);
 	}
 
-	const bool enabled = IsInputSourceEnabled(si, type);
-	if (enabled)
+	// Initialization can release the settings lock, so recheck before updating the source.
+	if (IsInputSourceEnabled(si, type))
 	{
 		if (s_input_sources[static_cast<u32>(type)]->IsInitialized())
 		{
