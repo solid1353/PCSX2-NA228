@@ -22,7 +22,9 @@ _vifT void vifTransferLoop(u32* &data) {
 	//VIF_LOG("Starting VIF%d loop, pSize = %x, stalled = %x", idx, pSize, vifX.vifstalled.enabled );
 	while (pSize > 0 && !vifX.vifstalled.enabled) {
 
-		if(!vifX.cmd) { // Get new VifCode
+		// Avoid reloading cmd and pass together immediately after writing cmd.
+		int cmd = vifX.cmd;
+		if (!cmd) { // Get new VifCode
 
 			if(!vifXRegs.err.MII)
 			{
@@ -33,17 +35,22 @@ _vifT void vifTransferLoop(u32* &data) {
 			}
 
 			vifXRegs.code = data[0];
-			vifX.cmd	  = data[0] >> 24;
+			cmd = data[0] >> 24;
+			vifX.cmd = cmd;
 
-
-			VIF_LOG("New VifCMD %x tagsize %x irq %d", vifX.cmd, vifX.tag.size, vifX.irq);
-			if (IsDevBuild && TraceLogging.EE.VIFcode.IsActive()) {
-				// Pass 2 means "log it"
-				vifCmdHandler[idx][vifX.cmd & 0x7f](2, data);
+			if (IsDevBuild)
+			{
+				VIF_LOG("New VifCMD %x tagsize %x irq %d", vifX.cmd, vifX.tag.size, vifX.irq);
+				if (TraceLogging.EE.VIFcode.IsActive())
+				{
+					// Pass 2 means "log it"
+					vifCmdHandler[idx][vifX.cmd & 0x7f](2, data);
+				}
+				cmd = vifX.cmd;
 			}
 		}
 
-		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
+		ret = vifCmdHandler[idx][cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
 		if (vifX.vifstalled.enabled)
