@@ -162,6 +162,10 @@ namespace NetplayTiming
 		Graphics s_graphics{};
 		u64 s_last_gs;
 
+		thread_local u32 s_graphics_wait_depth = 0;
+		thread_local u64 s_graphics_wait_start = 0;
+		thread_local u64 s_graphics_wait_ticks = 0;
+
 		void ChargeCPU(u64 now)
 		{
 			const u64 elapsed = now - s_last_cpu;
@@ -271,6 +275,26 @@ namespace NetplayTiming
 	{
 		ChargeCPU(GetCPUTicks());
 		cpu_phase = phase;
+	}
+
+	void EnterGraphicsWait()
+	{
+		if (s_graphics_wait_depth++ == 0)
+			s_graphics_wait_start = GetCPUTicks();
+	}
+
+	void ExitGraphicsWait()
+	{
+		if (s_graphics_wait_depth > 0 && --s_graphics_wait_depth == 0)
+			s_graphics_wait_ticks += GetCPUTicks() - s_graphics_wait_start;
+	}
+
+	u64 GetGraphicsWaitTicks()
+	{
+		u64 ticks = s_graphics_wait_ticks;
+		if (s_graphics_wait_depth > 0)
+			ticks += GetCPUTicks() - s_graphics_wait_start;
+		return ticks;
 	}
 
 	void Deadline(u64 target)

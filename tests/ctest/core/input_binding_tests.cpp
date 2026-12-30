@@ -697,6 +697,71 @@ TEST(NetplayLocalSlowdown, TriggersAfterSustainedSlowdownAndRecovers)
 	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
 }
 
+TEST(NetplayAutoScale, StepsDownOnlyAfterGraceOnSustainedGraphicsSlowdownWithCooldown)
+{
+	Netplay::AutoScaleTracker tracker;
+
+	// Ignored on non-hardware renderers (Software, Null, Auto) and at Native (1x).
+	for (int i = 0; i < 4; ++i)
+	{
+		EXPECT_FALSE(tracker.Update(false, 4.0f, 300, 10000.0 + i * 1000.0, 80.0f, 0.2f, 80.0).has_value());
+		EXPECT_FALSE(tracker.Update(true, 1.0f, 300, 10000.0 + i * 1000.0, 80.0f, 0.2f, 80.0).has_value());
+	}
+
+	// Startup grace ignores the first 180 frames even under heavy graphics-bound slowdown.
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 60, 1000.0, 70.0f, 0.2f, 120.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 120, 2000.0, 70.0f, 0.2f, 120.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 179, 3000.0, 70.0f, 0.2f, 120.0).has_value());
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+
+	// Remote-wait and non-graphics-bound slowdowns do not accumulate.
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 240, 4000.0, 80.0f, 2.5f, 80.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 300, 5000.0, 80.0f, 0.2f, 29.9).has_value());
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+
+	// Three consecutive qualifying windows step 5x -> 4x and hold pending until applied.
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 360, 6000.0, 90.0f, 0.5f, 30.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 5.0f, 420, 7000.0, 90.0f, 0.5f, 40.0).has_value());
+	EXPECT_EQ(tracker.Update(true, 5.0f, 480, 8000.0, 94.9f, 1.9f, 50.0), std::optional<float>(4.0f));
+	EXPECT_TRUE(tracker.pending);
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 540, 15000.0, 80.0f, 0.1f, 90.0).has_value());
+
+	// 5-second cooldown after applying suppresses immediate re-triggering.
+	tracker.pending = false;
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 600, 9000.0, 80.0f, 0.1f, 90.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 660, 10000.0, 80.0f, 0.1f, 90.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 720, 12999.0, 80.0f, 0.1f, 90.0).has_value());
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+
+	// After cooldown expires (13000 ms), three more slow windows step 4x -> 3x.
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 780, 13000.0, 80.0f, 0.1f, 90.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 4.0f, 840, 14000.0, 80.0f, 0.1f, 90.0).has_value());
+	EXPECT_EQ(tracker.Update(true, 4.0f, 900, 15000.0, 80.0f, 0.1f, 90.0), std::optional<float>(3.0f));
+
+	// Fast windows reset the streak and never step back up.
+	tracker.pending = false;
+	EXPECT_FALSE(tracker.Update(true, 3.0f, 1200, 21000.0, 85.0f, 0.1f, 60.0).has_value());
+	EXPECT_FALSE(tracker.Update(true, 3.0f, 1260, 22000.0, 95.0f, 0.1f, 60.0).has_value());
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+
+	// Fractional and final step clamp cleanly down to 1x (never below).
+	EXPECT_EQ(Netplay::AutoScaleTracker::NextScale(2.5f), 2.0f);
+	EXPECT_EQ(Netplay::AutoScaleTracker::NextScale(2.0f), 1.0f);
+	EXPECT_EQ(Netplay::AutoScaleTracker::NextScale(1.5f), 1.0f);
+	EXPECT_EQ(Netplay::AutoScaleTracker::NextScale(1.0f), 1.0f);
+
+	tracker.Reset();
+	EXPECT_EQ(tracker.consecutive_slow_seconds, 0u);
+	EXPECT_EQ(tracker.cooldown_until_ms, 0.0);
+	EXPECT_FALSE(tracker.pending);
+}
+
+TEST(NetplayAutoScale, FormatsEnglishResolutionNotices)
+{
+	EXPECT_EQ(Netplay::FormatAutoScaleOSDMessage(3.0f), "Resolution lowered to 3× to keep full speed");
+	EXPECT_EQ(Netplay::FormatAutoScaleOSDMessage(1.0f), "Resolution lowered to 1× (Native) to keep full speed");
+}
+
 TEST(PadAppDefaults, ResolvesAppDeadzoneForBothPadsAndPreservesGenericMode)
 {
 	const auto* ci = Pad::GetControllerInfo(Pad::ControllerType::DualShock2);

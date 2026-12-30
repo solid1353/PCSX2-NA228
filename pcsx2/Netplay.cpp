@@ -14,6 +14,7 @@
 #include "Config.h"
 #include "Counters.h"
 #include "Host.h"
+#include "GS/GS.h"
 #include "GS/GSCapture.h"
 #include "Input/InputManager.h"
 #include "MemoryTypes.h"
@@ -309,6 +310,17 @@ namespace Netplay
 	static PreMatchPingEstimator s_prematch_ping;
 	static std::optional<u32> s_previous_rtt_us;
 	static LocalSlowdownTracker s_local_slowdown;
+	struct PendingAutoScale
+	{
+		float old_scale = 1.0f;
+		float new_scale = 1.0f;
+		float speed_percent = 0.0f;
+		float avg_wait_ms = 0.0f;
+		double graphics_ms = 0.0;
+	};
+	static AutoScaleTracker s_auto_scale;
+	static std::optional<PendingAutoScale> s_pending_auto_scale;
+	static u64 s_window_graphics_ticks = 0;
 	// A zero Start value is valid (zero ping, zero delay and the default cap).
 	static std::optional<u64> s_start_value;
 	static bool s_start_acknowledged = false;
@@ -1402,6 +1414,42 @@ namespace Netplay
 		return TRANSLATE_STR("Netplay", "Netplay: the match starts.");
 	}
 
+	std::string FormatAutoScaleOSDMessage(float new_scale)
+	{
+		const u32 scale = static_cast<u32>(std::lround(std::max(1.0f, new_scale)));
+		if (scale <= 1)
+			return TRANSLATE_STR("Netplay", "Resolution lowered to 1× (Native) to keep full speed");
+		return fmt::format(TRANSLATE_FS("Netplay", "Resolution lowered to {}× to keep full speed"), scale);
+	}
+
+	static bool IsHardwareRenderer(GSRendererType renderer)
+	{
+		return renderer == GSRendererType::DX11 || renderer == GSRendererType::DX12 ||
+			   renderer == GSRendererType::OGL || renderer == GSRendererType::VK ||
+			   renderer == GSRendererType::Metal;
+	}
+
+	static void MaybeApplyAutoScale()
+	{
+		if (!s_pending_auto_scale)
+			return;
+		const PendingAutoScale step = *std::exchange(s_pending_auto_scale, std::nullopt);
+		s_auto_scale.pending = false;
+		if (!IsLiveMatch() || !MTGS::IsOpen() || !IsHardwareRenderer(GSGetCurrentRenderer()))
+			return;
+		const float current_scale = EmuConfig.GS.UpscaleMultiplier;
+		if (!std::isfinite(current_scale) || current_scale <= 1.0f || step.new_scale >= current_scale)
+			return;
+
+		// In-memory only: never write PCSX2.ini so saved offline resolution stays unchanged.
+		EmuConfig.GS.UpscaleMultiplier = step.new_scale;
+		MTGS::ApplySettings();
+		Console.WriteLnFmt(
+			"Netplay: lowered resolution scale from {:.3g}x to {:.0f}x (speed {:.0f}%, avg wait {:.2f} ms/frame, graphics {:.1f} ms).",
+			step.old_scale, step.new_scale, step.speed_percent, step.avg_wait_ms, step.graphics_ms);
+		Host::AddKeyedOSDMessage("NetplayAutoScale", FormatAutoScaleOSDMessage(step.new_scale), Host::OSD_INFO_DURATION);
+	}
+
 	u64 LiveTiming::SelectStart(u32 ping_ms)
 	{
 		if (!fixed)
@@ -2158,6 +2206,22 @@ namespace Netplay
 
 		const float avg_wait_ms = frames != 0 ? (total_wait_ms / static_cast<float>(frames)) : 0.0f;
 		const bool local_slowdown = s_local_slowdown.Update(speed, avg_wait_ms);
+		const u64 graphics_ticks = NetplayTiming::GetGraphicsWaitTicks();
+		const double graphics_ms = graphics_ticks >= s_window_graphics_ticks
+			? static_cast<double>(graphics_ticks - s_window_graphics_ticks) * 1000.0 / static_cast<double>(GetTickFrequency())
+			: 0.0;
+		s_window_graphics_ticks = graphics_ticks;
+		if (IsLiveMatch() && s_live && s_live->started)
+		{
+			const double elapsed_since_start_ms = Common::Timer::ConvertValueToMilliseconds(now - s_live->started);
+			const float current_scale = EmuConfig.GS.UpscaleMultiplier;
+			if (const std::optional<float> new_scale = s_auto_scale.Update(
+					IsHardwareRenderer(GSGetCurrentRenderer()), current_scale, s_frame, elapsed_since_start_ms,
+					speed, avg_wait_ms, graphics_ms))
+			{
+				s_pending_auto_scale = PendingAutoScale{current_scale, *new_scale, speed, avg_wait_ms, graphics_ms};
+			}
+		}
 
 		float ping_ms;
 		{
@@ -2827,6 +2891,9 @@ namespace Netplay
 		const RoomState room = GetRoomState();
 		s_live_ping_ms = room.ping_ms;
 		s_local_slowdown.Reset();
+		s_auto_scale.Reset();
+		s_pending_auto_scale.reset();
+		s_window_graphics_ticks = NetplayTiming::GetGraphicsWaitTicks();
 		{
 			std::lock_guard lock(s_stats_mutex);
 			s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
@@ -2866,7 +2933,10 @@ namespace Netplay
 			s_window_first_frame = s_frame;
 		}
 		else if (Common::Timer::ConvertValueToMilliseconds(vsync_start - s_window_start) >= STATS_WINDOW_MS)
+		{
 			EndStatsWindow(vsync_start);
+			MaybeApplyAutoScale();
+		}
 
 		// Always drain arrived packets, even when we can advance without waiting.
 		Receive(0.0);
@@ -3046,6 +3116,7 @@ namespace Netplay
 		Input held = NEUTRAL_INPUT;
 		if (!ReconcileLive(frame, held) || s_local[frame % RING_SIZE].tag != frame + 1)
 			return false;
+		MaybeApplyAutoScale();
 		const Slot& remote = s_remote[frame % RING_SIZE];
 		const bool predicted = remote.tag != frame + 1;
 		const Inputs inputs = PlayerInputs(frame, predicted ? held : remote.input);
@@ -3320,6 +3391,7 @@ namespace Netplay
 		Input held = NEUTRAL_INPUT;
 		if (!ReconcileLive(frame, held) || s_local[frame % RING_SIZE].tag != frame + 1)
 			return false;
+		MaybeApplyAutoScale();
 		const Slot& remote = s_remote[frame % RING_SIZE];
 		const bool predicted = remote.tag != frame + 1;
 		const Inputs inputs = PlayerInputs(frame, predicted ? held : remote.input);
@@ -3408,6 +3480,9 @@ namespace Netplay
 		s_prematch_ping.Reset();
 		s_previous_rtt_us.reset();
 		s_local_slowdown.Reset();
+		s_auto_scale.Reset();
+		s_pending_auto_scale.reset();
+		s_window_graphics_ticks = 0;
 		s_start_value.reset();
 		s_start_acknowledged = false;
 		s_heard_from_peer = false;

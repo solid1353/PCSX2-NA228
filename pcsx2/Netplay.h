@@ -6,7 +6,9 @@
 #include "common/Pcsx2Defs.h"
 #include "pcsx2/NA228Detection.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <span>
@@ -115,6 +117,61 @@ namespace Netplay
 		}
 	};
 
+	struct AutoScaleTracker
+	{
+		static constexpr u32 STARTUP_GRACE_FRAMES = 180;
+		static constexpr float SPEED_THRESHOLD_PERCENT = LocalSlowdownTracker::SPEED_THRESHOLD_PERCENT;
+		static constexpr float MAX_REMOTE_WAIT_MS = LocalSlowdownTracker::MAX_REMOTE_WAIT_MS;
+		static constexpr double MIN_GRAPHICS_WAIT_MS = 30.0;
+		static constexpr u32 REQUIRED_SECONDS = LocalSlowdownTracker::REQUIRED_SECONDS;
+		static constexpr double COOLDOWN_MS = 5000.0;
+
+		u32 consecutive_slow_seconds = 0;
+		double cooldown_until_ms = 0.0;
+		bool pending = false;
+
+		static float NextScale(float current_scale)
+		{
+			if (!std::isfinite(current_scale) || current_scale <= 1.0f)
+				return current_scale;
+			return std::max(1.0f, std::ceil(current_scale) - 1.0f);
+		}
+
+		void Reset()
+		{
+			consecutive_slow_seconds = 0;
+			cooldown_until_ms = 0.0;
+			pending = false;
+		}
+
+		std::optional<float> Update(bool is_hardware_renderer, float current_scale, u32 frame, double elapsed_ms,
+			float speed_percent, float avg_wait_ms, double graphics_ms)
+		{
+			if (!is_hardware_renderer || !std::isfinite(current_scale) || current_scale <= 1.0f || pending ||
+				frame < STARTUP_GRACE_FRAMES || elapsed_ms < cooldown_until_ms)
+			{
+				consecutive_slow_seconds = 0;
+				return std::nullopt;
+			}
+
+			if (speed_percent < SPEED_THRESHOLD_PERCENT && avg_wait_ms < MAX_REMOTE_WAIT_MS &&
+				graphics_ms >= MIN_GRAPHICS_WAIT_MS)
+			{
+				if (++consecutive_slow_seconds >= REQUIRED_SECONDS)
+				{
+					consecutive_slow_seconds = 0;
+					cooldown_until_ms = elapsed_ms + COOLDOWN_MS;
+					pending = true;
+					return NextScale(current_scale);
+				}
+				return std::nullopt;
+			}
+
+			consecutive_slow_seconds = 0;
+			return std::nullopt;
+		}
+	};
+
 	struct ReadyBarrier
 	{
 		bool local_ready = false;
@@ -155,6 +212,7 @@ namespace Netplay
 	};
 
 	std::string FormatMatchStartOSDMessage(bool chat_enabled, std::string_view chat_shortcut);
+	std::string FormatAutoScaleOSDMessage(float new_scale);
 
 	struct ReplayVideo
 	{
