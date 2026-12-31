@@ -18,9 +18,9 @@ IF EXIST "%ProgramFiles%\Git\bin\git.exe" SET "GITPATH=%ProgramFiles%\Git\bin"
 IF EXIST "%ProgramW6432%\Git\bin\git.exe" SET "GITPATH=%ProgramW6432%\Git\bin"
 IF DEFINED GITPATH SET "PATH=%PATH%;%GITPATH%"
 
-git describe --tags > NUL 2>NUL
+git describe --tags --match "v*" > NUL 2>NUL
 if !ERRORLEVEL! EQU 0 (
-  FOR /F %%i IN ('"git describe --tags 2> NUL"') do (
+  FOR /F %%i IN ('git describe --tags --match "v*" 2^> NUL') do (
     set GIT_REV=%%i
   )
 ) else (
@@ -68,12 +68,12 @@ if !ERRORLEVEL! EQU 0 (
   :: Local branches
   echo #define GIT_REV "%GIT_REV%" >> "%CD%\svnrev.h"
   echo #define GIT_TAGGED_COMMIT 0 >> "%CD%\svnrev.h"
-  echo %GIT_REV%|FINDSTR /R "^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]-*" > NUL
+  echo %GIT_REV%|FINDSTR /R "^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*-*" > NUL
   if !ERRORLEVEL! EQU 0 (
     FOR /F "tokens=1,2,3 delims=v." %%a in ("%GIT_REV%") DO (
       echo #define GIT_TAG_HI %%a >> "%CD%\svnrev.h"
       echo #define GIT_TAG_MID %%b >> "%CD%\svnrev.h"
-      FOR /F "tokens=1 delims=-" %%d in ("%%c%") DO (
+      FOR /F "tokens=1 delims=-" %%d in ("%%c") DO (
         echo #define GIT_TAG_LO %%d >> "%CD%\svnrev.h"
       )
     )
