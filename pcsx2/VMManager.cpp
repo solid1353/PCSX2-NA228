@@ -1687,7 +1687,7 @@ namespace
 				continue;
 			const auto sources = ConfigChild(catalog->crootref(), "sources");
 			const std::string checksum = fmt::format("{:08X}", crc);
-			for (const ryml::csubstr game : {"UN1", "UN2", "UN2_JP", "UN3", "UN4", "UN5", "NA2"})
+			for (const ryml::csubstr game : {"UN1", "UN2", "UN2J", "UN3", "UN4", "UN5", "NA2"})
 			{
 				const auto entry = ConfigChild(sources, game);
 				if (ConfigValue(ConfigChild(entry, "serial")) == serial && ConfigValue(ConfigChild(entry, "crc")) == checksum)
