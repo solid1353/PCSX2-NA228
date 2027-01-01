@@ -461,6 +461,7 @@ namespace Netplay
 		u32 settles = 0;
 		double settled_ms = 0;
 		double lead_frames = 0;
+		std::optional<float> auto_scale_ceiling;
 		Common::Timer::Value started = 0;
 		Common::Timer::Value exec_start = 0;
 		Common::Timer::Value exec_ticks = 0;
@@ -1435,7 +1436,7 @@ namespace Netplay
 			return;
 		const PendingAutoScale step = *std::exchange(s_pending_auto_scale, std::nullopt);
 		s_auto_scale.pending = false;
-		if (!IsLiveMatch() || !MTGS::IsOpen() || !IsHardwareRenderer(GSGetCurrentRenderer()))
+		if (!s_live || !IsLiveMatch() || !MTGS::IsOpen() || !IsHardwareRenderer(GSGetCurrentRenderer()))
 			return;
 		const float current_scale = EmuConfig.GS.UpscaleMultiplier;
 		if (!std::isfinite(current_scale) || current_scale <= 1.0f || step.new_scale >= current_scale)
@@ -1444,6 +1445,7 @@ namespace Netplay
 		// In-memory only: never write PCSX2.ini so saved offline resolution stays unchanged.
 		EmuConfig.GS.UpscaleMultiplier = step.new_scale;
 		MTGS::ApplySettings();
+		s_live->auto_scale_ceiling = step.new_scale;
 		Console.WriteLnFmt(
 			"Netplay: lowered resolution scale from {:.3g}x to {:.0f}x (speed {:.0f}%, avg wait {:.2f} ms/frame, graphics {:.1f} ms).",
 			step.old_scale, step.new_scale, step.speed_percent, step.avg_wait_ms, step.graphics_ms);
@@ -2175,6 +2177,13 @@ namespace Netplay
 		}
 	}
 
+	static void BeginStatsWindow(Common::Timer::Value now, u32 frame)
+	{
+		s_window_start = now;
+		s_window_first_frame = frame;
+		s_window_graphics_ticks = NetplayTiming::GetGraphicsWaitTicks();
+	}
+
 	// Settle a sustained lead through the frame limiter, leaving input timing fixed.
 	static void EndStatsWindow(Common::Timer::Value now)
 	{
@@ -2210,14 +2219,14 @@ namespace Netplay
 		const double graphics_ms = graphics_ticks >= s_window_graphics_ticks
 			? static_cast<double>(graphics_ticks - s_window_graphics_ticks) * 1000.0 / static_cast<double>(GetTickFrequency())
 			: 0.0;
-		s_window_graphics_ticks = graphics_ticks;
 		if (IsLiveMatch() && s_live && s_live->started)
 		{
+			const double graphics_ms_per_second = graphics_ms * 1000.0 / elapsed_ms;
 			const double elapsed_since_start_ms = Common::Timer::ConvertValueToMilliseconds(now - s_live->started);
 			const float current_scale = EmuConfig.GS.UpscaleMultiplier;
 			if (const std::optional<float> new_scale = s_auto_scale.Update(
 					IsHardwareRenderer(GSGetCurrentRenderer()), current_scale, s_frame, elapsed_since_start_ms,
-					speed, avg_wait_ms, graphics_ms))
+					speed, avg_wait_ms, graphics_ms_per_second))
 			{
 				s_pending_auto_scale = PendingAutoScale{current_scale, *new_scale, speed, avg_wait_ms, graphics_ms};
 			}
@@ -2253,8 +2262,7 @@ namespace Netplay
 		s_reported_longest_wait = static_cast<u16>(std::min(s_window_longest_wait_ms, 65535.0f));
 		ReportLive(false, MillisecondsSince(s_live->started));
 
-		s_window_start = now;
-		s_window_first_frame = s_frame;
+		BeginStatsWindow(now, s_frame);
 		s_window_waits_ms.clear();
 		s_window_lead_frames = 0.0;
 		s_window_waits = 0;
@@ -2893,7 +2901,6 @@ namespace Netplay
 		s_local_slowdown.Reset();
 		s_auto_scale.Reset();
 		s_pending_auto_scale.reset();
-		s_window_graphics_ticks = NetplayTiming::GetGraphicsWaitTicks();
 		{
 			std::lock_guard lock(s_stats_mutex);
 			s_stats = {static_cast<float>(room.ping_ms), s_config.timing.delay, 0};
@@ -2928,10 +2935,7 @@ namespace Netplay
 		}
 		s_last_vsync = vsync_start;
 		if (s_window_start == 0)
-		{
-			s_window_start = vsync_start;
-			s_window_first_frame = s_frame;
-		}
+			BeginStatsWindow(vsync_start, s_frame);
 		else if (Common::Timer::ConvertValueToMilliseconds(vsync_start - s_window_start) >= STATS_WINDOW_MS)
 		{
 			EndStatsWindow(vsync_start);
@@ -3258,10 +3262,7 @@ namespace Netplay
 			}
 			s_last_vsync = now;
 			if (s_window_start == 0)
-			{
-				s_window_start = now;
-				s_window_first_frame = frame;
-			}
+				BeginStatsWindow(now, frame);
 			else if (Common::Timer::ConvertValueToMilliseconds(now - s_window_start) >= STATS_WINDOW_MS)
 			{
 				EndStatsWindow(now);
@@ -3714,6 +3715,9 @@ namespace Netplay
 		config.EnableFastBoot = true;
 		config.HostFs = false;
 		config.GS.HWDownloadMode = defaults.GS.HWDownloadMode;
+		// A settings reload (including the FPS toggle) must not undo this match's reductions.
+		if (s_live && s_live->auto_scale_ceiling)
+			config.GS.UpscaleMultiplier = std::min(*s_live->auto_scale_ceiling, config.GS.UpscaleMultiplier);
 		// They set how many EE cycles a VSync lasts.
 		config.GS.FramerateNTSC = defaults.GS.FramerateNTSC;
 		config.GS.FrameratePAL = defaults.GS.FrameratePAL;

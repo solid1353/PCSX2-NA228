@@ -239,6 +239,15 @@ struct RingCmdPacket_Vsync
 	u32 pad[3];
 };
 
+static void WaitForQueueSignal(Threading::UserspaceSemaphore& signal)
+{
+	if (signal.TryWait())
+		return;
+
+	const NetplayTiming::GraphicsWait wait;
+	signal.Wait();
+}
+
 void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 {
 	const NetplayTiming::Scope timing(NetplayTiming::CPU::GSQueue);
@@ -290,7 +299,7 @@ void MTGS::PostVsyncStart(bool registers_written, bool defer_present)
 	//Console.WriteLn( Color_Blue, "(EEcore Sleep) Vsync\t\tringpos=0x%06x, writepos=0x%06x", m_ReadPos.load(), m_WritePos.load() );
 
 	const NetplayTiming::Scope queue_wait(NetplayTiming::CPU::GSWait);
-	s_sem_Vsync.Wait();
+	WaitForQueueSignal(s_sem_Vsync);
 }
 
 void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
@@ -741,6 +750,7 @@ void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 		u32 startP1Packs = path.GetPendingGSPackets();
 		if (startP1Packs)
 		{
+			const NetplayTiming::GraphicsWait wait;
 			while (true)
 			{
 				// m_mtx_RingBufferBusy2.Wait();
@@ -753,6 +763,10 @@ void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 	}
 	else
 	{
+		// Still synchronize an empty ring, but only charge queued work, including
+		// rollback drains. Waking the worker and copying registers are separate.
+		const NetplayTiming::GraphicsWait wait(
+			s_ReadPos.load(std::memory_order_acquire) != s_WritePos.load(std::memory_order_relaxed));
 		if (!s_sem_event.WaitForEmpty())
 			pxFailRel("MTGS Thread Died");
 	}
@@ -864,7 +878,7 @@ void MTGS::GenericStall(uint size)
 			{
 				s_SignalRingEnable.store(true, std::memory_order_release);
 				SetEvent();
-				s_sem_OnRingReset.Wait();
+				WaitForQueueSignal(s_sem_OnRingReset);
 				readpos = s_ReadPos.load(std::memory_order_acquire);
 				//Console.WriteLn( Color_Blue, "(EEcore Awake) Report!\tringpos=0x%06x", readpos );
 
@@ -883,6 +897,7 @@ void MTGS::GenericStall(uint size)
 		{
 			//Console.WriteLn( Color_StrongGray, "(EEcore Spin) PrepDataPacket!" );
 			SetEvent();
+			const NetplayTiming::GraphicsWait wait;
 			while (true)
 			{
 				Threading::SpinWait();

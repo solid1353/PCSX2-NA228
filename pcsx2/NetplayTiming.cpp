@@ -277,15 +277,15 @@ namespace NetplayTiming
 		cpu_phase = phase;
 	}
 
-	void EnterGraphicsWait()
+	GraphicsWait::GraphicsWait(bool active) : m_active(active)
 	{
-		if (s_graphics_wait_depth++ == 0)
+		if (m_active && s_graphics_wait_depth++ == 0)
 			s_graphics_wait_start = GetCPUTicks();
 	}
 
-	void ExitGraphicsWait()
+	GraphicsWait::~GraphicsWait()
 	{
-		if (s_graphics_wait_depth > 0 && --s_graphics_wait_depth == 0)
+		if (m_active && --s_graphics_wait_depth == 0)
 			s_graphics_wait_ticks += GetCPUTicks() - s_graphics_wait_start;
 	}
 

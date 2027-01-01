@@ -25,8 +25,20 @@ namespace NetplayTiming
 	inline thread_local GS gs_phase = GS::Disabled;
 	void Switch(CPU phase);
 	void Switch(GS phase);
-	void EnterGraphicsWait();
-	void ExitGraphicsWait();
+
+	// Auto-scaling measures only the blocking part of a graphics operation,
+	// independently of the broader diagnostic phases and whether we record them.
+	class GraphicsWait
+	{
+	public:
+		explicit GraphicsWait(bool active = true);
+		~GraphicsWait();
+		GraphicsWait(const GraphicsWait&) = delete;
+		GraphicsWait& operator=(const GraphicsWait&) = delete;
+
+	private:
+		const bool m_active;
+	};
 	u64 GetGraphicsWaitTicks();
 
 	template <typename Phase>
@@ -35,14 +47,6 @@ namespace NetplayTiming
 	public:
 		explicit Scope(Phase next) : m_previous(Current())
 		{
-			if constexpr (std::is_same_v<Phase, CPU>)
-			{
-				if (next == CPU::GSWait || next == CPU::GSQueue)
-				{
-					m_graphics = true;
-					EnterGraphicsWait();
-				}
-			}
 			if (m_previous != Phase::Disabled && m_previous != next)
 				Switch(next);
 		}
@@ -50,11 +54,6 @@ namespace NetplayTiming
 		{
 			if (m_previous != Phase::Disabled && Current() != Phase::Disabled && Current() != m_previous)
 				Switch(m_previous);
-			if constexpr (std::is_same_v<Phase, CPU>)
-			{
-				if (m_graphics)
-					ExitGraphicsWait();
-			}
 		}
 		Scope(const Scope&) = delete;
 		Scope& operator=(const Scope&) = delete;
@@ -68,7 +67,6 @@ namespace NetplayTiming
 				return gs_phase;
 		}
 		const Phase m_previous;
-		bool m_graphics = false;
 	};
 
 	void Start(const std::string& recording, bool host, u32 delay, u32 cap);

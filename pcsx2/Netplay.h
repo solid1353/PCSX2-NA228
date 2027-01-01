@@ -122,7 +122,7 @@ namespace Netplay
 		static constexpr u32 STARTUP_GRACE_FRAMES = 180;
 		static constexpr float SPEED_THRESHOLD_PERCENT = LocalSlowdownTracker::SPEED_THRESHOLD_PERCENT;
 		static constexpr float MAX_REMOTE_WAIT_MS = LocalSlowdownTracker::MAX_REMOTE_WAIT_MS;
-		static constexpr double MIN_GRAPHICS_WAIT_MS = 30.0;
+		static constexpr double MIN_GRAPHICS_WAIT_MS_PER_SECOND = 30.0;
 		static constexpr u32 REQUIRED_SECONDS = LocalSlowdownTracker::REQUIRED_SECONDS;
 		static constexpr double COOLDOWN_MS = 5000.0;
 
@@ -145,7 +145,7 @@ namespace Netplay
 		}
 
 		std::optional<float> Update(bool is_hardware_renderer, float current_scale, u32 frame, double elapsed_ms,
-			float speed_percent, float avg_wait_ms, double graphics_ms)
+			float speed_percent, float avg_wait_ms, double graphics_ms_per_second)
 		{
 			if (!is_hardware_renderer || !std::isfinite(current_scale) || current_scale <= 1.0f || pending ||
 				frame < STARTUP_GRACE_FRAMES || elapsed_ms < cooldown_until_ms)
@@ -155,7 +155,7 @@ namespace Netplay
 			}
 
 			if (speed_percent < SPEED_THRESHOLD_PERCENT && avg_wait_ms < MAX_REMOTE_WAIT_MS &&
-				graphics_ms >= MIN_GRAPHICS_WAIT_MS)
+				graphics_ms_per_second >= MIN_GRAPHICS_WAIT_MS_PER_SECOND)
 			{
 				if (++consecutive_slow_seconds >= REQUIRED_SECONDS)
 				{
