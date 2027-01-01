@@ -112,6 +112,7 @@ namespace GameList
 
 		CompatibilityRating compatibility_rating = CompatibilityRating::Unknown;
 
+		bool operator==(const Entry&) const = default;
 		__fi bool IsDisc() const { return (type == EntryType::PS1Disc || type == EntryType::PS2Disc); }
 	};
 
@@ -138,7 +139,11 @@ namespace GameList
 	/// Populates the game list with files in the configured directories.
 	/// If invalidate_cache is set, all files will be re-scanned.
 	/// If only_cache is set, no new files will be scanned, only those present in the cache.
-	void Refresh(bool invalidate_cache, bool only_cache = false, ProgressCallback* progress = nullptr);
+	/// Optionally collect the scanned folders for directory notifications. An idle refresh
+	/// can stage entries off-screen and replace the visible list only after a complete scan.
+	bool Refresh(bool invalidate_cache, bool only_cache = false, ProgressCallback* progress = nullptr,
+		std::vector<std::string>* directories = nullptr, std::vector<Entry>* staged = nullptr);
+	void ReplaceEntries(std::vector<Entry> entries);
 
 	/// Re-scans a single entry in the game list.
 	bool RescanPath(const std::string& path);

@@ -64,10 +64,12 @@ namespace GameList
 	static bool GetIsoListEntry(const std::string& path, GameList::Entry* entry);
 
 	static bool GetGameListEntryFromCache(const std::string& path, GameList::Entry* entry);
-	static void ScanDirectory(const char* path, bool recursive, bool only_cache, const std::vector<std::string>& excluded_paths,
+	static const Entry* FindEntryForPath(const std::vector<Entry>& entries, const char* path);
+	static void ScanDirectory(std::vector<Entry>& entries, std::vector<std::string>* directories,
+		const char* path, bool recursive, bool only_cache, const std::vector<std::string>& excluded_paths,
 		const PlayedTimeMap& played_time_map, const INISettingsInterface& custom_attributes_ini, ProgressCallback* progress);
-	static bool AddFileFromCache(const std::string& path, std::time_t timestamp, const PlayedTimeMap& played_time_map);
-	static bool ScanFile(std::string path, std::time_t timestamp, std::unique_lock<std::recursive_mutex>& lock,
+	static bool AddFileFromCache(std::vector<Entry>& entries, const std::string& path, std::time_t timestamp, const PlayedTimeMap& played_time_map);
+	static bool ScanFile(std::vector<Entry>& entries, std::string path, std::time_t timestamp, std::unique_lock<std::recursive_mutex>& lock,
 		const PlayedTimeMap& played_time_map, const INISettingsInterface& custom_attributes_ini);
 
 	static void LoadCache();
@@ -696,7 +698,8 @@ static bool IsPathExcluded(const std::vector<std::string>& excluded_paths, const
 	return std::find_if(excluded_paths.begin(), excluded_paths.end(), [&path](const std::string& entry) { return !entry.empty() && path.starts_with(entry); }) != excluded_paths.end();
 }
 
-void GameList::ScanDirectory(const char* path, bool recursive, bool only_cache, const std::vector<std::string>& excluded_paths,
+void GameList::ScanDirectory(std::vector<Entry>& entries, std::vector<std::string>* directories,
+	const char* path, bool recursive, bool only_cache, const std::vector<std::string>& excluded_paths,
 	const PlayedTimeMap& played_time_map, const INISettingsInterface& custom_attributes_ini, ProgressCallback* progress)
 {
 	Console.WriteLn("Scanning %s%s", path, recursive ? " (recursively)" : "");
@@ -710,11 +713,17 @@ void GameList::ScanDirectory(const char* path, bool recursive, bool only_cache, 
 		progress->SetStatusText(
 			fmt::format(TRANSLATE_FS("GameList", "Scanning directory {}..."), path).c_str());
 
+	u32 flags = FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES;
+	if (recursive)
+		flags |= FILESYSTEM_FIND_RECURSIVE;
+	if (directories && !IsPathExcluded(excluded_paths, path))
+	{
+		directories->emplace_back(path);
+		if (recursive)
+			flags |= FILESYSTEM_FIND_FOLDERS;
+	}
 	FileSystem::FindResultsArray files;
-	FileSystem::FindFiles(path, "*",
-		recursive ? (FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES | FILESYSTEM_FIND_RECURSIVE) :
-					(FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES),
-		&files, progress);
+	FileSystem::FindFiles(path, "*", flags, &files, progress);
 
 	u32 files_scanned = 0;
 	progress->SetProgressRange(static_cast<u32>(files.size()));
@@ -724,20 +733,26 @@ void GameList::ScanDirectory(const char* path, bool recursive, bool only_cache, 
 	{
 		files_scanned++;
 
-		if (progress->IsCancelled() || !GameList::IsScannableFilename(ffd.FileName) || IsPathExcluded(excluded_paths, ffd.FileName))
+		if (progress->IsCancelled())
+			break;
+		if (ffd.Attributes & FILESYSTEM_FILE_ATTRIBUTE_DIRECTORY)
 		{
+			if (directories && !IsPathExcluded(excluded_paths, ffd.FileName))
+				directories->push_back(std::move(ffd.FileName));
 			continue;
 		}
+		if (!GameList::IsScannableFilename(ffd.FileName) || IsPathExcluded(excluded_paths, ffd.FileName))
+			continue;
 
 		std::unique_lock lock(s_mutex);
-		if (GetEntryForPath(ffd.FileName.c_str()) || AddFileFromCache(ffd.FileName, ffd.ModificationTime, played_time_map) || only_cache)
+		if (FindEntryForPath(entries, ffd.FileName.c_str()) || AddFileFromCache(entries, ffd.FileName, ffd.ModificationTime, played_time_map) || only_cache)
 		{
 			continue;
 		}
 
 		const std::string_view filename = Path::GetFileName(ffd.FileName);
 		progress->SetStatusText(fmt::format(TRANSLATE_FS("GameList", "Scanning {}..."), filename.data()).c_str());
-		ScanFile(std::move(ffd.FileName), ffd.ModificationTime, lock, played_time_map, custom_attributes_ini);
+		ScanFile(entries, std::move(ffd.FileName), ffd.ModificationTime, lock, played_time_map, custom_attributes_ini);
 		progress->SetProgressValue(files_scanned);
 	}
 
@@ -745,7 +760,7 @@ void GameList::ScanDirectory(const char* path, bool recursive, bool only_cache, 
 	progress->PopState();
 }
 
-bool GameList::AddFileFromCache(const std::string& path, std::time_t timestamp, const PlayedTimeMap& played_time_map)
+bool GameList::AddFileFromCache(std::vector<Entry>& entries, const std::string& path, std::time_t timestamp, const PlayedTimeMap& played_time_map)
 {
 	Entry entry;
 	if (!GetGameListEntryFromCache(path, &entry) || entry.last_modified_time != timestamp)
@@ -762,11 +777,11 @@ bool GameList::AddFileFromCache(const std::string& path, std::time_t timestamp, 
 		entry.total_played_time = iter->second.total_played_time;
 	}
 
-	s_entries.push_back(std::move(entry));
+	entries.push_back(std::move(entry));
 	return true;
 }
 
-bool GameList::ScanFile(std::string path, std::time_t timestamp, std::unique_lock<std::recursive_mutex>& lock,
+bool GameList::ScanFile(std::vector<Entry>& entries, std::string path, std::time_t timestamp, std::unique_lock<std::recursive_mutex>& lock,
 	const PlayedTimeMap& played_time_map, const INISettingsInterface& custom_attributes_ini)
 {
 	// don't block UI while scanning
@@ -819,11 +834,11 @@ bool GameList::ScanFile(std::string path, std::time_t timestamp, std::unique_loc
 
 	// remove if present
 	auto it = std::find_if(
-		s_entries.begin(), s_entries.end(), [&entry](const Entry& existing_entry) { return (existing_entry.path == entry.path); });
-	if (it != s_entries.end())
-		s_entries.erase(it);
+		entries.begin(), entries.end(), [&entry](const Entry& existing_entry) { return (existing_entry.path == entry.path); });
+	if (it != entries.end())
+		entries.erase(it);
 
-	s_entries.push_back(std::move(entry));
+	entries.push_back(std::move(entry));
 	return true;
 }
 
@@ -839,8 +854,13 @@ const GameList::Entry* GameList::GetEntryByIndex(u32 index)
 
 const GameList::Entry* GameList::GetEntryForPath(const char* path)
 {
+	return FindEntryForPath(s_entries, path);
+}
+
+const GameList::Entry* GameList::FindEntryForPath(const std::vector<Entry>& entries, const char* path)
+{
 	const size_t path_length = std::strlen(path);
-	for (const Entry& entry : s_entries)
+	for (const Entry& entry : entries)
 	{
 		if (entry.path.size() == path_length && StringUtil::Strcasecmp(entry.path.c_str(), path) == 0)
 			return &entry;
@@ -876,7 +896,14 @@ u32 GameList::GetEntryCount()
 	return static_cast<u32>(s_entries.size());
 }
 
-void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback* progress /* = nullptr */)
+void GameList::ReplaceEntries(std::vector<Entry> entries)
+{
+	std::unique_lock lock(s_mutex);
+	s_entries.swap(entries);
+}
+
+bool GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback* progress,
+	std::vector<std::string>* directories, std::vector<Entry>* staged)
 {
 	if (!progress)
 		progress = ProgressCallback::NullProgressCallback;
@@ -885,7 +912,7 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 	if (!cdvdLock(&cdvd_lock_error))
 	{
 		progress->DisplayError(cdvd_lock_error.GetDescription().c_str());
-		return;
+		return false;
 	}
 
 	ScopedGuard unlock_cdvd = &cdvdUnlock;
@@ -897,6 +924,8 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 
 	// don't delete the old entries, since the frontend might still access them
 	std::vector<Entry> old_entries;
+	std::vector<Entry>& entries = staged ? *staged : s_entries;
+	if (!staged)
 	{
 		std::unique_lock lock(s_mutex);
 		old_entries.swap(s_entries);
@@ -921,7 +950,7 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 			if (progress->IsCancelled())
 				break;
 
-			ScanDirectory(dir.c_str(), false, only_cache, excluded_paths, played_time, custom_attributes_ini, progress);
+			ScanDirectory(entries, directories, dir.c_str(), false, only_cache, excluded_paths, played_time, custom_attributes_ini, progress);
 			progress->SetProgressValue(++directory_counter);
 		}
 		for (const std::string& dir : recursive_dirs)
@@ -929,7 +958,7 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 			if (progress->IsCancelled())
 				break;
 
-			ScanDirectory(dir.c_str(), true, only_cache, excluded_paths, played_time, custom_attributes_ini, progress);
+			ScanDirectory(entries, directories, dir.c_str(), true, only_cache, excluded_paths, played_time, custom_attributes_ini, progress);
 			progress->SetProgressValue(++directory_counter);
 		}
 	}
@@ -937,6 +966,7 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 	// don't need unused cache entries
 	CloseCacheFileStream();
 	s_cache_map.clear();
+	return !progress->IsCancelled();
 }
 
 bool GameList::RescanPath(const std::string& path)
@@ -959,7 +989,7 @@ bool GameList::RescanPath(const std::string& path)
 	}
 
 	// re-scan!
-	if (!ScanFile(path, sd.ModificationTime, lock, played_time, custom_attributes_ini))
+	if (!ScanFile(s_entries, path, sd.ModificationTime, lock, played_time, custom_attributes_ini))
 		return true;
 
 	// update cache.. this is far from ideal, but since everything's variable length, all we can do.

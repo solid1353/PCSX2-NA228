@@ -20,8 +20,12 @@ AsyncRefreshProgressCallback::AsyncRefreshProgressCallback(bool popup_on_error, 
 
 void AsyncRefreshProgressCallback::Cancel()
 {
-	// Not atomic, but we don't need to cancel immediately.
-	m_cancelled = true;
+	m_cancel_requested.store(true, std::memory_order_relaxed);
+}
+
+bool AsyncRefreshProgressCallback::IsCancelled() const
+{
+	return m_cancel_requested.load(std::memory_order_relaxed);
 }
 
 void AsyncRefreshProgressCallback::SetStatusText(const char* text)
@@ -102,10 +106,11 @@ void AsyncRefreshProgressCallback::fireUpdate()
 	m_parent->refreshProgress(m_status_text, m_last_value, m_last_range);
 }
 
-GameListRefreshThread::GameListRefreshThread(bool invalidate_cache, bool popup_on_error)
+GameListRefreshThread::GameListRefreshThread(bool invalidate_cache, bool popup_on_error, bool idle)
 	: QThread()
 	, m_progress(popup_on_error, this)
 	, m_invalidate_cache(invalidate_cache)
+	, m_idle(idle)
 {
 }
 
@@ -118,7 +123,8 @@ void GameListRefreshThread::cancel()
 
 void GameListRefreshThread::run()
 {
-	GameList::Refresh(m_invalidate_cache, false, &m_progress);
+	m_complete = GameList::Refresh(m_invalidate_cache, false, &m_progress,
+		Host::InBatchMode() ? nullptr : &m_directories, m_idle ? &m_entries : nullptr);
 	emit refreshComplete();
 }
 

@@ -368,6 +368,13 @@ void GameListModel::refresh()
 	endResetModel();
 }
 
+void GameListModel::replaceEntries(std::vector<GameList::Entry> entries)
+{
+	beginResetModel();
+	GameList::ReplaceEntries(std::move(entries));
+	endResetModel();
+}
+
 bool GameListModel::titlesLessThan(const int left_row, const int right_row) const
 {
 	if (left_row < 0 || left_row >= static_cast<int>(GameList::GetEntryCount()) || right_row < 0 ||
@@ -382,7 +389,30 @@ bool GameListModel::titlesLessThan(const int left_row, const int right_row) cons
 				QString::fromStdString(right->GetTitleSort(m_prefer_english_titles))) < 0;
 }
 
-bool GameListModel::lessThan(const QModelIndex& left_index, const QModelIndex& right_index, const int column) const
+// The build name carries local time in sortable order. Disc serials can also belong
+// to unmodified games, and users can override the title displayed in the list.
+static std::string_view GetBuildTimestamp(const GameList::Entry& entry)
+{
+	constexpr std::string_view prefix = "NA2.28 - ";
+	constexpr std::string_view stamp = "0000-00-00 00.00.00";
+	constexpr std::string_view separator = " - ";
+	constexpr std::string_view extension = ".iso";
+	const std::string_view file = Path::GetFileName(entry.path);
+	if (entry.type != GameList::EntryType::PS2Disc || !file.starts_with(prefix) || !StringUtil::EndsWithNoCase(file, extension))
+		return {};
+
+	const std::string_view rest = file.substr(prefix.size());
+	if (rest.size() <= stamp.size() + separator.size() + extension.size() || !rest.substr(stamp.size()).starts_with(separator))
+		return {};
+	for (size_t i = 0; i < stamp.size(); i++)
+	{
+		if (stamp[i] == '0' ? (rest[i] < '0' || rest[i] > '9') : (rest[i] != stamp[i]))
+			return {};
+	}
+	return rest.substr(0, stamp.size());
+}
+
+bool GameListModel::lessThan(const QModelIndex& left_index, const QModelIndex& right_index, bool pin_builds) const
 {
 	if (!left_index.isValid() || !right_index.isValid())
 		return false;
@@ -401,7 +431,16 @@ bool GameListModel::lessThan(const QModelIndex& left_index, const QModelIndex& r
 	if (!left || !right)
 		return false;
 
-	switch (column)
+	if (pin_builds)
+	{
+		const std::string_view left_stamp = GetBuildTimestamp(*left);
+		const std::string_view right_stamp = GetBuildTimestamp(*right);
+		if (left_stamp != right_stamp)
+			return left_stamp > right_stamp;
+		return titlesLessThan(left_row, right_row);
+	}
+
+	switch (left_index.column())
 	{
 		case Column_Type:
 		{

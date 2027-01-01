@@ -21,7 +21,9 @@ Q_DECLARE_METATYPE(const GameList::Entry*);
 class GameListModel;
 class GameListSortModel;
 class GameListRefreshThread;
+class QFileSystemWatcher;
 class QShortcut;
+class QTimer;
 
 class GameListGridListView : public QListView
 {
@@ -49,6 +51,8 @@ public:
 	__fi GameListModel* getModel() const { return m_model; }
 
 	void initialize();
+	void setBuildsPinned(bool pinned);
+	void setIdleRefreshEnabled(bool enabled);
 	void reloadHotkeyBindings();
 	void resizeTableViewColumnsToFit();
 
@@ -120,6 +124,11 @@ protected:
 	bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+	void updateDirectoryWatcher();
+	void stopDirectoryWatcher();
+	void updateWatchedDirectories(const std::vector<std::string>& directories);
+	void applyIdleRefresh(std::vector<GameList::Entry> entries);
+	void startRefresh(bool invalidate_cache, bool popup_on_error, bool idle);
 	void loadTableHeaderState();
 	void applyTableHeaderDefaults();
 	void resetTableHeaderToDefault();
@@ -139,6 +148,9 @@ private:
 	Ui::EmptyGameListWidget m_empty_ui;
 
 	GameListRefreshThread* m_refresh_thread = nullptr;
+	bool m_idle_refresh_enabled = false;
+	QFileSystemWatcher* m_directory_watcher = nullptr;
+	QTimer* m_refresh_timer = nullptr;
 	std::vector<std::pair<const char*, QShortcut*>> m_hotkey_shortcuts;
 
 	QMovie* m_background_movie = nullptr;

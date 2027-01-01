@@ -21,7 +21,10 @@
 
 #include <QtCore/QSortFilterProxyModel>
 #include <QtCore/QDir>
+#include <QtCore/QFileSystemWatcher>
+#include <QtCore/QSet>
 #include <QtCore/QString>
+#include <QtCore/QTimer>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
 #include <QtGui/QPainter>
@@ -95,6 +98,14 @@ public:
 		endFilterChange(Direction::Rows);
 	}
 
+	void setBuildsPinned(bool pinned)
+	{
+		m_pin_builds = pinned;
+		// The user may already be sorting by title ascending, so the comparator
+		// can change even if the proxy's column and direction stay the same.
+		invalidate();
+	}
+
 	bool filterAcceptsRow(int source_row, const QModelIndex& source_parent) const override
 	{
 		if (m_filter_type != GameList::EntryType::Count ||
@@ -120,11 +131,12 @@ public:
 
 	bool lessThan(const QModelIndex& source_left, const QModelIndex& source_right) const override
 	{
-		return m_model->lessThan(source_left, source_right, source_left.column());
+		return m_model->lessThan(source_left, source_right, m_pin_builds);
 	}
 
 private:
 	GameListModel* m_model;
+	bool m_pin_builds = false;
 	GameList::EntryType m_filter_type = GameList::EntryType::Count;
 	GameList::Region m_filter_region = GameList::Region::Count;
 	QString m_filter_name;
@@ -408,6 +420,7 @@ void GameListWidget::initialize()
 		m_ui.stack->setCurrentIndex(0);
 
 	setFocusProxy(m_ui.stack->currentWidget());
+	connect(m_ui.stack, &QStackedWidget::currentChanged, this, &GameListWidget::updateDirectoryWatcher);
 
 	updateToolbar();
 	resizeTableViewColumnsToFit();
@@ -594,13 +607,137 @@ bool GameListWidget::getShowGridFullCoverTitles() const
 	return m_model->getShowFullCoverTitles();
 }
 
+void GameListWidget::setIdleRefreshEnabled(bool enabled)
+{
+	m_idle_refresh_enabled = enabled;
+	updateDirectoryWatcher();
+}
+
+void GameListWidget::stopDirectoryWatcher()
+{
+	delete m_directory_watcher;
+	m_directory_watcher = nullptr;
+	m_refresh_timer = nullptr;
+	if (m_refresh_thread && m_refresh_thread->isIdleRefresh())
+		m_refresh_thread->cancel();
+}
+
+static bool IsBrowsingGameList(const QWidget* list)
+{
+	const QWidget* const active = QApplication::activeWindow();
+	return (!active || active == list->window()) && !QApplication::activeModalWidget() &&
+		!QApplication::activePopupWidget() && QApplication::mouseButtons() == Qt::NoButton;
+}
+
+void GameListWidget::updateDirectoryWatcher()
+{
+	const bool empty_list = m_ui.stack->currentWidget() == m_empty_widget && m_ui.viewGameList->isChecked();
+	if (!m_idle_refresh_enabled || !isVisible() || window()->isMinimized() || (!isShowingGameList() && !empty_list))
+	{
+		stopDirectoryWatcher();
+		return;
+	}
+	if (m_directory_watcher)
+		return;
+
+	m_directory_watcher = new QFileSystemWatcher(this);
+	m_refresh_timer = new QTimer(m_directory_watcher);
+	m_refresh_timer->setSingleShot(true);
+	connect(m_directory_watcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
+		// Build creation, pruning and renames can produce a burst of notifications.
+		m_refresh_timer->start(500);
+	});
+	connect(m_refresh_timer, &QTimer::timeout, this, [this]() {
+		if (m_refresh_thread || !IsBrowsingGameList(this))
+		{
+			m_refresh_timer->start(500);
+			return;
+		}
+		startRefresh(false, false, true);
+	});
+
+	// A scan already in flight will provide the directory list. Otherwise catch
+	// up on changes made while the list was hidden or a game was running.
+	if (!m_refresh_thread || m_refresh_thread->isIdleRefresh())
+		m_refresh_timer->start(500);
+}
+
+void GameListWidget::updateWatchedDirectories(const std::vector<std::string>& directories)
+{
+	QSet<QString> wanted;
+	for (const std::string& path : directories)
+		wanted.insert(QDir::fromNativeSeparators(QString::fromStdString(path)));
+
+	const QStringList current = m_directory_watcher->directories();
+	for (const QString& path : current)
+	{
+		if (!wanted.remove(path))
+			m_directory_watcher->removePath(path);
+	}
+	if (!wanted.isEmpty())
+	{
+		// A removed or temporarily unavailable search root cannot be watched.
+		const QStringList missing = m_directory_watcher->addPaths(wanted.values());
+		// Catch changes between the initial enumeration and attaching a new watch.
+		// Unavailable roots retry less often, without affecting working watches.
+		if (!m_refresh_timer->isActive())
+			m_refresh_timer->start(missing.size() < wanted.size() ? 500 : 15000);
+	}
+}
+
+void GameListWidget::applyIdleRefresh(std::vector<GameList::Entry> entries)
+{
+	{
+		const auto lock = GameList::GetLock();
+		if (entries.size() == GameList::GetEntryCount())
+		{
+			u32 row = 0;
+			while (row < entries.size() && entries[row] == *GameList::GetEntryByIndex(row))
+				++row;
+			if (row == entries.size())
+				return;
+		}
+	}
+
+	// Capture the user's current selection at publication time, not scan start.
+	const auto selected = getSelectedEntry();
+	const int column = m_table_view->currentIndex().column();
+	const int vertical = m_table_view->verticalScrollBar()->value();
+	const int horizontal = m_table_view->horizontalScrollBar()->value();
+	const auto it = std::find_if(entries.begin(), entries.end(), [&selected](const GameList::Entry& entry) {
+		return selected && entry.path == selected->path;
+	});
+	const int row = it == entries.end() ? -1 : static_cast<int>(it - entries.begin());
+	m_model->replaceEntries(std::move(entries));
+	if (m_ui.stack->currentWidget() == m_empty_widget && m_model->rowCount() != 0)
+	{
+		m_ui.stack->setCurrentWidget(m_table_view);
+		setFocusProxy(m_table_view);
+	}
+	const QModelIndex current = m_sort_model->mapFromSource(m_model->index(row, column));
+	if (current.isValid())
+		m_table_view->selectionModel()->setCurrentIndex(current, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+	else if (selected)
+		emit refreshComplete();
+	m_table_view->doItemsLayout();
+	m_table_view->verticalScrollBar()->setValue(vertical);
+	m_table_view->horizontalScrollBar()->setValue(horizontal);
+}
+
 void GameListWidget::refresh(bool invalidate_cache, bool popup_on_error)
 {
+	if (m_refresh_timer)
+		m_refresh_timer->stop();
 	cancelRefresh();
+	startRefresh(invalidate_cache, popup_on_error, false);
+}
 
-	m_refresh_thread = new GameListRefreshThread(invalidate_cache, popup_on_error);
-	connect(m_refresh_thread, &GameListRefreshThread::refreshProgress, this, &GameListWidget::onRefreshProgress,
-		Qt::QueuedConnection);
+void GameListWidget::startRefresh(bool invalidate_cache, bool popup_on_error, bool idle)
+{
+	m_refresh_thread = new GameListRefreshThread(invalidate_cache, popup_on_error, idle);
+	if (!idle)
+		connect(m_refresh_thread, &GameListRefreshThread::refreshProgress, this, &GameListWidget::onRefreshProgress,
+			Qt::QueuedConnection);
 	connect(m_refresh_thread, &GameListRefreshThread::refreshComplete, this, &GameListWidget::onRefreshComplete,
 		Qt::QueuedConnection);
 	m_refresh_thread->start();
@@ -641,11 +778,24 @@ void GameListWidget::onRefreshProgress(const QString& status, int current, int t
 
 void GameListWidget::onRefreshComplete()
 {
-	m_model->refresh();
-	emit refreshComplete();
-
 	pxAssertRel(m_refresh_thread, "Has a refresh thread");
 	m_refresh_thread->wait();
+	if (m_directory_watcher && m_refresh_thread->completed())
+	{
+		updateWatchedDirectories(m_refresh_thread->directories());
+		if (m_refresh_thread->isIdleRefresh())
+		{
+			if (IsBrowsingGameList(this))
+				applyIdleRefresh(m_refresh_thread->takeEntries());
+			else
+				m_refresh_timer->start(500);
+		}
+	}
+	if (!m_refresh_thread->isIdleRefresh())
+	{
+		m_model->refresh();
+		emit refreshComplete();
+	}
 	delete m_refresh_thread;
 	m_refresh_thread = nullptr;
 
@@ -772,6 +922,19 @@ void GameListWidget::gridIntScale(int int_scale)
 	updateToolbar();
 }
 
+void GameListWidget::setBuildsPinned(bool pinned)
+{
+	// Keep the normal sort in the header, including in its saved layout. Only
+	// the shared list/grid proxy uses the pinned order.
+	m_table_view->setSortingEnabled(!pinned);
+	QHeaderView* const header = m_table_view->horizontalHeader();
+	header->setSectionsClickable(!pinned);
+	header->setSortIndicatorShown(!pinned);
+	m_sort_model->setBuildsPinned(pinned);
+	if (pinned)
+		m_sort_model->sort(GameListModel::Column_Title, Qt::AscendingOrder);
+}
+
 void GameListWidget::refreshGridCovers()
 {
 	m_model->refreshCovers();
@@ -887,12 +1050,14 @@ void GameListWidget::showEvent(QShowEvent* event)
 {
 	reloadHotkeyBindings();
 	QWidget::showEvent(event);
+	updateDirectoryWatcher();
 	updateCustomBackgroundState();
 	processBackgroundFrames();
 }
 
 void GameListWidget::hideEvent(QHideEvent* event)
 {
+	stopDirectoryWatcher();
 	QWidget::hideEvent(event);
 	updateCustomBackgroundState();
 }
@@ -1060,7 +1225,8 @@ void GameListWidget::resetTableHeaderToDefault()
 				column == GameListModel::Column_CRC || column == GameListModel::Column_FileTitle);
 		}
 		header->hideSection(GameListModel::Column_Cover);
-		header->setSortIndicator(DEFAULT_SORT_INDEX, DEFAULT_SORT_ORDER);
+		if (m_table_view->isSortingEnabled())
+			header->setSortIndicator(DEFAULT_SORT_INDEX, DEFAULT_SORT_ORDER);
 	}
 
 	Host::SetBaseStringSettingValue("GameListTableView", "HeaderState", header->saveState().toBase64());
@@ -1128,6 +1294,12 @@ void GameListWidget::rescanFile(const std::string& path)
 		return;
 	}
 
+	if (m_refresh_thread && m_refresh_thread->isIdleRefresh())
+	{
+		cancelRefresh();
+		if (m_refresh_timer)
+			m_refresh_timer->start(500);
+	}
 	GameList::RescanPath(path);
 	m_model->refresh();
 }

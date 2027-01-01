@@ -54,11 +54,12 @@ public:
 	__fi const QString& getColumnDisplayName(int column) { return m_column_display_names[column]; }
 
 	void refresh();
+	void replaceEntries(std::vector<GameList::Entry> entries);
 	void reloadThemeSpecificImages();
 
 	bool titlesLessThan(int left_row, int right_row) const;
 
-	bool lessThan(const QModelIndex& left_index, const QModelIndex& right_index, int column) const;
+	bool lessThan(const QModelIndex& left_index, const QModelIndex& right_index, bool pin_builds) const;
 
 	bool getShowCoverTitles() const { return m_show_titles_for_covers; }
 	void setShowCoverTitles(bool enabled) { m_show_titles_for_covers = enabled; }

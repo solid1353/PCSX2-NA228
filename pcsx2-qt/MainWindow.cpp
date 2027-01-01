@@ -580,6 +580,19 @@ void MainWindow::setupAdditionalUi()
 
 	m_game_list_widget = new GameListWidget(getContentParent());
 	m_game_list_widget->initialize();
+	if (!na228_app && !Host::InBatchMode())
+	{
+		QAction* const pin_builds = new QAction(tr("Pin NA2.28 Builds First"), m_ui.menuView);
+		pin_builds->setCheckable(true);
+		pin_builds->setChecked(Host::GetBaseBoolSettingValue("GameListTableView", "PinNA228Builds", true));
+		m_ui.menuView->insertAction(m_ui.actionViewSystemDisplay, pin_builds);
+		m_game_list_widget->setBuildsPinned(pin_builds->isChecked());
+		connect(pin_builds, &QAction::toggled, this, [this](bool pinned) {
+			m_game_list_widget->setBuildsPinned(pinned);
+			Host::SetBaseBoolSettingValue("GameListTableView", "PinNA228Builds", pinned);
+			Host::CommitBaseSettingChanges();
+		});
+	}
 	m_ui.actionViewFilterBar->setChecked(m_game_list_widget->isFilterBarVisible());
 	m_ui.actionGridViewShowTitles->setChecked(m_game_list_widget->getShowGridCoverTitles());
 	m_ui.actionGridViewShowFullTitles->setChecked(m_game_list_widget->getShowGridFullCoverTitles());
@@ -1343,6 +1356,8 @@ void MainWindow::startNetplay(Netplay::SessionConfig config, std::shared_ptr<VMB
 	const bool host = config.host;
 	if (m_netplay_window)
 		m_netplay_window->accept();
+	if (!Host::InBatchMode())
+		cancelGameListRefresh();
 	Netplay::Configure(std::move(config));
 	// Configure resolves the original starting state for a match or replay.
 	boot->save_state = Netplay::GetStartState();
@@ -1357,6 +1372,7 @@ void MainWindow::cancelNetplay()
 	m_netplay_timer->stop();
 	m_netplay_boot.reset();
 	Netplay::End("left", "this player left the room");
+	updateIdleGameListRefresh();
 }
 
 void MainWindow::onNetplayTick()
@@ -1368,6 +1384,7 @@ void MainWindow::onNetplayTick()
 		m_netplay_timer->stop();
 		m_netplay_boot.reset();
 		Netplay::End(room.end_code, room.end_reason);
+		updateIdleGameListRefresh();
 		// The hidden PCSX2 the NA2.28 app starts for a match has nothing left to do; it quits once the app has
 		// read why through PINE, or after a moment.
 		if (Host::InBatchMode())
@@ -2126,6 +2143,16 @@ void MainWindow::updateEmulationActions(bool starting, bool running, bool stoppi
 	// scanning needs to be disabled while running
 	m_ui.actionScanForNewGames->setDisabled(starting_or_running_or_stopping);
 	m_ui.actionRescanAllGames->setDisabled(starting_or_running_or_stopping);
+	updateIdleGameListRefresh();
+}
+
+void MainWindow::updateIdleGameListRefresh()
+{
+	if (!Host::RunByNA228App() && !Host::InBatchMode())
+	{
+		m_game_list_widget->setIdleRefreshEnabled(m_ui.actionScanForNewGames->isEnabled() && !m_is_closing &&
+			!m_netplay_boot && !g_emu_thread->isRunningFullscreenUI() && VMManager::GetState() == VMState::Shutdown);
+	}
 }
 
 void MainWindow::updateDisplayRelatedActions(bool has_surface, bool render_to_main, bool fullscreen)
@@ -2572,6 +2599,9 @@ void MainWindow::refreshGameList(bool invalidate_cache, bool popup_on_error)
 
 void MainWindow::cancelGameListRefresh()
 {
+	// VM initialization waits here before taking ownership of CDVD. Disarm
+	// pending directory notifications before cancellation processes UI events.
+	m_game_list_widget->setIdleRefreshEnabled(false);
 	m_game_list_widget->cancelRefresh();
 }
 
@@ -3115,6 +3145,7 @@ void MainWindow::onStartFullscreenUITriggered()
 
 void MainWindow::onFullscreenUIStateChange(bool running)
 {
+	updateIdleGameListRefresh();
 	m_ui.actionStartFullscreenUI->setText(running ? tr("Stop Big Picture Mode") : tr("Start Big Picture &Mode"));
 	m_ui.actionToolbarStartFullscreenUI->setText(running ? tr("Exit Big Picture", "In Toolbar") : tr("Big Picture", "In Toolbar"));
 }
@@ -5284,7 +5315,10 @@ void MainWindow::doStartFile(std::optional<CDVD_SourceType> source, const QStrin
 	const std::optional<bool> resume(
 		promptForResumeState(QString::fromStdString(VMManager::GetSaveStateFileName(params->filename.c_str(), -1))));
 	if (!resume.has_value())
+	{
+		updateIdleGameListRefresh();
 		return;
+	}
 	else if (resume.value())
 		params->state_index = -1;
 
