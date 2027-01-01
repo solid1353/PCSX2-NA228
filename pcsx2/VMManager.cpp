@@ -62,6 +62,7 @@
 #include "common/StringUtil.h"
 #include "common/Threading.h"
 #include "common/Timer.h"
+#include "common/YAML.h"
 #include "common/emitter/x86emitter.h"
 
 #include "IconsFontAwesome.h"
@@ -243,7 +244,7 @@ static constexpr double FRAME_ADVANCE_HOLD_DELAY_MS = 300.0;
 static u64 s_unlimited_frame_count = 0;
 static u64 s_unlimited_frames_remaining = 0;
 static LimiterModeType s_unlimited_frame_fallback_mode = LimiterModeType::Nominal;
-static bool s_unlimited_on_reset = false;
+static bool s_using_disc_startup_speed = false;
 static bool s_fast_boot_requested = false;
 // The state loading now stands in for booting from power-on.
 static bool s_loading_state_as_boot = false;
@@ -1423,6 +1424,16 @@ bool VMManager::UpdateDiscDetails(bool booting)
 		s_title = std::move(title);
 	}
 
+	// A profile follows the original boot disc. Never restart its countdown after changing games.
+	if (!booting && s_using_disc_startup_speed)
+	{
+		s_using_disc_startup_speed = false;
+		s_unlimited_frame_count = 0;
+		s_unlimited_frames_remaining = 0;
+		if (s_limiter_mode == LimiterModeType::Unlimited || s_limiter_mode == s_unlimited_frame_fallback_mode)
+			SetLimiterMode(s_boot_parameters.unlimited_on_reset ? LimiterModeType::Unlimited : LimiterModeType::Nominal);
+	}
+
 	Console.WriteLn(Color_StrongGreen,
 		fmt::format("Disc changed to {}.", Path::GetFileName(CDVDsys_GetFile(CDVDsys_GetSourceType()))));
 	Console.WriteLn(Color_StrongGreen, fmt::format("  Name: {}", s_title));
@@ -1596,6 +1607,100 @@ void VMManager::PrecacheCDVDFile()
 	}
 }
 
+namespace
+{
+	struct DiscStartupSpeed
+	{
+		u64 frames;
+		LimiterModeType fallback;
+	};
+
+	std::optional<ryml::Tree> ReadLaunchConfig(const std::string& path)
+	{
+		if (path.empty())
+			return std::nullopt;
+		const auto data = FileSystem::ReadFileToString(path.c_str());
+		if (!data || data->empty())
+			return std::nullopt;
+		return ParseYAMLFromString(ryml::to_csubstr(*data), ryml::to_csubstr(path), nullptr);
+	}
+
+	ryml::ConstNodeRef ConfigChild(ryml::ConstNodeRef parent, ryml::csubstr key)
+	{
+		return parent.readable() && parent.is_map() ? parent.find_child(key) : ryml::ConstNodeRef{};
+	}
+
+	std::string_view ConfigValue(ryml::ConstNodeRef node)
+	{
+		if (!node.readable() || !node.has_val() || node.val().empty())
+			return {};
+		return {node.val().str, node.val().len};
+	}
+
+	// Project files and the Workshop import are relative to the manifest declaring them.
+	std::string ConfigPath(const std::string& manifest, ryml::ConstNodeRef section, ryml::csubstr key)
+	{
+		const std::string_view path = ConfigValue(ConfigChild(section, key));
+		if (path.empty() || path.front() == '@')
+			return {};
+		return Path::IsAbsolute(path) ? std::string(path) : Path::Canonicalize(Path::BuildRelativePath(manifest, path));
+	}
+
+	std::optional<DiscStartupSpeed> ReadDefaultStartupSpeed(const std::string& path, ryml::csubstr game)
+	{
+		const auto settings = ReadLaunchConfig(path);
+		if (!settings || settings->empty())
+			return std::nullopt;
+		const auto profile = ConfigChild(ConfigChild(settings->crootref(), "launch_profiles"), "default");
+		const auto speed = ConfigValue(ConfigChild(profile, "speed_after_startup"));
+		const auto counts = ConfigChild(profile, "startup_fast_forward_frames");
+		auto count = ConfigChild(counts, game);
+		if (!count.readable())
+			count = ConfigChild(counts, "*");
+
+		const std::string_view value = ConfigValue(count);
+		if (value.empty() || count.is_val_quoted() || (speed != "normal" && speed != "turbo"))
+			return std::nullopt;
+		std::string_view remainder;
+		const auto frames = StringUtil::FromChars<u64>(value, 10, &remainder);
+		if (!frames || !remainder.empty())
+			return std::nullopt;
+		return DiscStartupSpeed{*frames, speed == "turbo" ? LimiterModeType::Turbo : LimiterModeType::Nominal};
+	}
+
+	std::optional<DiscStartupSpeed> GetDiscStartupSpeed(std::string_view serial, u32 crc)
+	{
+		// Read the current profile on each direct launch, using the same catalog as the project.
+		for (const std::string& folder : EmuFolders::AdditionalContentFolders)
+		{
+			const std::string manifest = Path::BuildRelativePath(folder, "paths.json");
+			const auto project = ReadLaunchConfig(manifest);
+			if (!project || project->empty())
+				continue;
+			const std::string workshop_path = ConfigPath(manifest, ConfigChild(project->crootref(), "imports"), "workshop");
+			const auto workshop = ReadLaunchConfig(workshop_path);
+			if (!workshop || workshop->empty())
+				continue;
+			const auto catalog = ReadLaunchConfig(
+				ConfigPath(workshop_path, ConfigChild(workshop->crootref(), "files"), "source_catalog"));
+			if (!catalog || catalog->empty())
+				continue;
+			const auto sources = ConfigChild(catalog->crootref(), "sources");
+			const std::string checksum = fmt::format("{:08X}", crc);
+			for (const ryml::csubstr game : {"UN1", "UN2", "UN3", "UN4", "UN5", "NA2"})
+			{
+				const auto entry = ConfigChild(sources, game);
+				if (ConfigValue(ConfigChild(entry, "serial")) == serial && ConfigValue(ConfigChild(entry, "crc")) == checksum)
+				{
+					return ReadDefaultStartupSpeed(
+						ConfigPath(manifest, ConfigChild(project->crootref(), "files"), "project_settings"), game);
+				}
+			}
+		}
+		return std::nullopt;
+	}
+} // namespace
+
 void VMManager::InitializeAsync(
 	const VMBootParameters& boot_params,
 	VMBootHardcoreDisableCallback hardcore_disable_callback,
@@ -1756,7 +1861,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	ScopedGuard close_cdvd(&DoCDVDclose);
 
 	// Figure out which game we're running! This also loads game settings.
-	[[maybe_unused]] const bool na228_disc = UpdateDiscDetails(true);
+	const bool na228_disc = UpdateDiscDetails(true);
 
 	ScopedGuard close_memcards(&FileMcd_EmuClose);
 
@@ -1799,16 +1904,33 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	if (Achievements::IsHardcoreModeActive() && (!state_to_load.empty() || DebugInterface::getPauseOnEntry()))
 		return VMBootResult::PromptDisableHardcoreMode;
 
-	if (boot_params.start_unlimited.value_or(false))
-		s_limiter_mode = LimiterModeType::Unlimited;
-	else if (boot_params.start_turbo.value_or(false))
-		s_limiter_mode = LimiterModeType::Turbo;
+	std::optional<DiscStartupSpeed> disc_speed;
+	if (!boot_params.start_turbo.has_value() && !boot_params.start_unlimited.has_value() &&
+		!boot_params.start_unlimited_frame_count.has_value() && !Host::RunByNA228App() && !na228_disc &&
+		CDVDsys_GetSourceType() == CDVD_SourceType::Iso && !GSDumpReplayer::IsReplayingDump() && s_elf_override.empty() &&
+		state_to_load.empty() && boot_params.input_recording.empty() && !Netplay::IsActive())
+	{
+		disc_speed = GetDiscStartupSpeed(s_disc_serial, s_disc_crc);
+	}
+	s_using_disc_startup_speed = disc_speed.has_value();
+	if (disc_speed)
+	{
+		s_unlimited_frame_count = disc_speed->frames;
+		s_unlimited_frame_fallback_mode = disc_speed->fallback;
+		s_limiter_mode = disc_speed->frames ? LimiterModeType::Unlimited : disc_speed->fallback;
+	}
 	else
-		s_limiter_mode = LimiterModeType::Nominal;
-	s_unlimited_frame_count = boot_params.start_unlimited_frame_count.value_or(0);
+	{
+		s_unlimited_frame_count = boot_params.start_unlimited_frame_count.value_or(0);
+		s_unlimited_frame_fallback_mode = boot_params.unlimited_frame_fallback_mode;
+		if (boot_params.start_unlimited.value_or(boot_params.unlimited_on_reset))
+			s_limiter_mode = LimiterModeType::Unlimited;
+		else if (boot_params.start_turbo.value_or(false))
+			s_limiter_mode = LimiterModeType::Turbo;
+		else
+			s_limiter_mode = LimiterModeType::Nominal;
+	}
 	s_unlimited_frames_remaining = s_unlimited_frame_count;
-	s_unlimited_frame_fallback_mode = boot_params.unlimited_frame_fallback_mode;
-	s_unlimited_on_reset = boot_params.unlimited_on_reset;
 
 	s_target_speed = GetTargetSpeedForLimiterMode(s_limiter_mode);
 	s_use_vsync_for_timing = false;
@@ -2255,7 +2377,11 @@ void VMManager::Reset()
 		s_unlimited_frames_remaining = s_unlimited_frame_count;
 		SetLimiterMode(LimiterModeType::Unlimited);
 	}
-	else if (s_unlimited_on_reset)
+	else if (s_using_disc_startup_speed)
+	{
+		SetLimiterMode(s_unlimited_frame_fallback_mode);
+	}
+	else if (s_boot_parameters.unlimited_on_reset)
 	{
 		SetLimiterMode(LimiterModeType::Unlimited);
 	}

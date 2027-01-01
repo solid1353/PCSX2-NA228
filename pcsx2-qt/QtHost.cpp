@@ -369,11 +369,10 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 		boot_params->start_unlimited_frame_count = s_unlimited_frame_count;
 		boot_params->unlimited_frame_fallback_mode = s_unlimited_frame_fallback_mode;
 	}
-	else if (!boot_params->start_turbo.has_value() && !boot_params->start_unlimited.has_value() &&
-			 Host::GetBaseBoolSettingValue("Framerate", "StartInUnlimitedMode", false))
+	else if (!boot_params->start_turbo.has_value() && !boot_params->start_unlimited.has_value())
 	{
-		boot_params->start_unlimited = true;
-		boot_params->unlimited_on_reset = true;
+		// Keep the saved default separate from explicit speed choices until the disc is identified.
+		boot_params->unlimited_on_reset = Host::GetBaseBoolSettingValue("Framerate", "StartInUnlimitedMode", false);
 	}
 
 	// Determine whether to start fullscreen or not.
