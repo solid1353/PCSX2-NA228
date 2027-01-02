@@ -1507,7 +1507,7 @@ namespace EmuFolders
 	void SetInputRecordingsOverride(std::string path);
 	void LoadContentAliases(SettingsInterface& si);
 	bool EnsureFoldersExist();
-	std::optional<DiscStartupSpeed> GetDiscStartupSpeed(std::string_view serial, u32 crc);
+	std::optional<DiscStartupSpeed> GetDiscStartupSpeed(std::string_view serial, u32 crc, bool na228_disc);
 	std::string GetContentAlias(std::string_view serial, u32 crc);
 	std::string GetContentIdentitySerial(std::string_view serial, u32 crc);
 	bool IsContentAlias(std::string_view alias);

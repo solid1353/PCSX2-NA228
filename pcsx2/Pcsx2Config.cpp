@@ -2422,6 +2422,7 @@ namespace
 	}
 
 	using AliasList = decltype(EmuFolders::ContentAliases);
+	constexpr char NA228_ALIAS[] = "NA228";
 
 	void AddContentAlias(AliasList& aliases, std::string key, std::string alias)
 	{
@@ -2466,7 +2467,7 @@ namespace
 		const auto build_serial = ConfigValue(ConfigChild(settings->crootref(), "build_serial"));
 		// A build must never override a catalog disc's serial-and-CRC key.
 		if (!build_serial.empty() && build_serial.find('_') == std::string_view::npos)
-			AddContentAlias(result, std::string(build_serial), "NA228");
+			AddContentAlias(result, std::string(build_serial), NA228_ALIAS);
 		return result;
 	}
 } // namespace
@@ -2506,13 +2507,17 @@ static std::string FindContentAlias(const std::string_view serial, const u32 crc
 	return find_alias(serial);
 }
 
-std::optional<EmuFolders::DiscStartupSpeed> EmuFolders::GetDiscStartupSpeed(std::string_view serial, u32 crc)
+std::optional<EmuFolders::DiscStartupSpeed> EmuFolders::GetDiscStartupSpeed(std::string_view serial, u32 crc, bool na228_disc)
 {
-	// A serial-only match identifies a build, which must not inherit the original disc's startup speed.
+	// A shared serial alone cannot distinguish a build from an unknown revision of the original.
 	bool crc_matched;
-	const std::string alias = FindContentAlias(serial, crc, &crc_matched);
+	std::string alias = FindContentAlias(serial, crc, &crc_matched);
 	if (!crc_matched)
-		return std::nullopt;
+	{
+		if (!na228_disc)
+			return std::nullopt;
+		alias = NA228_ALIAS;
+	}
 
 	// Read the live default profile on each direct launch, including its wildcard for unlisted games.
 	const auto settings = ReadContentConfig(s_project_settings_path);

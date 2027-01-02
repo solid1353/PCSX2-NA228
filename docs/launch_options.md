@@ -67,9 +67,11 @@ A timed mode returns to Normal only if the speed is still that mode. Timed
 and frame-counted options cannot be combined with each other or with
 `-unlimited`, and the timed options cannot be combined with `-turbo`.
 
-Without a speed option, direct standalone boots of an
-[exactly matched original disc](content_folders.md#content-aliases) read the
-project's default launch profile at boot. An unlisted game uses the profile's
+Without a speed option, standalone PCSX2 reads the project's default launch
+profile each time it boots an [original disc](content_folders.md#content-aliases)
+or an NA2.28 build directly from ISO. An original needs an exact catalog match.
+A build needs the [NA2.28 disc marker](../pcsx2/NA228Widescreen.h) because
+its serial is shared with an original. An unlisted game uses the profile's
 `*` frame count. A reset restarts the countdown. When no profile applies,
 **Start Games in Unlimited Mode** controls whether the game starts and resets
 in Unlimited.

@@ -351,6 +351,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 		return;
 	}
 
+	boot_params->host_input_recording = !s_input_recording.empty();
 	if (s_agent_replay_mode)
 	{
 		boot_params->start_turbo = false;

@@ -1810,12 +1810,14 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		return VMBootResult::PromptDisableHardcoreMode;
 
 	std::optional<EmuFolders::DiscStartupSpeed> disc_speed;
+	const bool build_capture = na228_disc &&
+		(boot_params.host_input_recording || g_InputRecording.isActive() || CaptureScript::Runtime::IsActive());
 	if (!boot_params.start_turbo.has_value() && !boot_params.start_unlimited.has_value() &&
-		!boot_params.start_unlimited_frame_count.has_value() && !Host::RunByNA228App() && !na228_disc &&
+		!boot_params.start_unlimited_frame_count.has_value() && !Host::RunByNA228App() && !build_capture &&
 		CDVDsys_GetSourceType() == CDVD_SourceType::Iso && !GSDumpReplayer::IsReplayingDump() && s_elf_override.empty() &&
 		state_to_load.empty() && boot_params.input_recording.empty() && !Netplay::IsActive())
 	{
-		disc_speed = EmuFolders::GetDiscStartupSpeed(s_disc_serial, s_disc_crc);
+		disc_speed = EmuFolders::GetDiscStartupSpeed(s_disc_serial, s_disc_crc, na228_disc);
 	}
 	s_using_disc_startup_speed = disc_speed.has_value();
 	if (disc_speed)

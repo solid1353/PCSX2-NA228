@@ -44,6 +44,8 @@ struct VMBootParameters
 	std::string input_recording_video;
 	std::optional<InputRecordingVideoFrameRange> input_recording_video_frames;
 	bool create_input_recording = false;
+	// The host can also start a recording or playback in OnVMStarted, independently of input_recording.
+	bool host_input_recording = false;
 	std::optional<s32> state_index;
 	std::optional<CDVD_SourceType> source_type;
 
