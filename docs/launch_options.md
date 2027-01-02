@@ -65,10 +65,14 @@ aspect-ratio change.
 
 A timed mode returns to Normal only if the speed is still that mode. Timed
 and frame-counted options cannot be combined with each other or with
-`-unlimited`, and the timed options cannot be combined with `-turbo`. When no
-speed option is given, the **Start Games in Unlimited Mode** setting
-(`StartInUnlimitedMode` in `[Framerate]`) starts games in Unlimited, and a VM
-reset switches back to Unlimited.
+`-unlimited`, and the timed options cannot be combined with `-turbo`.
+
+Without a speed option, direct standalone boots of an
+[exactly matched original disc](content_folders.md#content-aliases) read the
+project's default launch profile at boot. An unlisted game uses the profile's
+`*` frame count. A reset restarts the countdown. When no profile applies,
+**Start Games in Unlimited Mode** controls whether the game starts and resets
+in Unlimited.
 
 ## Memory cards
 

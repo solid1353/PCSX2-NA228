@@ -1459,6 +1459,12 @@ extern Pcsx2Config EmuConfig;
 
 namespace EmuFolders
 {
+	struct DiscStartupSpeed
+	{
+		u64 frames;
+		LimiterModeType fallback;
+	};
+
 	extern std::string AppRoot;
 	extern std::string DataRoot;
 	extern std::string Settings;
@@ -1501,6 +1507,7 @@ namespace EmuFolders
 	void SetInputRecordingsOverride(std::string path);
 	void LoadContentAliases(SettingsInterface& si);
 	bool EnsureFoldersExist();
+	std::optional<DiscStartupSpeed> GetDiscStartupSpeed(std::string_view serial, u32 crc);
 	std::string GetContentAlias(std::string_view serial, u32 crc);
 	std::string GetContentIdentitySerial(std::string_view serial, u32 crc);
 	bool IsContentAlias(std::string_view alias);

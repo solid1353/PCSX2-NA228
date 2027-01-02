@@ -8,6 +8,7 @@
 #include "common/SettingsWrapper.h"
 #include "common/StringUtil.h"
 #include "common/SmallString.h"
+#include "common/YAML.h"
 #include "Config.h"
 #include "GS.h"
 #include "CDVD/CDVDcommon.h"
@@ -180,6 +181,7 @@ namespace EmuFolders
 	static std::string s_savestates_override;
 	static std::string s_textures_override;
 	static std::string s_input_recordings_override;
+	static std::string s_project_settings_path;
 } // namespace EmuFolders
 
 TraceLogsEE::TraceLogsEE()
@@ -2351,22 +2353,135 @@ static bool PathsEqual(const std::string& lhs, const std::string& rhs)
 #endif
 }
 
+namespace
+{
+	std::optional<ryml::Tree> ReadContentConfig(const std::string& path)
+	{
+		if (path.empty())
+			return std::nullopt;
+		const auto data = FileSystem::ReadFileToString(path.c_str());
+		if (!data || data->empty())
+			return std::nullopt;
+		return ParseYAMLFromString(ryml::to_csubstr(*data), ryml::to_csubstr(path), nullptr);
+	}
+
+	ryml::ConstNodeRef ConfigChild(ryml::ConstNodeRef parent, ryml::csubstr key)
+	{
+		return parent.readable() && parent.is_map() ? parent.find_child(key) : ryml::ConstNodeRef{};
+	}
+
+	std::string_view ConfigValue(ryml::ConstNodeRef node)
+	{
+		if (!node.readable() || !node.has_val() || node.val().empty())
+			return {};
+		return {node.val().str, node.val().len};
+	}
+
+	// Project files and the Workshop import are relative to the manifest declaring them.
+	std::string ConfigPath(const std::string& manifest, ryml::ConstNodeRef section, ryml::csubstr key)
+	{
+		const std::string_view path = ConfigValue(ConfigChild(section, key));
+		if (path.empty() || path.front() == '@')
+			return {};
+		return Path::IsAbsolute(path) ? std::string(path) : Path::Canonicalize(Path::BuildRelativePath(manifest, path));
+	}
+
+	struct ContentFiles
+	{
+		std::string catalog;
+		std::string settings;
+	};
+
+	ContentFiles FindContentFiles()
+	{
+		// Prefer a project's own Workshop import even if Workshop's content folder was listed first.
+		ContentFiles files;
+		for (const std::string& folder : EmuFolders::AdditionalContentFolders)
+		{
+			const std::string manifest = Path::BuildRelativePath(folder, "paths.json");
+			const auto project = ReadContentConfig(manifest);
+			if (!project || project->empty())
+				continue;
+
+			const auto paths = ConfigChild(project->crootref(), "files");
+			if (files.catalog.empty())
+				files.catalog = ConfigPath(manifest, paths, "source_catalog");
+			const std::string settings = ConfigPath(manifest, paths, "project_settings");
+			if (settings.empty())
+				continue;
+
+			const std::string workshop_path = ConfigPath(manifest, ConfigChild(project->crootref(), "imports"), "workshop");
+			const auto workshop = ReadContentConfig(workshop_path);
+			if (!workshop || workshop->empty())
+				continue;
+			const std::string catalog = ConfigPath(workshop_path, ConfigChild(workshop->crootref(), "files"), "source_catalog");
+			if (!catalog.empty())
+				return {catalog, settings};
+		}
+		return files;
+	}
+
+	using AliasList = decltype(EmuFolders::ContentAliases);
+
+	void AddContentAlias(AliasList& aliases, std::string key, std::string alias)
+	{
+		StringUtil::StripWhitespace(&key);
+		StringUtil::StripWhitespace(&alias);
+		if (key.empty() || alias.empty())
+			return;
+		if (Path::SanitizeFileName(alias) != alias)
+		{
+			Console.Warning("Ignoring invalid content alias '%s' for '%s'.", alias.c_str(), key.c_str());
+			return;
+		}
+		aliases.emplace_back(std::move(key), std::move(alias));
+	}
+
+	AliasList ReadProjectContentAliases(const ContentFiles& files)
+	{
+		AliasList result;
+		const auto catalog = ReadContentConfig(files.catalog);
+		if (!catalog || catalog->empty())
+			return result;
+		const auto sources = ConfigChild(catalog->crootref(), "sources");
+		if (!sources.readable() || !sources.is_map())
+			return result;
+		for (const auto& game : sources.children())
+		{
+			const auto platform = ConfigChild(game, "platform");
+			if (platform.readable() && ConfigValue(platform) != "ps2")
+				continue;
+
+			const auto serial = ConfigValue(ConfigChild(game, "serial"));
+			const auto crc = ConfigValue(ConfigChild(game, "crc"));
+			if (serial.empty() || crc.size() != 8 ||
+				crc.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos)
+				continue;
+			AddContentAlias(result, fmt::format("{}_{}", serial, crc), std::string(game.key().str, game.key().len));
+		}
+
+		const auto settings = ReadContentConfig(files.settings);
+		if (!settings || settings->empty())
+			return result;
+		const auto aliases = ConfigChild(settings->crootref(), "serial_aliases");
+		if (!aliases.readable() || !aliases.is_map())
+			return result;
+		for (const auto& entry : aliases.children())
+		{
+			// A serial-only alias must never replace a catalog entry with an exact checksum.
+			const std::string_view serial(entry.key().str, entry.key().len);
+			if (serial.find('_') == std::string_view::npos)
+				AddContentAlias(result, std::string(serial), std::string(ConfigValue(entry)));
+		}
+		return result;
+	}
+} // namespace
+
 void EmuFolders::LoadContentAliases(SettingsInterface& si)
 {
 	ContentAliases.clear();
-	for (std::pair<std::string, std::string> entry : si.GetKeyValueList("ContentAliases"))
-	{
-		StringUtil::StripWhitespace(&entry.first);
-		StringUtil::StripWhitespace(&entry.second);
-		if (entry.first.empty() || entry.second.empty())
-			continue;
-		if (Path::SanitizeFileName(entry.second) != entry.second)
-		{
-			Console.Warning("Ignoring invalid content alias '%s' for '%s'.", entry.second.c_str(), entry.first.c_str());
-			continue;
-		}
-		ContentAliases.push_back(std::move(entry));
-	}
+	for (auto& [key, alias] : si.GetKeyValueList("ContentAliases"))
+		AddContentAlias(ContentAliases, std::move(key), std::move(alias));
 }
 
 // Returns the alias for a serial and CRC, preferring a serial-and-CRC key over a serial key, and whether the
@@ -2395,6 +2510,35 @@ static std::string FindContentAlias(const std::string_view serial, const u32 crc
 		}
 	}
 	return find_alias(serial);
+}
+
+std::optional<EmuFolders::DiscStartupSpeed> EmuFolders::GetDiscStartupSpeed(std::string_view serial, u32 crc)
+{
+	// A serial-only match identifies a build, which must not inherit the original disc's startup speed.
+	bool crc_matched;
+	const std::string alias = FindContentAlias(serial, crc, &crc_matched);
+	if (!crc_matched)
+		return std::nullopt;
+
+	// Read the live default profile on each direct launch, including its wildcard for unlisted games.
+	const auto settings = ReadContentConfig(s_project_settings_path);
+	if (!settings || settings->empty())
+		return std::nullopt;
+	const auto profile = ConfigChild(ConfigChild(settings->crootref(), "launch_profiles"), "default");
+	const auto speed = ConfigValue(ConfigChild(profile, "speed_after_startup"));
+	const auto counts = ConfigChild(profile, "startup_fast_forward_frames");
+	auto count = ConfigChild(counts, ryml::to_csubstr(alias));
+	if (!count.readable())
+		count = ConfigChild(counts, "*");
+
+	const std::string_view value = ConfigValue(count);
+	if (value.empty() || count.is_val_quoted() || (speed != "normal" && speed != "turbo"))
+		return std::nullopt;
+	std::string_view remainder;
+	const auto frames = StringUtil::FromChars<u64>(value, 10, &remainder);
+	if (!frames || !remainder.empty())
+		return std::nullopt;
+	return DiscStartupSpeed{*frames, speed == "turbo" ? LimiterModeType::Turbo : LimiterModeType::Nominal};
 }
 
 std::string EmuFolders::GetContentAlias(const std::string_view serial, const u32 crc)
@@ -2500,7 +2644,17 @@ void EmuFolders::LoadConfig(SettingsInterface& si)
 			AdditionalContentFolders.push_back(std::move(path));
 		}
 	}
-	LoadContentAliases(si);
+	if (Host::RunByNA228App())
+	{
+		LoadContentAliases(si);
+	}
+	else
+	{
+		const ContentFiles files = FindContentFiles();
+		s_project_settings_path = files.settings;
+		if (AliasList aliases = ReadProjectContentAliases(files); aliases != ContentAliases)
+			ContentAliases = std::move(aliases);
+	}
 	Videos = LoadPathFromSettings(si, DataRoot, "Videos", "videos");
 	DebuggerLayouts = LoadPathFromSettings(si, Settings, "DebuggerLayouts", "debuggerlayouts");
 	DebuggerSettings = LoadPathFromSettings(si, Settings, "DebuggerSettings", "debuggersettings");

@@ -39,18 +39,12 @@ created in the primary folder. Renaming keeps a card in its folder.
 
 ## Content aliases
 
-`[ContentAliases]` in `PCSX2.ini` maps game identities to alias names:
-
-```ini
-[ContentAliases]
-SLES-55605_C071D4C1 = UN5
-SLES-55605 = UN5_Fallback
-```
-
-A key is either `<serial>_<CRC>` or a serial alone. Lookups are
-case-insensitive, an exact serial-and-CRC key takes precedence over a serial
-key, and the later of two identical keys wins. An alias must be a valid file
-name; other values are ignored with a warning.
+Standalone PCSX2 [loads aliases](../pcsx2/Pcsx2Config.cpp) when it loads
+the additional content folders. Each PS2 disc's serial and CRC select its
+canonical name in the Workshop game catalog. The project's `serial_aliases`
+apply only when there is no exact match. This lets a build share a serial
+with an original disc while keeping their settings and playtime separate.
+App launches use the app's settings independently of the project files.
 
 Alias files live directly in an additional content folder's `games/` directory:
 
