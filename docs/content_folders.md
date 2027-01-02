@@ -40,10 +40,10 @@ created in the primary folder. Renaming keeps a card in its folder.
 ## Content aliases
 
 Standalone PCSX2 [loads aliases](../pcsx2/Pcsx2Config.cpp) when it loads
-the additional content folders. Each PS2 disc's serial and CRC select its
-canonical name in the Workshop game catalog. The project's `serial_aliases`
-apply only when there is no exact match. This lets a build share a serial
-with an original disc while keeping their settings and playtime separate.
+the additional content folders. An exact PS2 serial and CRC match uses the
+Workshop catalog's game key as the disc's alias. Otherwise, a disc with
+the project's `build_serial` uses the `NA228` alias. This keeps the original
+disc's settings and playtime separate from builds that share its serial.
 App launches use the app's settings independently of the project files.
 
 Alias files live directly in an additional content folder's `games/` directory:

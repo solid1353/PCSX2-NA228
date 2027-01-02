@@ -2463,16 +2463,10 @@ namespace
 		const auto settings = ReadContentConfig(files.settings);
 		if (!settings || settings->empty())
 			return result;
-		const auto aliases = ConfigChild(settings->crootref(), "serial_aliases");
-		if (!aliases.readable() || !aliases.is_map())
-			return result;
-		for (const auto& entry : aliases.children())
-		{
-			// A serial-only alias must never replace a catalog entry with an exact checksum.
-			const std::string_view serial(entry.key().str, entry.key().len);
-			if (serial.find('_') == std::string_view::npos)
-				AddContentAlias(result, std::string(serial), std::string(ConfigValue(entry)));
-		}
+		const auto build_serial = ConfigValue(ConfigChild(settings->crootref(), "build_serial"));
+		// A build must never override a catalog disc's serial-and-CRC key.
+		if (!build_serial.empty() && build_serial.find('_') == std::string_view::npos)
+			AddContentAlias(result, std::string(build_serial), "NA228");
 		return result;
 	}
 } // namespace
